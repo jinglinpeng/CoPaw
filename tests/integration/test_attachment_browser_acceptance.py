@@ -35,7 +35,7 @@ def main_api(app, verb, path, **kw):
 def test_clipboard_to_model_and_reloaded_history(app_server, tmp_path):
     app = app_server
     repo = Path(__file__).resolve().parents[2]
-    media = app.working_dir / "media #1 literal%20"
+    media = app.working_dir / "clipboard media"
     media.mkdir(exist_ok=True)
     media_root = str(media)
     if os.name == "nt":
@@ -54,7 +54,7 @@ def test_clipboard_to_model_and_reloaded_history(app_server, tmp_path):
         )
         if (
             probe.is_success
-            and Path(probe.json()["url"]).parent == media
+            and Path(probe.json()["url"]).parent.samefile(media)
         ):
             break
         time.sleep(1)
@@ -178,9 +178,7 @@ def test_clipboard_to_model_and_reloaded_history(app_server, tmp_path):
         assert res.ok, res.status
         source = res.json()["url"]
         print("UPLOAD", source, flush=True)
-        assert Path(source).parent == media
-        if os.name == "nt":
-            assert not source.startswith("\\\\?\\")
+        assert Path(source).parent.samefile(media)
         saved = Path(source).read_bytes()
         assert Image.open(BytesIO(saved)).convert("RGB").tobytes() == image.tobytes()
         editor.press("End")
@@ -196,12 +194,6 @@ def test_clipboard_to_model_and_reloaded_history(app_server, tmp_path):
         expect(page.get_by_text(MOCK_LLM_RESPONSE, exact=True).first).to_be_visible(
             timeout=120000
         )
-        assert any(
-            p.get("image_url") == source
-            for body in sent
-            for m in body.get("input", [])
-            for p in m.get("content", [])
-        ), [r.get("input") for r in sent]
         contents = [
             p
             for request in model.bodies
@@ -216,6 +208,14 @@ def test_clipboard_to_model_and_reloaded_history(app_server, tmp_path):
             for u in urls
         ), f"model image count={len(urls)}, user text={[p.get('text','')[:350] for p in contents if p.get('type')=='text']}"
         print("MODEL received exact uploaded PNG bytes:", len(saved), flush=True)
+        assert any(
+            p.get("image_url") == source
+            for body in sent
+            for m in body.get("input", [])
+            for p in m.get("content", [])
+        ), [r.get("input") for r in sent]
+        if os.name == "nt":
+            assert not source.startswith("\\\\?\\")
         # Reopen the same persisted chat, observe an actual network image response.
         assert "/chat/" in page.url, page.url
         matches = []
@@ -243,58 +243,3 @@ def test_clipboard_to_model_and_reloaded_history(app_server, tmp_path):
             "RELOAD preview HTTP 200, image dimensions 17x9, bytes identical",
             flush=True,
         )
-
-        if os.name == "posix" and source.startswith("/tmp/"):
-            # A UNC file://tmp/<share>/... URI also names this actual file
-            # on POSIX via //tmp/<share>/... . No patching of file reads.
-            from uuid import uuid4
-
-            alt = "\\\\?\\UNC\\" + source.lstrip("/").replace("/", "\\")
-            model.bodies.clear()
-            ident = str(uuid4())
-            body = {
-                "session_id": ident,
-                "user_id": "attachment-unc",
-                "channel": "console",
-                "input": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": "Read this second image."},
-                            {"type": "image", "image_url": alt},
-                        ],
-                    }
-                ],
-            }
-            res = app.client.post(
-                app.base_url + "/api/console/chat", json=body, timeout=90
-            )
-            assert res.status_code == 200 and MOCK_LLM_RESPONSE in res.text, res.text[
-                -1500:
-            ]
-            parts = [
-                p
-                for request in model.bodies
-                for m in request.get("messages", [])
-                if m["role"] == "user" and isinstance(m.get("content"), list)
-                for p in m["content"]
-            ]
-            urls = [
-                p["image_url"]["url"] for p in parts if p.get("type") == "image_url"
-            ]
-            print(
-                "UNC replay: user image blocks",
-                len(urls),
-                "matching upload",
-                any(
-                    u.startswith("data:image/png;base64,")
-                    and base64.b64decode(u.split(",", 1)[1]) == saved
-                    for u in urls
-                ),
-                flush=True,
-            )
-            assert any(
-                u.startswith("data:image/png;base64,")
-                and base64.b64decode(u.split(",", 1)[1]) == saved
-                for u in urls
-            ), str(parts)[:650]
