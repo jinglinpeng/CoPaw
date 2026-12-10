@@ -35,11 +35,13 @@ def main_api(app, verb, path, **kw):
 def test_clipboard_to_model_and_reloaded_history(app_server, tmp_path):
     app = app_server
     repo = Path(__file__).resolve().parents[2]
-    media = app.working_dir / ("media #1" if os.name == "nt" else "media with spaces")
+    media = app.working_dir / "media #1 literal%20"
     media.mkdir(exist_ok=True)
     media_root = str(media)
     if os.name == "nt":
         media_root = "\\\\?\\" + media_root.removeprefix("\\\\?\\")
+    main_api(app, "PUT", "/config/security/file-guard",
+             json={"allow_preview_outside_workspace": False})
     cfg = main_api(app, "GET", "/config/channels/console")
     main_api(
         app, "PUT", "/config/channels/console", json={**cfg, "media_dir": media_root}
@@ -52,7 +54,7 @@ def test_clipboard_to_model_and_reloaded_history(app_server, tmp_path):
         )
         if (
             probe.is_success
-            and str(media_root).casefold() in probe.json()["url"].casefold()
+            and Path(probe.json()["url"]).parent == media
         ):
             break
         time.sleep(1)
@@ -176,7 +178,9 @@ def test_clipboard_to_model_and_reloaded_history(app_server, tmp_path):
         assert res.ok, res.status
         source = res.json()["url"]
         print("UPLOAD", source, flush=True)
-        assert source.casefold().startswith(media_root.casefold())
+        assert Path(source).parent == media
+        if os.name == "nt":
+            assert not source.startswith("\\\\?\\")
         saved = Path(source).read_bytes()
         assert Image.open(BytesIO(saved)).convert("RGB").tobytes() == image.tobytes()
         editor.press("End")

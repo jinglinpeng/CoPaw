@@ -31,4 +31,4 @@ jobs:
           PYTHONUTF8: '1'
           QWENPAW_TELEMETRY_DISABLED: '1'
         run: |
-          python -m pytest -s -q --tb=short tests/integration/test_attachment_browser_acceptance.py
+          python -m pytest -s -q --tb=short tests/integration/test_attachment_browser_acceptance.py tests/unit/runtime/test_message_convert.py tests/unit/app/chats/test_windows_verbatim_paths.py
