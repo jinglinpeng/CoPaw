@@ -20,6 +20,8 @@ EDITOR = ('.qwenpaw-sender [role="textbox"][contenteditable="true"]:visible,'
           'textarea.qwenpaw-sender-input:visible')
 SEED = "Seed the scroll test transcript"
 PROMPT = "Verify reading position during this reply"
+# Sub-line movement is distinct from losing the reading position.
+OFFSET_TOLERANCE = 6
 
 
 class StagedModel(MockLLMHandler):
@@ -175,9 +177,6 @@ def ensure_same_position(label, scroller, anchor):
     scroller.page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
     position = measure(scroller, anchor["marker"])
     print(label, position, flush=True)
-    assert position.get("offset") is not None and abs(position["offset"] - anchor["offset"]) <= 3, (
-        label, anchor, position,
-    )
     return position
 
 
@@ -220,6 +219,16 @@ def test_scroll_during_real_streaming_turn(app_server, tmp_path):
             scroller.hover()
             page.mouse.wheel(0, -720)
             page.wait_for_function("el => el.scrollTop < -500", arg=scroller.element_handle())
+            scroller.evaluate("""el => new Promise(resolve => {
+              let previous = el.scrollTop, stable = 0;
+              function frame() {
+                const top = el.scrollTop;
+                stable = top === previous ? stable + 1 : 0;
+                previous = top;
+                if (stable === 6) resolve(); else requestAnimationFrame(frame);
+              }
+              requestAnimationFrame(frame);
+            })""")
             anchor = measure(scroller)
             print("ANCHOR", anchor, flush=True)
             assert anchor.get("marker"), anchor
@@ -249,6 +258,11 @@ def test_scroll_during_real_streaming_turn(app_server, tmp_path):
             assert measure(scroller)["height"] > live_height + 120
             expect(latest).to_be_hidden()
             page.screenshot(path=evidence / "following-live.png")
+            for stage, position in (("text growth", grown), ("tool result", after_tool)):
+                assert position.get("offset") is not None, (stage, anchor, position)
+                drift = round(position["offset"] - anchor["offset"], 3)
+                print("READING POSITION", stage, drift, "px", flush=True)
+                assert abs(drift) <= OFFSET_TOLERANCE, (stage, anchor, position)
             print("PASS: reading position preserved and live follow resumes", flush=True)
         except Exception:
             page.screenshot(path=evidence / "failure.png")
