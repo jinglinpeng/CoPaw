@@ -46,7 +46,7 @@ jobs:
   desktop:
     needs: build
     if: always() && (inputs.kind == 'baseline' || needs.build.result == 'success')
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 38
     steps:
       - uses: actions/checkout@v4
