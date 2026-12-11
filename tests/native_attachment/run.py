@@ -212,8 +212,6 @@ def main():
         model=server(stack,Model)+'/v1'
         env={**os.environ,'PROBE_ORIGIN':observer,'QWENPAW_WORKING_DIR':str(work),
              'QWENPAW_SECRET_DIR':str(temporary/'secrets'),'QWENPAW_TELEMETRY_DISABLED':'1','QWENPAW_AUTH_ENABLED':'false','UV_NO_SYNC':'1','PYTHONUTF8':'1','WEBKIT_DISABLE_DMABUF_RENDERER':'1'}
-        if windows:
-            env.update(WEBVIEW2_USER_DATA_FOLDER=str(temporary/'webview2'),WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222')
         vite=start_proc(stack,['node',str(repo/'tests/native_attachment/serve.mjs')],repo/'console',env,'vite.log')
         def vite_ready():
             if vite.poll() is not None: raise RuntimeError('Vite exited')
@@ -232,30 +230,50 @@ def main():
         original_doc=state['doc']
         send_action('reload' if state.get('path')=='/chat' else 'open-chat')
         wait('chat editor and file picker after model configuration',lambda:state.get('doc')!=original_doc and state.get('editor') and state.get('attach'),150)
-        page=None
         if windows:
-            from playwright.sync_api import sync_playwright
-            pw=stack.enter_context(sync_playwright())
-            browser=pw.chromium.connect_over_cdp('http://127.0.0.1:9222')
-            page=next(p for ctx in browser.contexts for p in ctx.pages if p.url.startswith('http://localhost:5173'))
-            assert page.evaluate("() => window.__TAURI_INTERNALS__.invoke('agent_host_state').then(s=>s.port)")==port
-            page.bring_to_front()
-            editor=page.locator('.qwenpaw-sender [role="textbox"][contenteditable="true"]:visible, textarea.qwenpaw-sender-input:visible').first
-            print('ATTACHED TO LIVE WEBVIEW2',page.url,flush=True)
+            import win32gui,win32process,win32con
+            handles=[]
+            def own(h,_):
+                if win32process.GetWindowThreadProcessId(h)[1]==desktop.pid and win32gui.IsWindowVisible(h) and win32gui.GetWindowText(h)=='QwenPaw Desktop':
+                    handles.append(h)
+            win32gui.EnumWindows(own,None)
+            assert handles, 'native Tauri main HWND missing'
+            hwnd=handles[0]
+            win32gui.ShowWindow(hwnd,win32con.SW_RESTORE)
+            def native_click(key):
+                point=state[key]
+                view=state['view']
+                w,h=win32gui.GetClientRect(hwnd)[2:]
+                xy=win32gui.ClientToScreen(hwnd,(round(point[0]*w/view[0]), round(point[1]*h/view[1])))
+                print('NATIVE WIN32 CLICK',key,point,xy,'client',w,h,'view',view,flush=True)
+                keyboard.click(*xy)
+            def foreground():
+                h=win32gui.GetForegroundWindow()
+                return (win32gui.GetClassName(h),win32gui.GetWindowText(h)) if h else ('','')
         else:
             activate(desktop.pid)
         img=temporary/'selected image.png'
         original=Image.new('RGB',(17,9),(18,127,214))
         original.save(img)
-        if page is not None:
+        if windows:
             if entry=='picker':
-                with page.expect_file_chooser() as chooser:
-                    page.locator('[data-composer-tool="attach"]:visible').click()
-                chooser.value.set_files(img)
+                native_click('attachPoint')
+                wait('Windows Open file dialog',lambda: foreground()[0]=='#32770',15)
+                print('NATIVE DIALOG',foreground(),flush=True)
+                import win32clipboard as cb
+                cb.OpenClipboard()
+                try:
+                    cb.EmptyClipboard()
+                    cb.SetClipboardText(str(img),cb.CF_UNICODETEXT)
+                finally: cb.CloseClipboard()
+                keyboard.hotkey('alt','n')
+                keyboard.hotkey('ctrl','a')
+                keyboard.hotkey('ctrl','v')
+                keyboard.press('enter')
             else:
-                editor.click()
+                native_click('editorPoint')
                 set_clipboard(img,stack)
-                page.keyboard.press('Control+v')
+                keyboard.hotkey('ctrl','v')
         elif entry=='picker':
             send_action('focus-attach')
             wait('visible attachment button focused',lambda:state.get('attachFocused'))
@@ -271,10 +289,10 @@ def main():
         assert Image.open(BytesIO(saved)).convert('RGB').tobytes()==original.tobytes()
         if entry=='picker': assert saved==img.read_bytes()
         print('UPLOAD',entry,len(saved),saved_path.name,flush=True)
-        if page is not None:
-            editor.click()
-            page.keyboard.insert_text('Describe the attached test image')
-            editor.press('Enter')
+        if windows:
+            native_click('editorPoint')
+            keyboard.write('Describe the attached test image',.035)
+            keyboard.press('enter')
         else:
             send_action('focus-editor')
             wait('editor ready for message',lambda:state.get('editorFocused'))
@@ -296,6 +314,10 @@ def main():
 if __name__=='__main__':
     try: main()
     except Exception:
+        if windows:
+            import win32gui
+            h=win32gui.GetForegroundWindow()
+            print('FAIL FOREGROUND', (win32gui.GetClassName(h),win32gui.GetWindowText(h)) if h else None,flush=True)
         print('FAILED STAGE',stage,'last UI report',state,flush=True)
         for log in [temporary/'desktop.log',work/'runtime/shared/launcher.log',temporary/'vite.log']:
             if log.exists(): print(log.name,log.read_text(encoding='utf-8',errors='replace')[-6500:],flush=True)

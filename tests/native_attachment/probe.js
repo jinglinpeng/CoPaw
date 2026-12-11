@@ -12,7 +12,7 @@ for (const evt of ['change', 'paste', 'click']) {
     if (file || attach || evt === 'paste') {
       events.push({evt, trusted:e.isTrusted, file, attach:!!attach,
         names:file?[...e.target.files].map(f=>f.name):[],
-        types:evt==='paste'?[...e.clipboardData.items].map(v=>v.type):[]});
+        formats:Array.from(e.clipboardData?.types??[]),files:e.clipboardData?.files.length,types:evt==='paste'?[...e.clipboardData.items].map(v=>v.type):[]});
     }
   }, true);
 }
@@ -21,7 +21,8 @@ async function tick() {
   try {
     if (host?.phase !== 'ready') host = await window.__TAURI_INTERNALS__?.invoke('agent_host_state');
     const editor = find(editorSelector), attach = find('[data-composer-tool="attach"]');
-    const report = {doc:id, ua:navigator.userAgent, port:host?.port, phase:host?.phase,
+    const geom=el=>{if(!el)return null;const r=el.getBoundingClientRect();let x=r.x+r.width/2,y=r.y+r.height/2;return [x,y,document.elementFromPoint(x,y)?.outerHTML.slice(0,100)]};
+    const report = {view:[innerWidth,innerHeight,devicePixelRatio],attachPoint:geom(attach),editorPoint:geom(editor),doc:id, ua:navigator.userAgent, port:host?.port, phase:host?.phase,
       path:location.pathname, url:location.origin, editor:!!editor, attach:!!attach,
       attachFocused:!!attach && document.activeElement===attach, editorFocused:!!editor && (document.activeElement===editor||editor.contains(document.activeElement)),
       body:document.body.innerText.slice(-390), events:events.slice(-8), imageProof};

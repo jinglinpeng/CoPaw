@@ -26,6 +26,12 @@ jobs:
       QWENPAW_TELEMETRY_DISABLED: '1'
     steps:
       - uses: actions/checkout@v4
+      - if: matrix.version == 'base'
+        name: Check out only the PR base upload implementation for the paired control
+        run: |
+          git fetch --no-tags --depth=1 origin 869401d454740f6641a938216cc9126387b20e6c
+          git restore --source=FETCH_HEAD -- src/qwenpaw/app/routers/console.py
+          git diff --exit-code FETCH_HEAD -- src console
       - uses: actions/download-artifact@v4
         with:
           name: native-shell-${{ runner.os }}
@@ -40,12 +46,14 @@ jobs:
         with:
           node-version-file: .nvmrc
       - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
       - name: Prepare desktop development runtime and verifier
         run: |
           mkdir -p console/src-tauri/target/debug
           tar -xzf native-shell.tar.gz -C console/src-tauri/target/debug
           uv venv .venv --python 3.11
-          uv pip install -e . pytest pillow pyautogui "playwright; sys_platform == 'win32'" "pywin32; sys_platform == 'win32'"
+          uv pip install -e . pytest pillow pyautogui "pywin32; sys_platform == 'win32'"
           npm ci --prefix console --no-audit --no-fund
       - name: Drive native clipboard or native file picker, send to model and reload
         run: |
