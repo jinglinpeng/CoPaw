@@ -1,20 +1,28 @@
-name: Verify chat reading position during streaming
+name: Verify streaming scroll in native macOS desktop
 on: workflow_dispatch
 permissions:
   contents: read
+  actions: read
 jobs:
-  chromium:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  macos-desktop:
+    runs-on: macos-latest
+    timeout-minutes: 18
     env:
+      PYTHONUTF8: '1'
       QWENPAW_TELEMETRY_DISABLED: '1'
-      QWENPAW_INTEGRATION_HTTP_TIMEOUT: '90'
     steps:
       - uses: actions/checkout@v4
-      - name: Confirm the application matches upstream main
+      - name: Confirm upstream app and identical native shell sources
         run: |
           git fetch --depth=1 origin daf4fbcc6ebaf3936bdf51ccac465cd2aa51932d
           git diff --exit-code FETCH_HEAD HEAD -- src console pyproject.toml
+          git fetch --depth=1 origin 656189dceaaf5be49e7ca8d748ffaa90fc2b0ee1
+          git diff --exit-code FETCH_HEAD HEAD -- console/src-tauri
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-shell-macOS
+          run-id: 48705898019
+          github-token: ${{ github.token }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -22,19 +30,18 @@ jobs:
         with:
           node-version-file: .nvmrc
       - uses: astral-sh/setup-uv@v6
-      - name: Set up QwenPaw and Chromium
+      - name: Prepare desktop executable and test dependencies
         run: |
+          mkdir -p console/src-tauri/target/debug
+          tar -xzf native-shell.tar.gz -C console/src-tauri/target/debug
           uv venv --python 3.11
-          uv pip install -e . pytest pytest-asyncio playwright
-          .venv/bin/python -m playwright install chromium --with-deps
+          uv pip install -e . pytest playwright pyautogui
           npm ci --prefix console --no-audit --no-fund
-      - name: Verify scroll anchoring and resuming live follow during an agent turn
-        run: |
-          mkdir -p "$RUNNER_TEMP/scroll-evidence"
-          QWENPAW_DEPENDENCY_STATE_DIR="$RUNNER_TEMP/dependency-state" SCROLL_EVIDENCE="$RUNNER_TEMP/scroll-evidence" \
-            .venv/bin/python -m pytest -q -s --tb=short tests/integration/test_chat_scroll_acceptance.py
+      - name: Scroll the actual WKWebView during a streamed response
+        run: uv run --no-sync python tests/native_scroll/run.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: chat-scroll-evidence
-          path: ${{ runner.temp }}/scroll-evidence/
+          name: macos-native-scroll-evidence
+          path: tests/native_scroll/evidence/
+          if-no-files-found: ignore
