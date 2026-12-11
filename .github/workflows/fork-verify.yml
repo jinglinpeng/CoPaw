@@ -11,6 +11,11 @@ on:
       build_run:
         description: 'Run ID of the native build for an existing-build retry'
         type: string
+      desktop_os:
+        description: 'Standard Apple Silicon image'
+        type: choice
+        options: [macos-15, macos-26]
+        default: macos-15
 permissions:
   contents: read
   actions: read
@@ -50,7 +55,7 @@ jobs:
   desktop:
     needs: build
     if: always() && (inputs.kind != 'fixed' || needs.build.result == 'success')
-    runs-on: macos-latest
+    runs-on: ${{ inputs.desktop_os }}
     timeout-minutes: 38
     steps:
       - uses: actions/checkout@v4
