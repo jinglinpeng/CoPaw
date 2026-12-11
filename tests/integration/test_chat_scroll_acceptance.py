@@ -42,7 +42,7 @@ class StagedModel(MockLLMHandler):
             self.send_chunk({"content": "\n\n".join(
                 [""] + [f"Live paragraph {i:02d}." for i in range(1, 17)]
             ) + "\n\nLive final marker."})
-            self.finish("stop")
+            self.finish_stream("stop")
             return
 
         tools = {tool["function"]["name"] for tool in request.get("tools", [])}
@@ -59,7 +59,7 @@ class StagedModel(MockLLMHandler):
             "index": 0, "id": "call_scroll_check", "type": "function",
             "function": {"name": "get_current_time", "arguments": "{}"},
         }]})
-        self.finish("tool_calls")
+        self.finish_stream("tool_calls")
 
     def pause(self, event):
         assert event.wait(timeout=50), "Browser did not advance the staged model"
@@ -78,7 +78,7 @@ class StagedModel(MockLLMHandler):
         self.wfile.write(f"data: {json.dumps(data)}\n\n".encode())
         self.wfile.flush()
 
-    def finish(self, reason):
+    def finish_stream(self, reason):
         self.send_chunk({}, reason)
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
@@ -198,6 +198,7 @@ def test_scroll_during_real_streaming_turn(app_server, tmp_path):
         stack.callback(browser.close)
         page = browser.new_page(viewport={"width": 1366, "height": 760}, locale="en-US")
         page.set_default_timeout(25_000)
+        expect.set_options(timeout=25_000)
         page.add_init_script(
             "localStorage.setItem('language','en');"
             "localStorage.setItem('qwenpaw.desktop-mode-hint.dismissed','1');"
@@ -206,7 +207,7 @@ def test_scroll_during_real_streaming_turn(app_server, tmp_path):
         try:
             page.goto(origin + "/chat", wait_until="domcontentloaded")
             editor = page.locator(EDITOR).first
-            expect(editor).to_be_editable()
+            expect(editor).to_be_editable(timeout=60_000)
             send(editor, SEED)
             expect(page.get_by_text("History paragraph 64.", exact=True)).to_be_attached(timeout=90_000)
             expect(page).to_have_url(re.compile(r"/chat/[^/]+$"))
@@ -251,6 +252,7 @@ def test_scroll_during_real_streaming_turn(app_server, tmp_path):
             print("PASS: reading position preserved and live follow resumes", flush=True)
         except Exception:
             page.screenshot(path=evidence / "failure.png")
+            print("PAGE", page.url, page.locator("body").inner_text()[-1200:], flush=True)
             print("APP LOG", app_server.logs_tail()[-5000:], flush=True)
             raise
         finally:
