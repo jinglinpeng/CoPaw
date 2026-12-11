@@ -237,11 +237,17 @@ def main():
         hwnd_b = wait('second launch opens a separate native window', lambda: window(b.pid), 120)
         assert b.pid != a.pid and hwnd_b != hwnd_a
         wait('A and B registered with same backend', lambda: registered_clients(record) == 2, 120)
-        doc_b = wait('B WebView2 attaches to the original port', lambda: next((
+        boot_b = wait('B WebView2 attaches to the original port', lambda: next((
             doc for doc, report in reports.copy().items()
             if doc not in before_b and report['port'] == port
             and report['phase'] == 'ready' and 'Edg/' in report['ua']
         ), None))
+        commands[boot_b] = 'open-chat'
+        doc_b = wait('B also loads its native chat workbench', lambda: next((
+            doc for doc, report in reports.copy().items()
+            if doc not in before_b and doc != boot_b and report['port'] == port
+            and report['phase'] == 'ready' and report['editorPoint'] and 'Mock Model' in report['body']
+        ), None), 90)
         assert_same_backend()
         print('SHARED', {'A': a.pid, 'B': b.pid, 'backendPid': pid, 'port': port}, flush=True)
         foreground(hwnd_b, top=False)
@@ -260,12 +266,6 @@ def main():
              reports[doc_a]['observed'] > restored_at and reports[doc_a]['path'] == chat
              and first_reply in reports[doc_a]['body'] and 'Mock Model' in reports[doc_a]['body']
              and reports[doc_a]['modelPoint'])
-        click(hwnd_a, doc_a, 'modelPoint')
-        wait('A opens session model settings', lambda: reports[doc_a]['chooseModelPoint'], 15)
-        click(hwnd_a, doc_a, 'chooseModelPoint')
-        wait('A can still open the model list', lambda: reports[doc_a]['modelListVisible'], 20)
-        # Click outside the picker to restore the original chat editor.
-        click(hwnd_a, doc_a, 'editorPoint')
         assert any(row['id'] == chat_id for row in request('GET', '/chats'))
         send(hwnd_a, doc_a, followup)
         wait('A renders the second reply in the same conversation', lambda:
@@ -273,6 +273,10 @@ def main():
              and first_reply in reports[doc_a]['body'])
         assert any(any(first in item for item in turn) and any(followup in item for item in turn)
                    for turn in messages), 'model did not receive both messages in one conversation'
+        click(hwnd_a, doc_a, 'modelPoint')
+        wait('A opens session model settings', lambda: reports[doc_a]['chooseModelPoint'], 15)
+        click(hwnd_a, doc_a, 'chooseModelPoint')
+        wait('A can still open the model list', lambda: reports[doc_a]['modelListVisible'], 20)
         assert_same_backend()
         proof = dict(a=a.pid, b=b.pid, backend=pid, port=port, backendInstance=record['instance'],
                      aDocument=doc_a, bDocument=doc_b, chat=chat, bExitCode=b.returncode,
