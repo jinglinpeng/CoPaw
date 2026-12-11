@@ -30,7 +30,8 @@ jobs:
         if: runner.os == 'Windows'
         run: python .github/qa9074/run_checks.py baseline
       - name: Apply the verified PR test file to the same upstream application
-        if: ${{ !cancelled() && (success() || failure()) }}
+        id: apply
+        if: ${{ !cancelled() }}
         run: |
           git fetch --no-tags --depth=1 https://github.com/agentscope-ai/QwenPaw.git refs/pull/9074/head
           test "$(git rev-parse FETCH_HEAD)" = c9f38faba3fa296c1035141ad6f34523ee27d1dd
@@ -39,7 +40,8 @@ jobs:
           git restore --source=FETCH_HEAD -- "$target"
           git diff --exit-code FETCH_HEAD -- "$target"
       - name: Run whole integration module and verify actual model tool outputs
+        if: ${{ !cancelled() && steps.apply.outcome == 'success' }}
         run: python .github/qa9074/run_checks.py integrated
       - name: Ensure the PR selects PowerShell even when the parent sets cmd.exe
-        if: runner.os == 'Windows' && success()
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.apply.outcome == 'success' }}
         run: python .github/qa9074/run_checks.py inherited-cmd
