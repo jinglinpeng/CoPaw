@@ -1,6 +1,11 @@
 name: QwenPaw native desktop chat external-link acceptance
 on:
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: JSON list of runner images
+        required: false
+        default: '["windows-latest","macos-latest"]'
 permissions:
   contents: read
   actions: read
@@ -9,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: ${{ fromJSON(inputs.platforms) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 22
     defaults:

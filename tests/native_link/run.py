@@ -142,7 +142,7 @@ def activate(pid):
         hwnd=windows_hwnd(pid)
         keys.press('alt')
         win32gui.ShowWindow(hwnd,win32con.SW_MAXIMIZE)
-        win32gui.SetForegroundWindow(hwnd)
+        win32gui.SetWindowPos(hwnd,win32con.HWND_TOPMOST,0,0,0,0,win32con.SWP_NOMOVE|win32con.SWP_NOSIZE|win32con.SWP_SHOWWINDOW)
     else:
         subprocess.run(['open','-a',str(repo/'console/src-tauri/target/debug/dev-bundle/QwenPaw Desktop.app')],check=True)
     time.sleep(1)
@@ -165,9 +165,11 @@ def native_click(pid,key):
     keys.click(*xy)
 
 def send(pid,message):
-    command('focus-editor')
-    wait('editor ready for native typing',lambda:state.get('editorFocused'))
-    if windows: native_click(pid,'editorPoint')
+    if windows:
+        native_click(pid,'editorPoint')
+    else:
+        command('focus-editor')
+    wait('editor ready for native typing',lambda:state.get('editorFocused'),20)
     keys.write(message,.045)
     wait('actual chat draft contains '+message,lambda:message in (state.get('editorText') or ''),15)
     keys.press('enter')
@@ -204,6 +206,9 @@ def main():
         time.sleep(1)
         assert not visits and not beacons,'destination loaded before user clicked'
         native_click(desktop.pid,'linkPoint')
+        if windows:
+            import win32gui, win32con
+            win32gui.SetWindowPos(windows_hwnd(desktop.pid),win32con.HWND_NOTOPMOST,0,0,0,0,win32con.SWP_NOACTIVATE|win32con.SWP_NOMOVE|win32con.SWP_NOSIZE)
         click=wait('trusted native mouse click on the rendered response',lambda:next((e for e in state.get('events',[]) if e['trusted'] and e['detail']==1 and e['href']==url),None),20)
         wait('destination requested and loaded by browser',lambda:beacons,80)
         assert beacons[-1]['url']==url and beacons[-1]['tauri'] is False
@@ -224,6 +229,10 @@ if __name__=='__main__':
     try:
         main()
     except Exception:
+        try:
+            keys.screenshot().save(out/'failure.png')
+        except Exception:
+            pass
         print('FAILED',stage,'last UI',state,'browser',foreground(),'visits',visits,'beacons',beacons,flush=True)
         for path in [temp/'desktop.log',temp/'vite.log',work/'runtime/shared/launcher.log']:
             if path.exists(): print(path.name,path.read_text(encoding='utf8',errors='replace')[-4500:],flush=True)
