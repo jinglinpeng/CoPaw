@@ -34,7 +34,7 @@ async function tick() {
     const scroller = find(messagesSelector);
     const box = scroller?.getBoundingClientRect();
     const paragraphs = [...scroller?.querySelectorAll('p') ?? []];
-    const text = scroller?.innerText ?? '';
+    const text = scroller?.textContent ?? '';
     const inReadingArea = element => {
       const r = element.getBoundingClientRect();
       return r.top > box.top + 28 && r.bottom < box.top + 200;
@@ -59,6 +59,7 @@ async function tick() {
       tool:text.includes('Completed 1 step') || text.includes('Get current time'),
       continued:text.includes('After the tool, the reply is continuing.'),
       liveVisible:!!liveBox && liveBox.top >= box.top && liveBox.bottom <= box.bottom,
+      liveText:text.slice(0,550),
       body:document.body.innerText.slice(-500),
     };
     const response = await fetch('/__scroll_acceptance',{

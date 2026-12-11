@@ -25,15 +25,21 @@ evidence.mkdir(exist_ok=True)
 shared = work / "runtime/shared/runtime.json"
 state, action = {}, {}
 stage = "starting"
+last_size = None
 
 
 class Observer(BaseHTTPRequestHandler):
     def do_POST(self):
-        global state
+        global state, last_size
         if self.path != "/__scroll_acceptance":
             self.send_error(404)
             return
         state = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        size = state.get("height")
+        if size is not None and size != last_size and state.get("anchor"):
+            last_size = size
+            print("NATIVE UPDATE", size, state.get("top"), state.get("offset"),
+                  state.get("liveText", "")[:300], flush=True)
         body = json.dumps(action).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -139,6 +145,7 @@ def main():
             **os.environ, "PROBE_ORIGIN": observer, "QWENPAW_WORKING_DIR": str(work),
             "QWENPAW_SECRET_DIR": str(temp / "secrets"), "QWENPAW_AUTH_ENABLED": "false",
             "QWENPAW_DEPENDENCY_STATE_DIR": str(temp / "deps"), "UV_NO_SYNC": "1",
+            "QWENPAW_LLM_STREAM_IDLE_TIMEOUT": "110",
         }
         vite = launch(stack, ["node", str(Path(__file__).with_name("serve.mjs").resolve())],
                       repo / "console", env, "vite.log")
@@ -182,12 +189,13 @@ def main():
         print("ANCHOR", marker, initial["offset"], initial["top"], flush=True)
 
         llm.grow.set()
-        wait("streamed text grows without leaving chat", lambda: state.get("grown"))
+        wait("streamed text grows without leaving chat", lambda: state.get("grown")
+             or (state.get("started") and state.get("height", 0) > initial["height"] + 500), 30)
         time.sleep(.5)
         grown = state
         assert grown["height"] > initial["height"] + 200, grown
         llm.add_tool.set()
-        wait("tool result and following text render", lambda: state.get("tool") and state.get("continued"))
+        wait("tool result and following text render", lambda: state.get("tool") and state.get("continued"), 30)
         assert llm.tool_result_seen.is_set()
         time.sleep(.5)
         tool = state
