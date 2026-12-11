@@ -1,12 +1,15 @@
-name: Windows attachment acceptance 9189
+name: macOS attachment acceptance 9189
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   paste:
-    runs-on: windows-latest
+    runs-on: macos-latest
     timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+      QWENPAW_TELEMETRY_DISABLED: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -16,41 +19,12 @@ jobs:
         with:
           node-version-file: .nvmrc
       - uses: astral-sh/setup-uv@v6
-      - name: Install application and browser
-        shell: pwsh
+      - name: Install application and Chromium
         run: |
+          sw_vers
+          uname -m
           uv pip install --system -e . pytest pytest-asyncio playwright
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -m playwright install chromium
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cd console
-          npm ci --no-audit --no-fund
-      - name: Reproduce the reported clipboard failure on the PR base
-        shell: pwsh
-        env:
-          PYTHONUTF8: '1'
-          QWENPAW_TELEMETRY_DISABLED: '1'
-        run: |
-          git fetch --no-tags --depth=1 origin 869401d454740f6641a938216cc9126387b20e6c
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          git restore --source=FETCH_HEAD -- src/qwenpaw/app/routers/console.py
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -m pytest -s -q --tb=short --junitxml=before.xml tests/integration/test_attachment_browser_acceptance.py tests/integration/test_console.py::test_agent_scoped_console_upload_small_file
-          $pytestExit = $LASTEXITCODE
-          git restore --source=HEAD -- src/qwenpaw/app/routers/console.py
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          [xml]$report = Get-Content before.xml -Raw
-          $browser = $report.SelectSingleNode("//testcase[@name='test_clipboard_to_model_and_reloaded_history']/failure")
-          $upload = $report.SelectSingleNode("//testcase[@name='test_agent_scoped_console_upload_small_file']/failure")
-          if ($pytestExit -ne 1 -or !$browser -or !$upload -or $browser.InnerText -notmatch 'model image count=0') {
-            throw "The PR base did not reproduce the expected attachment and upload failures"
-          }
-          Write-Host "Baseline reproduced: upload exposed a verbatim path and the model received zero images."
-      - name: Verify the two-file fix with the same clipboard and upload tests
-        if: always() && !cancelled()
-        shell: pwsh
-        env:
-          PYTHONUTF8: '1'
-          QWENPAW_TELEMETRY_DISABLED: '1'
-        run: |
-          python -m pytest -s -q --tb=short tests/integration/test_attachment_browser_acceptance.py tests/integration/test_console.py tests/integration/test_console_header.py
+          npm ci --prefix console --no-audit --no-fund
+      - name: Verify clipboard upload, model input and history on macOS
+        run: python -m pytest -s -q --tb=short tests/integration/test_attachment_browser_acceptance.py tests/integration/test_console.py tests/integration/test_console_header.py

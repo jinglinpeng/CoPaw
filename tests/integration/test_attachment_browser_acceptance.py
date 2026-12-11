@@ -173,7 +173,7 @@ def test_clipboard_to_model_and_reloaded_history(app_server, tmp_path):
             lambda r: r.request.method == "POST"
             and r.url.split("?")[0].endswith("/console/upload")
         ) as uploaded:
-            page.keyboard.press("Control+v")
+            page.keyboard.press("ControlOrMeta+v")
         res = uploaded.value
         assert res.ok, res.status
         source = res.json()["url"]
