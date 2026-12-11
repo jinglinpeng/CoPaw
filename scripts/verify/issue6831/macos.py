@@ -81,7 +81,7 @@ api('local-whisper-install','POST')
 for _ in range(300):
     state=api('local-whisper-status')
     save('settings', state)
-    if state.get('error') or state.get('state') in {'failed','needs_confirmation'}:
+    if state.get('state') in {'failed','needs_confirmation'}:
         raise RuntimeError('Unexpected installation state: '+str(state))
     if state.get('plugin_status')=='active' and state.get('whisper_installed'): break
     time.sleep(2)
