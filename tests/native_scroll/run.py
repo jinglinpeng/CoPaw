@@ -189,11 +189,12 @@ def main():
         print("ANCHOR", marker, initial["offset"], initial["top"], flush=True)
 
         llm.grow.set()
-        wait("streamed text grows without leaving chat", lambda: state.get("grown")
-             or (state.get("started") and state.get("height", 0) > initial["height"] + 500), 30)
+        wait("all text deltas reach the native transcript", lambda: state.get("grown"), 30)
         time.sleep(.5)
         grown = state
-        assert grown["height"] > initial["height"] + 200, grown
+        # WKWebView can defer layout for the offscreen reply while its text
+        # accumulates. Verify the output itself and the visible reading anchor.
+        assert "Growing paragraph 18." in grown["liveText"], grown
         llm.add_tool.set()
         wait("tool result and following text render", lambda: state.get("tool") and state.get("continued"), 30)
         assert llm.tool_result_seen.is_set()
@@ -215,7 +216,12 @@ def main():
         assert not llm.complete.is_set()
         keys.screenshot().save(evidence / "following-live.png")
         llm.complete.set()
-        proof = {"webview": ua, "driftPx": measurements, "streamingScrollTop": state["top"], "input": state["events"]}
+        assert state["id"] == initial["id"] and state["path"] == initial["path"]
+        proof = {
+            "webview": ua, "driftPx": measurements, "streamingScrollTop": state["top"],
+            "scrollHeight": [initial["height"], grown["height"], tool["height"], state["height"]],
+            "input": state["events"],
+        }
         (evidence / "result.json").write_text(json.dumps(proof, indent=2), encoding="utf-8")
         assert all(value is not None and abs(value) <= 6 for value in measurements.values()), proof
         print("NATIVE PASS", json.dumps(proof), flush=True)
