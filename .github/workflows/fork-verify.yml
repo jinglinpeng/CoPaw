@@ -1,36 +1,56 @@
-name: Build native QwenPaw shells for attachment acceptance
-on: workflow_dispatch
+name: Drive the QwenPaw native desktop attachment UI
+on:
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: JSON array of platform and attachment entry point
+        required: true
+        default: '[{"os":"windows-latest","entry":"picker"},{"os":"windows-latest","entry":"paste"},{"os":"macos-latest","entry":"picker"},{"os":"macos-latest","entry":"paste"},{"os":"ubuntu-24.04","entry":"picker"},{"os":"ubuntu-24.04","entry":"paste"}]'
 permissions:
   contents: read
+  actions: read
 defaults:
   run:
     shell: bash
 jobs:
-  build:
+  native:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        include: ${{ fromJSON(inputs.cases) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 20
     env:
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_INCREMENTAL: 0
+      ATTACHMENT_ENTRY: ${{ matrix.entry }}
+      PYTHONUTF8: '1'
+      QWENPAW_TELEMETRY_DISABLED: '1'
     steps:
       - uses: actions/checkout@v4
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libgtk-3-dev libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build the QwenPaw desktop executable from the PR
-        working-directory: console/src-tauri
-        run: |
-          mkdir -p binaries/{qwenpaw-backend,python-runtime,channel-runtime,node-runtime}
-          cargo build --locked --bin qwenpaw-desktop
-          exe=qwenpaw-desktop
-          if [[ "$RUNNER_OS" == Windows ]]; then exe=qwenpaw-desktop.exe; fi
-          tar -czf ../../native-shell.tar.gz -C target/debug "$exe"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: native-shell-${{ runner.os }}
-          path: native-shell.tar.gz
-          retention-days: 3
+          run-id: 48705898019
+          github-token: ${{ github.token }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libayatana-appindicator3-1 openbox xdotool xclip xauth xvfb dbus-x11
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - uses: astral-sh/setup-uv@v6
+      - name: Prepare desktop development runtime and verifier
+        run: |
+          mkdir -p console/src-tauri/target/debug
+          tar -xzf native-shell.tar.gz -C console/src-tauri/target/debug
+          uv venv .venv --python 3.11
+          uv pip install -e . pytest pillow pyautogui "pywin32; sys_platform == 'win32'"
+          npm ci --prefix console --no-audit --no-fund
+      - name: Drive native clipboard or native file picker, send to model and reload
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" bash -c 'openbox >/tmp/openbox.log 2>&1 & exec uv run --no-sync python tests/native_attachment/run.py'
+          else
+            uv run --no-sync python tests/native_attachment/run.py
+          fi
