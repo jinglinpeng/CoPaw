@@ -77,13 +77,24 @@ initial=api('local-whisper-status')
 save('initial', initial)
 assert initial['ffmpeg_installed'] == (kind=='fixed'),initial
 api('transcription-provider-type','PUT',{'transcription_provider_type':'local_whisper'})
-api('local-whisper-install','POST')
+deadline = time.monotonic() + 240
+while True:
+    try:
+        api('local-whisper-install','POST')
+        break
+    except error.HTTPError as exc:
+        detail = json.loads(exc.read())['detail']
+        if exc.code != 503 or detail != 'Backend is still starting; retry shortly' or time.monotonic() >= deadline:
+            raise RuntimeError(f'Install returned HTTP {exc.code}: {detail}') from exc
+        time.sleep(2)
 for _ in range(300):
     state=api('local-whisper-status')
     save('settings', state)
     if state.get('state') in {'failed','needs_confirmation'}:
         raise RuntimeError('Unexpected installation state: '+str(state))
-    if state.get('plugin_status')=='active' and state.get('whisper_installed'): break
+    if state.get('plugin_status')=='active' and state.get('whisper_installed') and state['state'] != 'installing': break
+    if state.get('error') and state['state'] == 'missing':
+        raise RuntimeError('Plugin installation failed: '+str(state))
     time.sleep(2)
 else: raise RuntimeError('Local Whisper plugin not ready: '+str(state))
 assert state['ffmpeg_installed'] == (kind=='fixed'),state
