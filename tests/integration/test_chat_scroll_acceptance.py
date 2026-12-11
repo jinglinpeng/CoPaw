@@ -239,7 +239,8 @@ def test_scroll_during_real_streaming_turn(app_server, tmp_path):
             assert grown["height"] > anchor["height"] + 200, (anchor, grown)
 
             model.add_tool.set()
-            expect(page.get_by_text("Get current time", exact=True)).to_be_attached()
+            # The expanded tool card can collapse after the tool returns.
+            expect(page.get_by_text(re.compile(r"^Completed 1 steps?$"))).to_be_attached()
             expect(page.get_by_text("After the tool, the reply is continuing.", exact=True)).to_be_attached()
             assert model.tool_result_seen.is_set()
             after_tool = ensure_same_position("AFTER TOOL AND TOOL RESULT", scroller, anchor)
