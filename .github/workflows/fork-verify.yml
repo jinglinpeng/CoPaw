@@ -5,7 +5,7 @@ on:
     inputs:
       kind:
         type: choice
-        options: [baseline, fixed, existing-build]
+        options: [baseline, fixed, existing-build, compare-existing]
         required: true
         default: baseline
       build_run:
@@ -64,18 +64,23 @@ jobs:
           python-version: '3.11'
       - uses: astral-sh/setup-uv@v6
       - name: Obtain the official matching baseline
-        if: inputs.kind == 'baseline'
+        if: inputs.kind == 'baseline' || inputs.kind == 'compare-existing'
         run: |
           mkdir -p release
           curl -fsSL --retry 3 -o release/baseline-macOS.zip https://github.com/agentscope-ai/QwenPaw/releases/download/v2.3.1-beta.3/QwenPaw-Tauri-2.3.1b3-macOS.zip
           echo 'ba043c7c258b40e10cdbec650b335e618e14ad16bdf951740731139e0ca8bfd0  release/baseline-macOS.zip' | shasum -a 256 -c -
+          if [[ '${{ inputs.kind }}' == 'compare-existing' ]]; then
+            mkdir -p "$RUNNER_TEMP/baseline-app"
+            ditto -x -k release/baseline-macOS.zip "$RUNNER_TEMP/baseline-app"
+            mv release/baseline-macOS.zip "$RUNNER_TEMP/baseline.zip"
+          fi
       - uses: actions/download-artifact@v4
         if: inputs.kind == 'fixed'
         with:
           name: patched-apple-silicon-app
           path: release
       - uses: actions/download-artifact@v4
-        if: inputs.kind == 'existing-build'
+        if: inputs.kind == 'existing-build' || inputs.kind == 'compare-existing'
         with:
           run-id: ${{ inputs.build_run }}
           github-token: ${{ github.token }}
@@ -107,10 +112,19 @@ jobs:
         env:
           KIND: ${{ inputs.kind == 'baseline' && 'baseline' || 'fixed' }}
         run: python scripts/verify/issue6831/macos.py "$KIND" "$RUNNER_TEMP/app/QwenPaw Desktop.app" "$RUNNER_TEMP/probe/data"
+      - name: Compare the official desktop on the same Apple Silicon machine
+        if: ${{ !cancelled() && inputs.kind == 'compare-existing' }}
+        run: |
+          mkdir -p evidence/fixed "$RUNNER_TEMP/probe/baseline"
+          for evidence_file in evidence/*.json; do
+            if [[ -f "$evidence_file" ]]; then mv "$evidence_file" evidence/fixed/; fi
+          done
+          cp -Rc "$RUNNER_TEMP/probe/data/plugin_runtime" "$RUNNER_TEMP/probe/baseline/"
+          python scripts/verify/issue6831/macos.py baseline "$RUNNER_TEMP/baseline-app/QwenPaw Desktop.app" "$RUNNER_TEMP/probe/baseline"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: "evidence-${{ inputs.kind }}"
-          path: evidence/*.json
+          path: evidence/**/*.json
           if-no-files-found: ignore
           retention-days: 3
