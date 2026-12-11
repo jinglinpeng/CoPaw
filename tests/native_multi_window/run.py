@@ -215,7 +215,7 @@ def main():
         commands[bootstrap] = 'open-chat'
         doc_a = wait('A displays the configured chat model', lambda: next((
             doc for doc, report in reports.copy().items()
-            if doc != bootstrap and report['modelPoint'] and report['editorPoint']
+            if doc != bootstrap and report['modelPoint'] and report['editorPoint'] and 'Mock Model' in report['body']
         ), None), 150)
         hwnd_a = wait('A native window exists', lambda: window(a.pid))
         foreground(hwnd_a)
@@ -258,10 +258,14 @@ def main():
         restored_at = time.monotonic()
         wait('restored A still shows its original chat and selected model', lambda:
              reports[doc_a]['observed'] > restored_at and reports[doc_a]['path'] == chat
-             and first_reply in reports[doc_a]['body'] and reports[doc_a]['modelPoint'])
+             and first_reply in reports[doc_a]['body'] and 'Mock Model' in reports[doc_a]['body']
+             and reports[doc_a]['modelPoint'])
         click(hwnd_a, doc_a, 'modelPoint')
+        wait('A opens session model settings', lambda: reports[doc_a]['chooseModelPoint'], 15)
+        click(hwnd_a, doc_a, 'chooseModelPoint')
         wait('A can still open the model list', lambda: reports[doc_a]['modelListVisible'], 20)
-        keys.press('esc')
+        # Click outside the picker to restore the original chat editor.
+        click(hwnd_a, doc_a, 'editorPoint')
         assert any(row['id'] == chat_id for row in request('GET', '/chats'))
         send(hwnd_a, doc_a, followup)
         wait('A renders the second reply in the same conversation', lambda:

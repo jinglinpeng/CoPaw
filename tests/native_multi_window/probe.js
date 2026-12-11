@@ -18,9 +18,8 @@ async function tick() {
     const background = [...document.querySelectorAll('dialog[open] button')].find(
       button => button.textContent.trim() === 'Run in background',
     );
-    const model = [...document.querySelectorAll('button[aria-controls][aria-expanded]')].find(
-      button => button.textContent.includes('Mock Model') && visible(button),
-    );
+    const model = find('button[aria-label="Thinking intensity"]');
+    const chooseModel = find('button[class*="modelChoice"]');
     const modelRegion = [...document.querySelectorAll('[role="region"][aria-label]')].find(
       region => region.getAttribute('aria-label') === 'Models' && visible(region),
     );
@@ -29,6 +28,7 @@ async function tick() {
       editorPoint: center(editor), editorText: editor?.value ?? editor?.innerText,
       editorFocused: !!editor && (document.activeElement === editor || editor.contains(document.activeElement)),
       backgroundPoint: center(background), modelPoint: center(model),
+      chooseModelPoint: center(chooseModel),
       modelListVisible: !!modelRegion?.innerText.includes('Mock Model'),
       view: [innerWidth, innerHeight], body: document.body.innerText.slice(-1800),
     };
