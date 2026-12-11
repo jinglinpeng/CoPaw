@@ -146,7 +146,7 @@ def activate(pid):
                 break
     time.sleep(.8)
 
-def set_clipboard(image):
+def set_clipboard(image, stack):
     if darwin:
         subprocess.run(['osascript','-e','on run argv','-e','set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)','-e','end run',str(image)],check=True)
     elif windows:
@@ -160,7 +160,23 @@ def set_clipboard(image):
             cb.SetClipboardData(cb.CF_DIB,data.getvalue()[14:])
         finally: cb.CloseClipboard()
     else:
-        subprocess.run(['xclip','-selection','clipboard','-target','image/png','-i',str(image)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        script = """import gi,sys
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gdk, Gtk, GdkPixbuf
+cb=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+cb.set_image(GdkPixbuf.Pixbuf.new_from_file(sys.argv[1]))
+Gtk.main()
+"""
+        proc=subprocess.Popen(['/usr/bin/python3','-c',script,str(image)])
+        stack.callback(proc.terminate)
+        def os_has_image():
+            r=subprocess.run(['xclip','-selection','clipboard','-target','image/png','-out'],capture_output=True,timeout=5)
+            if r.returncode==0 and r.stdout:
+                with Image.open(BytesIO(r.stdout)) as native, Image.open(image) as expected:
+                    return native.convert('RGB').tobytes()==expected.convert('RGB').tobytes()
+            return False
+        wait('GTK clipboard exports original image pixels',os_has_image,10)
+        print('CLIPBOARD TARGETS',subprocess.check_output(['xclip','-selection','clipboard','-target','TARGETS','-out'],text=True),flush=True)
 
 def choose_file(image):
     keyboard.press('space')
@@ -177,10 +193,18 @@ def choose_file(image):
         keyboard.hotkey('alt','n')
         keyboard.write(str(image),.015)
     else:
+        title=lambda:subprocess.run(['xdotool','getactivewindow','getwindowname'],capture_output=True,text=True).stdout.strip()
+        print('DIALOG WINDOWS',subprocess.run(['wmctrl','-l'],capture_output=True,text=True).stdout,flush=True)
+        dialog=wait('native file chooser window',lambda:title() if any(t in title().lower() for t in ['open','select','choose','file upload']) else None,15)
+        print('DIALOG',dialog,flush=True)
         keyboard.hotkey('ctrl','l')
         time.sleep(.3)
         subprocess.run(['xdotool','type','--clearmodifiers',str(image)],check=True)
     keyboard.press('enter')
+    if sys.platform.startswith('linux'):
+        time.sleep(1.5)
+        if title()==dialog:
+            keyboard.press('enter')
 
 def main():
     with ExitStack() as stack:
@@ -188,6 +212,8 @@ def main():
         model=server(stack,Model)+'/v1'
         env={**os.environ,'PROBE_ORIGIN':observer,'QWENPAW_WORKING_DIR':str(work),
              'QWENPAW_SECRET_DIR':str(temporary/'secrets'),'QWENPAW_TELEMETRY_DISABLED':'1','QWENPAW_AUTH_ENABLED':'false','UV_NO_SYNC':'1','PYTHONUTF8':'1','WEBKIT_DISABLE_DMABUF_RENDERER':'1'}
+        if windows:
+            env.update(WEBVIEW2_USER_DATA_FOLDER=str(temporary/'webview2'),WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222')
         vite=start_proc(stack,['node',str(repo/'tests/native_attachment/serve.mjs')],repo/'console',env,'vite.log')
         def vite_ready():
             if vite.poll() is not None: raise RuntimeError('Vite exited')
@@ -206,18 +232,38 @@ def main():
         original_doc=state['doc']
         send_action('reload' if state.get('path')=='/chat' else 'open-chat')
         wait('chat editor and file picker after model configuration',lambda:state.get('doc')!=original_doc and state.get('editor') and state.get('attach'),150)
-        activate(desktop.pid)
+        page=None
+        if windows:
+            from playwright.sync_api import sync_playwright
+            pw=stack.enter_context(sync_playwright())
+            browser=pw.chromium.connect_over_cdp('http://127.0.0.1:9222')
+            page=next(p for ctx in browser.contexts for p in ctx.pages if p.url.startswith('http://localhost:5173'))
+            assert page.evaluate("() => window.__TAURI_INTERNALS__.invoke('agent_host_state').then(s=>s.port)")==port
+            page.bring_to_front()
+            editor=page.locator('.qwenpaw-sender [role="textbox"][contenteditable="true"]:visible, textarea.qwenpaw-sender-input:visible').first
+            print('ATTACHED TO LIVE WEBVIEW2',page.url,flush=True)
+        else:
+            activate(desktop.pid)
         img=temporary/'selected image.png'
         original=Image.new('RGB',(17,9),(18,127,214))
         original.save(img)
-        if entry=='picker':
+        if page is not None:
+            if entry=='picker':
+                with page.expect_file_chooser() as chooser:
+                    page.locator('[data-composer-tool="attach"]:visible').click()
+                chooser.value.set_files(img)
+            else:
+                editor.click()
+                set_clipboard(img,stack)
+                page.keyboard.press('Control+v')
+        elif entry=='picker':
             send_action('focus-attach')
             wait('visible attachment button focused',lambda:state.get('attachFocused'))
             choose_file(img)
         else:
             send_action('focus-editor')
             wait('visible chat editor focused',lambda:state.get('editorFocused'))
-            set_clipboard(img)
+            set_clipboard(img,stack)
             keyboard.hotkey('command' if darwin else 'ctrl','v')
         saved_path=wait('UI uploaded PNG',lambda: next(iter(media.glob('*.png')),None),60)
         assert any(e['trusted'] and (e['evt']=='change' and e['file'] if entry=='picker' else e['evt']=='paste' and any(t.startswith('image/') for t in e['types'])) for e in wait('trusted input from OS',lambda: [e for e in state.get('events',[]) if e['evt']==('change' if entry=='picker' else 'paste')],15)),state
@@ -225,11 +271,16 @@ def main():
         assert Image.open(BytesIO(saved)).convert('RGB').tobytes()==original.tobytes()
         if entry=='picker': assert saved==img.read_bytes()
         print('UPLOAD',entry,len(saved),saved_path.name,flush=True)
-        send_action('focus-editor')
-        wait('editor ready for message',lambda:state.get('editorFocused'))
-        time.sleep(.6)
-        keyboard.write('Describe the attached test image',.035)
-        keyboard.press('enter')
+        if page is not None:
+            editor.click()
+            page.keyboard.insert_text('Describe the attached test image')
+            editor.press('Enter')
+        else:
+            send_action('focus-editor')
+            wait('editor ready for message',lambda:state.get('editorFocused'))
+            time.sleep(.6)
+            keyboard.write('Describe the attached test image',.035)
+            keyboard.press('enter')
         wait('model received identical image',lambda:saved in received,120)
         print('MODEL received exact uploaded PNG bytes:',len(saved),flush=True)
         wait('conversation response persisted',lambda:'/chat/' in state.get('path','') and MOCK_LLM_RESPONSE in state.get('body',''),90)
