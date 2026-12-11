@@ -243,7 +243,8 @@ def test_scroll_during_real_streaming_turn(app_server, tmp_path):
             expect(page.get_by_text("After the tool, the reply is continuing.", exact=True)).to_be_attached()
             assert model.tool_result_seen.is_set()
             after_tool = ensure_same_position("AFTER TOOL AND TOOL RESULT", scroller, anchor)
-            assert after_tool["children"] > grown["children"], (grown, after_tool)
+            # The renderer can insert the tool card inside the turn's bubble.
+            assert after_tool["height"] > grown["height"], (grown, after_tool)
 
             latest = page.get_by_role("button", name="Scroll to bottom")
             expect(latest).to_be_visible()
