@@ -1,11 +1,18 @@
-name: macOS attachment acceptance 9189
+name: Verify both attachment entry points on desktop operating systems
 on:
   workflow_dispatch:
 permissions:
   contents: read
+defaults:
+  run:
+    shell: bash
 jobs:
-  paste:
-    runs-on: macos-latest
+  attachments:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
       PYTHONUTF8: '1'
@@ -21,10 +28,17 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - name: Install application and Chromium
         run: |
-          sw_vers
-          uname -m
+          python -c 'import platform; print(platform.platform(), platform.machine())'
           uv pip install --system -e . pytest pytest-asyncio playwright
           python -m playwright install chromium
           npm ci --prefix console --no-audit --no-fund
-      - name: Verify clipboard upload, model input and history on macOS
-        run: python -m pytest -s -q --tb=short tests/integration/test_attachment_browser_acceptance.py tests/integration/test_console.py tests/integration/test_console_header.py
+      - name: Select a PNG with the attachment button, send and reload
+        id: picker
+        env:
+          ATTACHMENT_ENTRY: picker
+        run: python -m pytest -s -q --tb=short tests/integration/test_attachment_browser_acceptance.py
+      - name: Paste a PNG from the clipboard, send and reload
+        if: ${{ !cancelled() && (success() || steps.picker.outcome == 'failure') }}
+        env:
+          ATTACHMENT_ENTRY: paste
+        run: python -m pytest -s -q --tb=short tests/integration/test_attachment_browser_acceptance.py

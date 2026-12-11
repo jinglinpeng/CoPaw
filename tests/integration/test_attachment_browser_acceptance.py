@@ -32,7 +32,9 @@ def main_api(app, verb, path, **kw):
     return check(app.api_request(verb, "/api" + path, **kw))
 
 
-def test_clipboard_to_model_and_reloaded_history(app_server, tmp_path):
+def test_attachment_to_model_and_reloaded_history(app_server, tmp_path):
+    entry = os.environ["ATTACHMENT_ENTRY"]
+    assert entry in {"picker", "paste"}
     app = app_server
     repo = Path(__file__).resolve().parents[2]
     media = app.working_dir / "clipboard media"
@@ -164,25 +166,38 @@ def test_clipboard_to_model_and_reloaded_history(app_server, tmp_path):
         image = Image.new("RGB", (17, 9), (17, 131, 211))
         buf = BytesIO()
         image.save(buf, format="PNG")
-        page.evaluate(
-            """async b64=>{const image=await (await fetch('data:image/png;base64,'+b64)).blob();await navigator.clipboard.write([new ClipboardItem({'image/png':image})]);}""",
-            base64.b64encode(buf.getvalue()).decode(),
-        )
-        editor.click()
+        if entry == "picker":
+            selected = tmp_path / "selected image.png"
+            selected.write_bytes(buf.getvalue())
+        else:
+            page.evaluate(
+                """async b64=>{const image=await (await fetch('data:image/png;base64,'+b64)).blob();await navigator.clipboard.write([new ClipboardItem({'image/png':image})]);}""",
+                base64.b64encode(buf.getvalue()).decode(),
+            )
         with page.expect_response(
             lambda r: r.request.method == "POST"
             and r.url.split("?")[0].endswith("/console/upload")
         ) as uploaded:
-            page.keyboard.press("ControlOrMeta+v")
+            if entry == "picker":
+                with page.expect_file_chooser() as chooser:
+                    page.locator('[data-composer-tool="attach"]:visible').click()
+                chooser.value.set_files(selected)
+            else:
+                editor.click()
+                page.keyboard.press("ControlOrMeta+v")
         res = uploaded.value
         assert res.ok, res.status
         source = res.json()["url"]
-        print("UPLOAD", source, flush=True)
+        print("UPLOAD", entry, res.status, source, flush=True)
         assert Path(source).parent.samefile(media)
         saved = Path(source).read_bytes()
         assert Image.open(BytesIO(saved)).convert("RGB").tobytes() == image.tobytes()
+        if entry == "picker":
+            assert res.json()["file_name"] == selected.name
+            assert saved == selected.read_bytes()
+        editor.click()
         editor.press("End")
-        page.keyboard.insert_text("Describe the pasted test image")
+        page.keyboard.insert_text("Describe this test image")
         sent = []
         page.on(
             "request",
