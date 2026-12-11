@@ -79,6 +79,22 @@ jobs:
         with:
           name: patched-apple-silicon-app
           path: release
+      - name: Wait for the native package if its upload is still running
+        if: inputs.kind == 'compare-existing' || inputs.kind == 'existing-build'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run }}
+        timeout-minutes: 15
+        run: |
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ ]]
+          while true; do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/jobs" --jq '.jobs[] | select(.name == "build") | .conclusion // .status')
+            case "$state" in
+              success) break ;;
+              failure|cancelled|timed_out|skipped) echo "Source build: $state"; exit 1 ;;
+            esac
+            sleep 30
+          done
       - uses: actions/download-artifact@v4
         if: inputs.kind == 'existing-build' || inputs.kind == 'compare-existing'
         with:
