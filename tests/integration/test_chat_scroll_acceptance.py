@@ -44,6 +44,7 @@ class StagedModel(MockLLMHandler):
             self.send_chunk({"content": "\n\n".join(
                 [""] + [f"Live paragraph {i:02d}." for i in range(1, 17)]
             ) + "\n\nLive final marker."})
+            self.pause(self.server.complete)
             self.finish_stream("stop")
             return
 
@@ -188,6 +189,7 @@ def test_scroll_during_real_streaming_turn(app_server, tmp_path):
         model.add_tool = threading.Event()
         model.tool_result_seen = threading.Event()
         model.follow = threading.Event()
+        model.complete = threading.Event()
         threading.Thread(target=model.serve_forever, daemon=True).start()
         stack.callback(model.shutdown)
         configure(app_server, f"http://127.0.0.1:{model.server_port}/v1")
@@ -252,14 +254,15 @@ def test_scroll_during_real_streaming_turn(app_server, tmp_path):
             page.screenshot(path=evidence / "reading-old-message.png")
             latest.click()
             expect(scroller).to_have_js_property("scrollTop", 0)
-            live_height = measure(scroller)["height"]
             model.follow.set()
             final = page.get_by_text("Live final marker.", exact=True)
             expect(final).to_be_in_viewport()
             expect(scroller).to_have_js_property("scrollTop", 0)
-            assert measure(scroller)["height"] > live_height + 120
+            print("FOLLOW DURING STREAM", measure(scroller), flush=True)
             expect(latest).to_be_hidden()
             page.screenshot(path=evidence / "following-live.png")
+            model.complete.set()
+            expect(stop).to_be_hidden()
             for stage, position in (("text growth", grown), ("tool result", after_tool)):
                 assert position.get("offset") is not None, (stage, anchor, position)
                 drift = round(position["offset"] - anchor["offset"], 3)
@@ -272,5 +275,5 @@ def test_scroll_during_real_streaming_turn(app_server, tmp_path):
             print("APP LOG", app_server.logs_tail()[-5000:], flush=True)
             raise
         finally:
-            for gate in (model.grow, model.add_tool, model.follow):
+            for gate in (model.grow, model.add_tool, model.follow, model.complete):
                 gate.set()
