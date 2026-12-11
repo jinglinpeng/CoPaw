@@ -239,13 +239,18 @@ def main():
             win32gui.EnumWindows(own,None)
             assert handles, 'native Tauri main HWND missing'
             hwnd=handles[0]
-            win32gui.ShowWindow(hwnd,win32con.SW_RESTORE)
+            win32gui.ShowWindow(hwnd,win32con.SW_MAXIMIZE)
+            win32gui.SetWindowPos(hwnd,win32con.HWND_TOPMOST,0,0,0,0,win32con.SWP_NOMOVE|win32con.SWP_NOSIZE|win32con.SWP_SHOWWINDOW)
+            wait('configured model visible in native window', lambda:'Mock Model' in state.get('body',''),45)
+            time.sleep(1.5)
             def native_click(key):
                 point=state[key]
                 view=state['view']
                 w,h=win32gui.GetClientRect(hwnd)[2:]
                 xy=win32gui.ClientToScreen(hwnd,(round(point[0]*w/view[0]), round(point[1]*h/view[1])))
                 print('NATIVE WIN32 CLICK',key,point,xy,'client',w,h,'view',view,flush=True)
+                hit=win32gui.WindowFromPoint(xy)
+                assert win32gui.GetAncestor(hit,2)==hwnd, ('Window obscured',xy,win32gui.GetClassName(hit),win32gui.GetWindowText(hit))
                 keyboard.click(*xy)
             def foreground():
                 h=win32gui.GetForegroundWindow()
@@ -257,19 +262,28 @@ def main():
         original.save(img)
         if windows:
             if entry=='picker':
-                native_click('attachPoint')
-                wait('Windows Open file dialog',lambda: foreground()[0]=='#32770',15)
-                print('NATIVE DIALOG',foreground(),flush=True)
-                import win32clipboard as cb
-                cb.OpenClipboard()
-                try:
-                    cb.EmptyClipboard()
-                    cb.SetClipboardText(str(img),cb.CF_UNICODETEXT)
-                finally: cb.CloseClipboard()
-                keyboard.hotkey('alt','n')
-                keyboard.hotkey('ctrl','a')
-                keyboard.hotkey('ctrl','v')
-                keyboard.press('enter')
+                def chooser_window():
+                    found=[]
+                    def collect(h,_):
+                        if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h)=='#32770' and win32gui.GetWindowText(h)=='Open':
+                            found.append(h)
+                    win32gui.EnumWindows(collect,None)
+                    return found[0] if found else None
+                for attempt in range(3):
+                    if chooser_window(): break
+                    native_click('attachPoint')
+                    time.sleep(2)
+                dlg=wait('Windows Open file dialog',chooser_window,12)
+                print('NATIVE DIALOG',win32gui.GetWindowText(dlg),flush=True)
+                edits=[]
+                def file_edit(h,_):
+                    if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h)=='Edit': edits.append(h)
+                win32gui.EnumChildWindows(dlg,file_edit,None)
+                assert edits, 'Windows file picker has no filename input'
+                edit=next((h for h in edits if 'ComboBox' in win32gui.GetClassName(win32gui.GetParent(h))),edits[-1])
+                win32gui.SendMessage(edit,win32con.WM_SETTEXT,0,str(img))
+                open_button=win32gui.GetDlgItem(dlg,win32con.IDOK)
+                win32gui.PostMessage(open_button,win32con.BM_CLICK,0,0)
             else:
                 native_click('editorPoint')
                 set_clipboard(img,stack)
