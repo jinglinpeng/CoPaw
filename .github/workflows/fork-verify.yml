@@ -1,44 +1,36 @@
-name: Verify both attachment entry points on desktop operating systems
-on:
-  workflow_dispatch:
+name: Build native QwenPaw shells for attachment acceptance
+on: workflow_dispatch
 permissions:
   contents: read
 defaults:
   run:
     shell: bash
 jobs:
-  attachments:
+  build:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
-      PYTHONUTF8: '1'
-      QWENPAW_TELEMETRY_DISABLED: '1'
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-      - uses: astral-sh/setup-uv@v6
-      - name: Install application and Chromium
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libgtk-3-dev libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the QwenPaw desktop executable from the PR
+        working-directory: console/src-tauri
         run: |
-          python -c 'import platform; print(platform.platform(), platform.machine())'
-          uv pip install --system -e . pytest pytest-asyncio playwright
-          python -m playwright install chromium
-          npm ci --prefix console --no-audit --no-fund
-      - name: Select a PNG with the attachment button, send and reload
-        id: picker
-        env:
-          ATTACHMENT_ENTRY: picker
-        run: python -m pytest -s -q --tb=short tests/integration/test_attachment_browser_acceptance.py
-      - name: Paste a PNG from the clipboard, send and reload
-        if: ${{ !cancelled() && (success() || steps.picker.outcome == 'failure') }}
-        env:
-          ATTACHMENT_ENTRY: paste
-        run: python -m pytest -s -q --tb=short tests/integration/test_attachment_browser_acceptance.py
+          mkdir -p binaries/{qwenpaw-backend,python-runtime,channel-runtime,node-runtime}
+          cargo build --locked --bin qwenpaw-desktop
+          exe=qwenpaw-desktop
+          if [[ "$RUNNER_OS" == Windows ]]; then exe=qwenpaw-desktop.exe; fi
+          tar -czf ../../native-shell.tar.gz -C target/debug "$exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-shell-${{ runner.os }}
+          path: native-shell.tar.gz
+          retention-days: 3
