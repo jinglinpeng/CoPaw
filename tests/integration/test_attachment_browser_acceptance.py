@@ -193,7 +193,7 @@ def test_attachment_to_model_and_reloaded_history(app_server, tmp_path):
         saved = Path(source).read_bytes()
         assert Image.open(BytesIO(saved)).convert("RGB").tobytes() == image.tobytes()
         if entry == "picker":
-            assert res.json()["file_name"] == selected.name
+            assert res.json()["file_name"] == "selected_image.png"
             assert saved == selected.read_bytes()
         editor.click()
         editor.press("End")
