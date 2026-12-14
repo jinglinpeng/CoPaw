@@ -14,7 +14,7 @@ from urllib import error, request
 kind = sys.argv[1]
 work = Path(os.environ['RUNNER_TEMP'])/'probe'
 app_arg = (work/'app.txt').read_text()
-data_arg = work/{'legacy':'old','priority':'priority','fixed':'data'}[kind]
+data_arg = work/{'legacy':'old','fixed':'data'}.get(kind,kind)
 mac = sys.platform=='darwin'
 windows = sys.platform=='win32'
 
@@ -22,21 +22,49 @@ app = Path(app_arg).resolve()
 data = Path(data_arg).resolve()
 evidence = Path('evidence') / kind
 evidence.mkdir(exist_ok=True,parents=True)
+exe = 'ffmpeg.exe' if windows else 'ffmpeg'
+tracer = work/('trace.exe' if windows else 'trace')
+preferred = work/'preferred'
+def place(directory):
+    target = directory/exe
+    if not directory.exists():
+        directory.mkdir(exist_ok=True,parents=True)
+    assert not os.path.lexists(target), target
+    if directory==Path('/usr/local/bin') and not os.access(directory,os.W_OK):
+        subprocess.run(['sudo','install','-m','755',str(tracer),str(target)],check=True)
+    else:
+        shutil.copy2(tracer,target)
+
+def key(path):
+    return os.path.normcase(os.path.normpath(str(path).removeprefix('\\\\?\\')))
+
 if mac:
     limited = '/usr/bin:/bin:/usr/sbin:/sbin'
     assert platform.machine() == 'arm64'
     assert Path('/opt/homebrew/bin/ffmpeg').is_file()
-    assert shutil.which('ffmpeg', path=limited) is None
-    formula = '/opt/homebrew/opt/ffmpeg/bin'
-    assert os.access(formula + '/ffmpeg',os.X_OK)
-    if kind == 'priority':
-        limited += ':/opt/homebrew/bin'
-        assert shutil.which('ffmpeg',path=limited) == '/opt/homebrew/bin/ffmpeg'
+    primary, secondary = Path('/opt/homebrew/bin'),Path('/usr/local/bin')
 else:
-    limited = os.environ['PATH']
     if windows:
-        limited = str(work/'bin') + os.pathsep + limited
-    assert shutil.which('ffmpeg',path=limited)
+        primary=Path(os.environ['ProgramFiles'])/'WinGet/Links'
+        secondary=Path(os.environ['LOCALAPPDATA'])/'Microsoft/WinGet/Links'
+        limited=os.pathsep.join(p for p in os.environ['PATH'].split(os.pathsep) if p and
+            key(p) not in (key(primary),key(secondary)) and not shutil.which('ffmpeg',path=p))
+    else:
+        primary, secondary = Path('/usr/local/bin'),Path.home()/'.local/bin'
+        limited = str(work/'without-ffmpeg')+':/usr/sbin:/sbin'
+    if kind == 'fixed':
+        place(secondary)
+    elif kind == 'both':
+        place(primary)
+assert not shutil.which('ffmpeg',path=limited),limited
+if kind == 'priority':
+    place(preferred)
+    limited = os.pathsep.join([str(preferred),limited,str(primary).lower() if windows else str(primary)])
+    expected_tool=preferred/exe
+    assert key(shutil.which('ffmpeg',path=limited))==key(expected_tool)
+else:
+    expected_tool=(primary if mac or kind=='both' else secondary)/exe
+print('Expected FFmpeg from',expected_tool,flush=True)
 assert not data.joinpath('runtime/shared/runtime.json').exists(), 'Must start cold'
 sample = evidence.parent/'jfk.flac'
 assert sample.read_bytes().startswith(b'fLaC')
@@ -50,11 +78,12 @@ def save(name, val):
 # Run the installed application through LaunchServices with a Finder-style PATH.
 # Restrict what is inherited by the app; keep build credentials out of its environment.
 app_env = {'PATH':limited, 'QWENPAW_WORKING_DIR':str(data),'XDG_CACHE_HOME':str(data.parent/'cache'),
+           'WHISPER_PROBE':str(evidence.resolve()),
            'QWENPAW_TELEMETRY_DISABLED':'1','NUMBA_CACHE_DIR':str(data.parent/'numba')}
 if mac:
     subprocess.run(['/usr/bin/open','-n',str(app),*[part for k,v in app_env.items() for part in ('--env',f'{k}={v}')]],check=True)
 else:
-    child=subprocess.Popen([str(app)],env={**os.environ,**app_env},stdout=(work/'stdout.log').open('w'),stderr=(work/'stderr.log').open('w'))
+    child=subprocess.Popen([str(app)],env={**os.environ,**app_env},stdout=(work/(kind+'-stdout.log')).open('w'),stderr=(work/(kind+'-stderr.log')).open('w'))
 runtime_file = data/'runtime/shared/runtime.json'
 for _ in range(180):
     if runtime_file.exists():
@@ -75,15 +104,18 @@ if mac:
     path_match=re.search(r'(?:^|\s)PATH=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)',cmd_env)
     assert path_match, 'PATH not found for backend'
     backend_path=path_match.group(1)
-    suffix = limited if kind=='priority' else limited + ':' + formula
+    suffix = limited
+    for d in (primary, secondary):
+        if d.is_dir() and str(d) not in limited.split(':'):
+            suffix += ':'+str(d)
     expected = str(app/'Contents/Resources/binaries/qwenpaw-backend') + ':' + suffix
     print('Backend PATH:',backend_path,flush=True)
     assert backend_path==expected,(backend_path,expected)
     ffmpeg=shutil.which('ffmpeg',path=backend_path)
-    assert ffmpeg == ('/opt/homebrew/bin/ffmpeg' if kind=='priority' else formula + '/ffmpeg'),ffmpeg
+    assert ffmpeg == str(expected_tool),ffmpeg
 else:
     assert child.poll() is None,child.returncode
-    ffmpeg=shutil.which('ffmpeg',path=limited)
+    ffmpeg=str(expected_tool)
 launch={'arch':platform.machine(),'os':platform.platform(),'app':app.name,'ffmpeg':ffmpeg,
     'ffmpeg_version':run(ffmpeg,'-version').splitlines()[0],
     'audio_sha256':hashlib.sha256(sample.read_bytes()).hexdigest()}
@@ -154,3 +186,17 @@ if code!=200:
                     print(line[:440],flush=True)
 save('result',{'plugin':version,'plugin_sha256':digest,'kind':kind,'http':code,'body':response})
 assert code==200 and 'your country can do for you' in response['text'].lower(), response
+if not mac or kind=='priority':
+    actual=(evidence/'selected.txt').read_text()
+    search=(evidence/'search.txt').read_text().split(os.pathsep)
+    print('Actual FFmpeg during decoding:',actual,flush=True)
+    print('Tool directories:',[p for p in search if key(p) in (key(preferred),key(primary),key(secondary))],flush=True)
+    save('trace',{'actual':actual,'expected':str(expected_tool),'dirs':[p for p in search if key(p) in (key(preferred),key(primary),key(secondary))]})
+    assert key(actual)==key(expected_tool), (actual,expected_tool)
+    entries=[key(p) for p in search]
+    for d in (primary,secondary):
+        assert entries.count(key(d))==int(d.is_dir()),(d,entries.count(key(d)))
+    if primary.is_dir() and secondary.is_dir():
+        assert entries.index(key(primary))<entries.index(key(secondary))
+    if kind=='priority':
+        assert entries.index(key(preferred))<entries.index(key(primary))

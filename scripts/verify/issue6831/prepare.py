@@ -34,6 +34,17 @@ else:
 print("Native app",app,"bundled Python",py,flush=True)
 assert app.exists() and py.is_file()
 (work/"app.txt").write_text(str(app))
+ffmpeg = Path('/opt/homebrew/bin/ffmpeg') if mac else work/'bin/ffmpeg.exe' if windows else Path('/usr/bin/ffmpeg')
+assert ffmpeg.is_file()
+os.environ['REAL_FFMPEG'] = str(ffmpeg)
+run("rustc", "--edition=2021", Path(__file__).with_name("trace.rs"), "-o", work/("trace.exe" if windows else "trace"))
+if not windows and not mac:
+    # Preserve desktop utilities while excluding /usr/bin/ffmpeg and /bin/ffmpeg from PATH.
+    mirror = work/'without-ffmpeg'
+    mirror.mkdir()
+    for entry in Path('/usr/bin').iterdir():
+        if entry.name != 'ffmpeg' and not entry.is_dir():
+            (mirror/entry.name).symlink_to(entry)
 get("https://raw.githubusercontent.com/openai/whisper/v20250625/tests/jfk.flac",Path("evidence/jfk.flac"),"63a4b1e4c1dc655ac70961ffbf518acd249df237e5a0152faae9a4a836949715")
 sha="ed3a0b6b1c0edf879ad9b11b1af5a0e6ab5db9205f891f668f8b0e6c6326e34e"
 get(f"https://openaipublic.azureedge.net/main/whisper/models/{sha}/base.pt",work/"cache/whisper/base.pt",sha)
@@ -52,3 +63,6 @@ if mac:
     old.mkdir(parents=True,exist_ok=True)
     for name in ("plugin.py","plugin.json","README.md"):
         shutil.copy2(Path('baseline/plugins/transcription/local-whisper')/name,old/name)
+else:
+    for kind in ('both','priority'):
+        shutil.copytree(data/'plugin_runtime', work/kind/'plugin_runtime',copy_function=os.link)
