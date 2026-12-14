@@ -1,23 +1,92 @@
-name: QwenPaw 6831 native desktop acceptance
-run-name: '6831 packaged Whisper 42f5e4eef on ${{ inputs.targets }}'
+name: QwenPaw Linux desktop acceptance
+run-name: "6831 Linux desktop build and Whisper acceptance 89977a566"
 on:
   workflow_dispatch:
-    inputs:
-      targets:
-        type: string
-        default: '["macos-26","windows-latest","ubuntu-24.04"]'
-      run:
-        type: string
-        default: '49228219193'
 permissions:
   contents: read
   actions: read
 jobs:
-  native:
+  package:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.targets) }}
+        os: [ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 89977a566975319614d82bc905748c9e91e8fac0
+          persist-credentials: false
+          submodules: recursive
+      - name: Check source revision
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 89977a566975319614d82bc905748c9e91e8fac0
+          git log -1 --oneline
+          mkdir -p dist
+      - name: Linux build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential curl file libtbb12 pkgconf libgtk-3-dev libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev xvfb
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install packaging
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check formatting of the backend command
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          rustup component add rustfmt
+          rustfmt --edition 2021 --check console/src-tauri/src/backend/command.rs
+      - uses: negrutiu/nsis-install@v2
+        if: runner.os == 'Windows'
+      - name: Build native desktop release
+        if: runner.os != 'Windows'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            test "$(uname -m)" = arm64
+            bash scripts/pack-tauri/build_macos_pyinstaller.sh
+          else
+            bash scripts/pack-tauri/build_linux_pyinstaller.sh
+          fi
+      - name: Build native Windows desktop release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: |
+          ./scripts/pack-tauri/build_win_pyinstaller.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "console/src-tauri/target/release/bundle/nsis/*-setup.exe" "dist/QwenPaw-Tauri-Windows-setup.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-89977a566-${{ runner.os }}
+          path: |
+            dist/QwenPaw-Tauri-*-macOS.zip
+            dist/QwenPaw-Tauri-*-linux-*.deb
+            dist/QwenPaw-Tauri-Windows-setup.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+  native:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 33
     steps:
@@ -34,9 +103,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: desktop-42f5e4eef-${{ runner.os }}
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.run }}
+          name: desktop-89977a566-${{ runner.os }}
           path: release
       - uses: actions/setup-python@v5
         with:
@@ -71,7 +138,13 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           UV_HTTP_TIMEOUT: '120'
         run: python scripts/verify/issue6831/prepare.py
-      - name: Cold start the package, install the shipped plugin, check settings and transcribe
+      - name: Check the backend does not add a missing user bin directory
+        run: xvfb-run -a dbus-run-session -- python scripts/verify/issue6831/desktop.py missing
+        env:
+          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
+          WEBKIT_DISABLE_COMPOSITING_MODE: '1'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+      - name: Cold start, install the shipped plugin and transcribe with /usr/local/bin
         shell: bash
         env:
           WEBKIT_DISABLE_DMABUF_RENDERER: '1'
@@ -86,7 +159,7 @@ jobs:
       - name: Verify an existing plugin without a reinstall or repair
         if: runner.os == 'macOS' && success()
         run: python scripts/verify/issue6831/desktop.py legacy
-      - name: Verify system fallback wins over a second ffmpeg in the user directory
+      - name: Verify an explicitly inherited user directory wins over /usr/local/bin
         if: runner.os != 'macOS' && !cancelled()
         shell: bash
         env:
@@ -115,7 +188,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: verification-42f5e4eef-${{ runner.os }}
+          name: verification-89977a566-${{ runner.os }}
           path: evidence/**/*.json
           if-no-files-found: ignore
           retention-days: 5

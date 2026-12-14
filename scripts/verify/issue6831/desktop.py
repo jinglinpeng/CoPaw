@@ -52,18 +52,22 @@ else:
     else:
         primary, secondary = Path('/usr/local/bin'),Path.home()/'.local/bin'
         limited = str(work/'without-ffmpeg')+':/usr/sbin:/sbin'
-    if kind == 'fixed':
+    if kind == 'missing':
         place(secondary)
-    elif kind == 'both':
+    elif kind == 'fixed':
         place(primary)
 assert not shutil.which('ffmpeg',path=limited),limited
-if kind == 'priority':
+if kind == 'both':
+    limited += os.pathsep + str(secondary)
+    expected_tool = secondary/exe
+    assert key(shutil.which('ffmpeg',path=limited))==key(expected_tool)
+elif kind == 'priority':
     place(preferred)
     limited = os.pathsep.join([str(preferred),limited,str(primary).lower() if windows else str(primary)])
     expected_tool=preferred/exe
     assert key(shutil.which('ffmpeg',path=limited))==key(expected_tool)
 else:
-    expected_tool=(primary if mac or kind=='both' else secondary)/exe
+    expected_tool=None if kind=='missing' else primary/exe
 print('Expected FFmpeg from',expected_tool,flush=True)
 assert not data.joinpath('runtime/shared/runtime.json').exists(), 'Must start cold'
 sample = evidence.parent/'jfk.flac'
@@ -115,9 +119,9 @@ if mac:
     assert ffmpeg == str(expected_tool),ffmpeg
 else:
     assert child.poll() is None,child.returncode
-    ffmpeg=str(expected_tool)
+    ffmpeg=str(expected_tool) if expected_tool else None
 launch={'arch':platform.machine(),'os':platform.platform(),'app':app.name,'ffmpeg':ffmpeg,
-    'ffmpeg_version':run(ffmpeg,'-version').splitlines()[0],
+    'ffmpeg_version':run(ffmpeg,'-version').splitlines()[0] if ffmpeg else None,
     'audio_sha256':hashlib.sha256(sample.read_bytes()).hexdigest()}
 if mac:
     launch.update(inherited_path=limited,backend_path=backend_path)
@@ -135,6 +139,10 @@ def api(name,method='GET',payload=None):
 
 initial=api('local-whisper-status')
 save('initial', initial)
+if kind=='missing':
+    assert (secondary/exe).exists() and not initial['ffmpeg_installed'],initial
+    print('PASS: user-only FFmpeg outside the launcher PATH remains outside backend discovery')
+    sys.exit(0)
 assert initial['ffmpeg_installed'],initial
 api('transcription-provider-type','PUT',{'transcription_provider_type':'local_whisper'})
 if kind=='legacy':
@@ -194,9 +202,9 @@ if not mac or kind=='priority':
     save('trace',{'actual':actual,'expected':str(expected_tool),'dirs':[p for p in search if key(p) in (key(preferred),key(primary),key(secondary))]})
     assert key(actual)==key(expected_tool), (actual,expected_tool)
     entries=[key(p) for p in search]
-    for d in (primary,secondary):
-        assert entries.count(key(d))==int(d.is_dir()),(d,entries.count(key(d)))
-    if primary.is_dir() and secondary.is_dir():
-        assert entries.index(key(primary))<entries.index(key(secondary))
+    assert entries.count(key(primary))==1
+    assert entries.count(key(secondary))==int(kind=='both')
+    if kind=='both':
+        assert entries.index(key(secondary))<entries.index(key(primary))
     if kind=='priority':
         assert entries.index(key(preferred))<entries.index(key(primary))
