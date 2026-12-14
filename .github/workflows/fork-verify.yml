@@ -1,4 +1,4 @@
-name: Compare macOS Dock icons in official QwenPaw app
+name: Compare QwenPaw icons in native macOS test bundles
 on:
   workflow_dispatch:
     inputs:
@@ -40,43 +40,46 @@ jobs:
           test "$(find "$RUNNER_TEMP/pr.iconset" -name '*.png' | wc -l)" -eq 10
           swiftc tests/native_macos_icon/check.swift -o "$RUNNER_TEMP/check"
           "$RUNNER_TEMP/check" --sizes "$RUNNER_TEMP/pr.iconset" | tee evidence/variants.txt
-      - name: Prepare two copies of the verified release and replace only the candidate icon
+      - name: Install two identical native Cocoa fixtures with the base and PR icon
         run: |
           set -eu
           cd "$RUNNER_TEMP"
-          curl -fLsS --retry 3 https://github.com/agentscope-ai/QwenPaw/releases/download/v2.3.1-beta.3/QwenPaw-Tauri-2.3.1b3-macOS.zip -o desktop.zip
-          echo "ba043c7c258b40e10cdbec650b335e618e14ad16bdf951740731139e0ca8bfd0  desktop.zip" | shasum -a 256 -c -
-          ditto -x -k desktop.zip unpacked
-          original="$RUNNER_TEMP/unpacked/QwenPaw Desktop.app"
-          name=$(plutil -extract CFBundleIconFile raw "$original/Contents/Info.plist")
-          name="${name%.icns}.icns"
-          echo "CFBundleIconFile = $name"
-          cmp "$original/Contents/Resources/$name" base.icns
-          mkdir -p "$HOME/Applications"
-          candidate="$HOME/Applications/QwenPaw Desktop.app"
-          baseline="$HOME/Applications/QwenPaw Before.app"
-          cp -cR "$original" "$candidate" || ditto "$original" "$candidate"
-          cp pr.icns "$candidate/Contents/Resources/$name"
-          cmp "$candidate/Contents/Resources/$name" pr.icns
-          cmp "$candidate/Contents/Info.plist" "$original/Contents/Info.plist"
-          cmp "$original/Contents/Resources/$name" base.icns
-          codesign --force --sign - --timestamp=none "$candidate"
-          codesign --verify "$candidate"
-          # Give only the control copy a separate identity to prevent Launch Services
-          # from treating the two Dock entries as the same application.
-          mv "$original" "$baseline"
-          plutil -replace CFBundleIdentifier -string io.agentscope.qwenpaw.icontest.before "$baseline/Contents/Info.plist"
-          plutil -replace CFBundleName -string 'QwenPaw Before' "$baseline/Contents/Info.plist"
-          plutil -replace CFBundleDisplayName -string 'QwenPaw Before' "$baseline/Contents/Info.plist"
-          codesign --force --sign - --timestamp=none "$baseline"
-          codesign --verify "$baseline"
-          cmp "$baseline/Contents/Resources/$name" base.icns
-          cmp "$candidate/Contents/Resources/$name" pr.icns
+          echo 'import AppKit
+          let app = NSApplication.shared
+          app.setActivationPolicy(.regular)
+          app.run()' > Icon.swift
+          swiftc Icon.swift -o Icon
+          file Icon
           lsreg=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-          "$lsreg" -f "$baseline" || true
-          "$lsreg" -f "$candidate" || true
-          echo "BASE_APP=$baseline" >> "$GITHUB_ENV"
-          echo "HEAD_APP=$candidate" >> "$GITHUB_ENV"
+          root=/Applications
+          if [[ ! -w "$root" ]]; then root="$HOME/Applications"; mkdir -p "$root"; fi
+          fixture() {
+            bundle="$root/$1.app"
+            mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+            cp Icon "$bundle/Contents/MacOS/"
+            cp "$2.icns" "$bundle/Contents/Resources/icon.icns"
+            plist="$bundle/Contents/Info.plist"
+            plutil -create xml1 "$plist"
+            plutil -insert CFBundleIdentifier -string "io.agentscope.qwenpaw.icontest.$2" "$plist"
+            plutil -insert CFBundleName -string "$1" "$plist"
+            plutil -insert CFBundleDisplayName -string "$1" "$plist"
+            plutil -insert CFBundleExecutable -string Icon "$plist"
+            plutil -insert CFBundlePackageType -string APPL "$plist"
+            plutil -insert CFBundleIconFile -string icon.icns "$plist"
+            plutil -insert CFBundleShortVersionString -string 1.0 "$plist"
+            plutil -insert CFBundleVersion -string 1 "$plist"
+            plutil -insert NSHighResolutionCapable -bool YES "$plist"
+            codesign --force --sign - --timestamp=none "$bundle"
+            codesign --verify "$bundle"
+            cmp "$bundle/Contents/Resources/icon.icns" "$2.icns"
+            "$lsreg" -f "$bundle"
+            echo "$3=$bundle" >> "$GITHUB_ENV"
+            open -g "$bundle"
+          }
+          fixture 'QwenPaw 1 Original' base BASE_APP
+          fixture 'QwenPaw 2 Updated' pr HEAD_APP
+          sleep 6
+          pgrep -fl 'Contents/MacOS/Icon' || true
       - name: Measure the app icons through NSWorkspace and render them in AppKit
         run: |
           set -eo pipefail
