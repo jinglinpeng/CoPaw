@@ -11,7 +11,8 @@ from urllib.request import urlopen, Request
 from urllib.error import HTTPError
 
 import psutil
-from playwright.sync_api import sync_playwright, Error
+from pywinauto import Desktop, mouse, keyboard
+from PIL import ImageGrab
 import win32gui
 import win32process
 import win32con
@@ -22,11 +23,13 @@ cfg = work / "config.json"
 evidence = Path("evidence")
 evidence.mkdir(exist_ok=True)
 result = []
-app = page = None
+app = None
+hwnd = None
+ui = Desktop(backend="uia")
 custom = "PA_hai"
-debug = "http://127.0.0.1:9222"
+
 labels = {}
-responses = []
+
 
 
 def wait(name, check, timeout=90):
@@ -37,14 +40,8 @@ def wait(name, check, timeout=90):
             value = check()
             if value:
                 return value
-        except (OSError, ValueError, KeyError, Error) as ex:
+        except Exception as ex:
             last = ex
-        if page and not page.is_closed():
-            try:
-                page.wait_for_timeout(300)
-                continue
-            except Error:
-                pass
         time.sleep(.3)
     raise RuntimeError(f"Timed out waiting for {name}: {last}")
 
@@ -80,116 +77,6 @@ def configure(agent):
     print("Changed only agents.active_agent while desktop and backend stopped:", agent)
 
 
-def capture(resp):
-    path = urlsplit(resp.url).path
-    if not path.startswith("/api/") or resp.request.method != "GET":
-        return
-    agent = resp.request.headers.get("x-agent-id")
-    if agent and resp.status == 200 and (path.startswith("/api/chats") or path.startswith("/api/models/active")):
-        responses.append((path, agent, resp))
-
-
-def launch(stage, profile="normal"):
-    global app, page, hwnd, base, backend, browser, responses
-    page = None
-    responses = []
-    env = dict(os.environ, QWENPAW_WORKING_DIR=str(work), QWENPAW_SECRET_DIR=str(root/"secret"),
-               WEBVIEW2_USER_DATA_FOLDER=str(root/profile),
-               WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9222")
-    (root/profile).mkdir(exist_ok=True)
-    app = subprocess.Popen([os.environ["DESKTOP_EXE"]], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print("Launch", stage, "profile", profile, "pid", app.pid)
-    wait("native CDP", lambda: get(debug+"/json/version"))
-    browser = pw.chromium.connect_over_cdp(debug, timeout=30000)
-    context = browser.contexts[0]
-    context.on("response", capture)
-    page = wait("packaged WebView2", lambda: next((p for p in context.pages if p.evaluate("!!window.__TAURI_INTERNALS__")), None))
-    page.set_default_timeout(18000)
-    hwnd = wait("desktop window", desktop_window)
-    win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
-    ua = page.evaluate("navigator.userAgent")
-    assert "Edg/" in ua, ua
-    print("Native window", hwnd, "origin", page.evaluate("location.origin"), ua)
-    def ready():
-        h = page.evaluate("window.__TAURI_INTERNALS__.invoke('agent_host_state')")
-        return h["port"] if h["phase"]=="ready" else None
-    port = wait("Tauri backend ready", ready, 160)
-    base = f"http://127.0.0.1:{port}/api"
-    pid = wait("backend PID", lambda: next((c.pid for c in psutil.net_connections(kind="tcp") if c.status=="LISTEN" and c.laddr.port==port and c.pid), None))
-    backend = psutil.Process(pid)
-    print("Backend",pid,backend.name(),port,get(base+"/version"),"active_agent",read_config()["agents"].get("active_agent"))
-    print("Page path",page.evaluate("location.pathname"))
-    def selector():
-        return page.locator('[class*="selectedAgentLabel"]:visible').count()
-    def show_menu():
-        if selector():
-            return True
-        expand=page.locator('button[aria-label="Expand sidebar"]:visible')
-        if expand.count():
-            expand.first.click(timeout=2000)
-        return False
-    wait("agent label", show_menu, 55)
-    page.wait_for_timeout(1700)
-
-
-def quit_desktop():
-    global page
-    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-    button = page.locator('dialog[open] footer button').last
-    button.wait_for(state="visible")
-    print("Selected native window close action:",button.inner_text())
-    try:
-        button.click(timeout=15000)
-    except Error:
-        if app.poll() is None:
-            app.wait(35)
-    assert app.wait(70)==0
-    page = None
-    wait("backend exit", lambda: not backend.is_running(), 45)
-    def cdp_down():
-        try:
-            get(debug+"/json/version")
-        except OSError:
-            return True
-    wait("WebView2 closed",cdp_down,25)
-    print("Fully quit",app.pid,backend.pid)
-    time.sleep(1)
-
-
-def label():
-    return page.locator('[class*="selectedAgentLabel"]:visible').first.inner_text().strip()
-
-
-def snapshot(stage):
-    page.wait_for_timeout(1400)
-    selected=label()
-    stored=page.evaluate("""() => ({
-      local: JSON.parse(localStorage.getItem('qwenpaw-agent-storage'))?.state?.selectedAgent,
-      last: localStorage.getItem('qwenpaw-last-used-agent'),
-      tab: JSON.parse(sessionStorage.getItem('qwenpaw-agent-storage'))?.state?.selectedAgent
-    })""")
-    row=dict(stage=stage,desktop=app.pid,backend=backend.pid,config=read_config()["agents"].get("active_agent"),
-             label=selected,storage=stored,requests=sorted({(p,a) for p,a,_ in responses})[:14])
-    row["markers"]= [a for a in ("default",custom) if "History4182-"+a in page.locator("body").inner_text()]
-    result.append(row)
-    print("SAMPLE",json.dumps(row,ensure_ascii=False))
-    page.screenshot(path=str(evidence/f"{stage}.png"))
-    (evidence/"result.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
-    return selected
-
-
-def select(agent):
-    print("Switch via UI to",agent)
-    page.keyboard.press("Escape")
-    page.locator('[class*="selectedAgentLabel"]:visible').first.click()
-    opt=page.get_by_text("ID: "+agent, exact=True).first
-    opt.wait_for(state="visible")
-    responses.clear()
-    opt.click()
-    wait("selected "+agent,lambda: label()==labels[agent],20)
-    page.wait_for_timeout(1500)
-
-
 def setup():
     created=get(base+"/agents",{"id":custom,"name":custom,"language":"en"})
     assert created["id"]==custom,created.get("id")
@@ -205,50 +92,183 @@ def setup():
     print("Distinct chat markers created for both agents")
 
 
+def controls():
+    items=[]
+    for item in ui.window(handle=hwnd).descendants():
+        try:
+            name=item.window_text().strip()
+            rect=item.rectangle()
+            kind=item.element_info.control_type
+            if rect.width() and rect.height() and item.is_visible() and (name or kind=='ComboBox'):
+                items.append((name,kind,rect.left,rect.top,rect.right,rect.bottom))
+        except Exception:
+            pass
+    return items
+
+
+def click(item):
+    name,kind,l,t,r,b=item
+    print('Click',item)
+    point=((l+r)//2,(t+b)//2)
+    hit=win32gui.GetAncestor(win32gui.WindowFromPoint(point),2)
+    assert hit==hwnd,('Window obscured',hit,win32gui.GetWindowText(hit))
+    mouse.click(coords=point)
+
+
+def capture(stage):
+    ImageGrab.grab().save(evidence/(stage+'.png'))
+    items=controls() if hwnd and win32gui.IsWindow(hwnd) else []
+    (evidence/(stage+'-ui.json')).write_text(json.dumps(items,ensure_ascii=False,indent=1), encoding='utf-8')
+    print('Controls',stage,str([x[:2] for x in items if x[1] in ['Text','Button','ComboBox','ListItem']])[:680])
+    return items
+
+
+def match(text,items=None):
+    if items is None:
+        items=controls()
+    return next((x for x in items if x[0]==text and x[1] in ('Text','Button','ListItem','ComboBox','Hyperlink')),None)
+
+
+def agent_label(items):
+    for key in ('PA_hai','Default Agent','Default','默认智能体'):
+        if match(key,items):
+            return key
+
+
+def open_ui():
+    items=controls()
+    if agent_label(items):
+        return True
+    expand=match('Expand sidebar',items)
+    if expand:
+        click(expand)
+        time.sleep(.8)
+    return False
+
+
+def launch(stage,profile='normal'):
+    global app, hwnd, base, backend
+    hwnd=None
+    log=root/(stage+'.json')
+    env=dict(os.environ,QWENPAW_WORKING_DIR=str(work),QWENPAW_SECRET_DIR=str(root/'secret'),
+             WEBVIEW2_USER_DATA_FOLDER=str(root/profile),
+             WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f'--force-renderer-accessibility --log-net-log="{log}"')
+    (root/profile).mkdir(exist_ok=True)
+    app=subprocess.Popen([os.environ['DESKTOP_EXE']],env=env,cwd=Path(os.environ['DESKTOP_EXE']).parent,
+                         stdout=open(root/(stage+'.out'),'w'),stderr=subprocess.STDOUT)
+    print('Launch',stage,profile,'PID',app.pid)
+    hwnd=wait('QwenPaw window',desktop_window,50)
+    win32gui.ShowWindow(hwnd,win32con.SW_MAXIMIZE)
+    win32gui.SetWindowPos(hwnd,win32con.HWND_TOPMOST,0,0,0,0,win32con.SWP_NOMOVE|win32con.SWP_NOSIZE|win32con.SWP_SHOWWINDOW)
+    print('Native window',hwnd,win32gui.GetWindowText(hwnd))
+    def ready():
+        runtime=json.loads((work/'runtime/shared/runtime.json').read_text())
+        url=f'http://127.0.0.1:{runtime["port"]}/api'
+        if get(url+'/version'):
+            return url
+    base=wait('shared runtime',ready,145)
+    port=urlsplit(base).port
+    pid=wait('backend PID',lambda:next((c.pid for c in psutil.net_connections(kind='tcp') if c.status=='LISTEN' and c.laddr.port==port and c.pid),None))
+    backend=psutil.Process(pid)
+    print('Backend',pid,backend.name(),port,get(base+'/version'),'active_agent',read_config()['agents'].get('active_agent'))
+    print('WebView2 processes',len([p for p in psutil.Process(app.pid).children(recursive=True) if p.name().lower()=='msedgewebview2.exe']))
+    time.sleep(5)
+    capture(stage+'-boot')
+    wait('agent selector',open_ui,40)
+    time.sleep(2)
+
+
+def quit_desktop():
+    win32gui.PostMessage(hwnd,win32con.WM_CLOSE,0,0)
+    time.sleep(1)
+    capture('exit-'+str(app.pid))
+    action=wait('Quit completely',lambda: match('Quit completely'),15)
+    click(action)
+    assert app.wait(75)==0
+    wait('backend exit',lambda:not backend.is_running(),45)
+    print('Fully quit',app.pid,backend.pid)
+    time.sleep(2)
+
+
+def snapshot(stage):
+    time.sleep(2)
+    items=capture(stage)
+    label=agent_label(items)
+    displayed=' '.join(x[0] for x in items)
+    row=dict(stage=stage,desktop=app.pid,backend=backend.pid,config=read_config()['agents'].get('active_agent'),
+             label=label,markers=[a for a in ('default',custom) if 'History4182-'+a in displayed])
+    result.append(row)
+    print('SAMPLE',json.dumps(row,ensure_ascii=False))
+    (evidence/'result.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
+    return label
+
+
+def select(agent):
+    print('Switch via UI to',agent)
+    items=controls()
+    pick=match(agent_label(items),items)
+    click(pick)
+    time.sleep(.8)
+    items=capture('dropdown-'+agent)
+    option=match('ID: '+agent,items) or match(labels[agent],items)
+    if not option:
+        option=next((x for x in items if 'ID: '+agent in x[0] and x[1] in ('ListItem','Text')),None)
+    if not option:
+        raise RuntimeError('Missing option '+agent)
+    click(option)
+    time.sleep(2)
+    wait('switched to '+agent,lambda: agent_label(controls())==labels[agent],12)
+
+
 def test():
-    print("OS",platform.platform())
-    launch("setup")
-    labels["default"]=snapshot("01_initial")
+    print('OS',platform.platform())
+    launch('setup')
+    labels['default']=snapshot('01_initial')
     labels[custom]=custom
     setup()
     quit_desktop()
     configure(custom)
-    launch("config-only")
-    current=snapshot("02_config_only")
-    if current != custom:
+    launch('config-only')
+    current=snapshot('02_config_only')
+    if current!=custom:
         select(custom)
-    snapshot("03_ui_custom")
+    snapshot('03_ui_custom')
     quit_desktop()
-    configure("default")
-    launch("reopen-custom")
-    current=snapshot("04_reopen_custom")
-    if current != labels["default"]:
-        select("default")
-    snapshot("05_ui_default")
+    configure('default')
+    launch('reopen-custom')
+    current=snapshot('04_reopen_custom')
+    if current!=labels['default']:
+        select('default')
+    snapshot('05_ui_default')
     quit_desktop()
-    launch("reopen-default")
-    snapshot("06_reopen_default")
+    launch('reopen-default')
+    snapshot('06_reopen_default')
     quit_desktop()
     configure(custom)
-    launch("fresh-webview","clean")
-    snapshot("07_clean_profile")
+    launch('fresh-webview','clean')
+    snapshot('07_clean_profile')
     quit_desktop()
-    for ix,agent in ((2,custom),(3,custom),(4,"default"),(5,"default")):
+    for ix,agent in ((2,custom),(3,custom),(4,'default'),(5,'default')):
         row=result[ix]
-        assert row["label"]==labels[agent],row
-        assert any(a==agent and p.startswith("/api/chats") for p,a in row["requests"]) or row["markers"]==[agent],row
-    print("PASS: UI selections survive full Windows desktop and backend shutdowns in both directions.")
+        assert row['label']==labels[agent],row
+        assert row['markers']==[agent],row
+    print('PASS: UI selections and agent-specific chat histories survive full Windows desktop and backend shutdowns in both directions.')
 
 
-with sync_playwright() as pw:
-    try:
-        test()
-    except Exception:
-        if page and not page.is_closed():
-            try:
-                print("Visible text",page.locator("body").inner_text(timeout=3500)[:950])
-                print("Controls",page.evaluate("""() => Array.from(document.querySelectorAll('[role=combobox], [class*=AgentLabel], [aria-label]')).slice(0,28).map(x=>[x.getAttribute('class')?.slice(0,74),x.getAttribute('aria-label')])"""))
-                page.screenshot(path=str(evidence/"error.png"),timeout=5000)
-            except Error:
-                pass
-        raise
+try:
+    test()
+except Exception:
+    print('Desktop exit code',app.poll() if app else None,'work files',[x.name for x in work.glob('*')][:20])
+    if app and app.poll() is None:
+        print('Child processes',[p.name() for p in psutil.Process(app.pid).children(recursive=True)][:28])
+    items=capture('failure')
+    print('UI failure details',str(items)[:2300])
+    raise
+finally:
+    for logfile in root.glob('*.json'):
+        found=[]
+        for line in logfile.open(encoding='utf-8',errors='replace'):
+            if 'x-agent-id' in line.lower() and '/api/chats' in line:
+                import re
+                found+=re.findall(r'x-agent-id: (default|PA_hai)',line,re.I)
+        print('Chat request agent headers',logfile.name,found[:20])
