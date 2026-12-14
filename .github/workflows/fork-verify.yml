@@ -1,95 +1,86 @@
-name: QwenPaw 6831 native desktop acceptance
-run-name: '6831 packaged Whisper d5bc193e6 on ${{ inputs.targets }}'
+name: QwenPaw 6831 native desktop builds
+run-name: "6831 desktop packages 939361483 (${{ inputs.targets }})"
 on:
   workflow_dispatch:
     inputs:
       targets:
         type: string
-        default: '["macos-26","windows-latest","ubuntu-24.04"]'
-      run:
-        type: string
-        default: '49199456960'
+        default: '["macos-15", "windows-latest", "ubuntu-24.04"]'
 permissions:
   contents: read
-  actions: read
 jobs:
-  native:
+  package:
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.targets) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 33
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: scripts/verify/issue6831
+          ref: 93936148332169651c4e8d6a0c5fc6d865ddf45c
           persist-credentials: false
-      - uses: actions/checkout@v4
-        if: runner.os == 'macOS'
-        with:
-          ref: daf4fbcc6ebaf3936bdf51ccac465cd2aa51932d
-          path: baseline
-          sparse-checkout: plugins/transcription/local-whisper
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: desktop-d5bc193e6-${{ runner.os }}
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.run }}
-          path: release
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: false
-      - name: Install native Debian package, Xvfb and FFmpeg
+          submodules: recursive
+      - name: Check source revision
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 93936148332169651c4e8d6a0c5fc6d865ddf45c
+          git log -1 --oneline
+          mkdir -p dist
+      - name: Linux build prerequisites
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ./release/QwenPaw-Tauri-*-linux-*.deb libtbb12 dbus-x11 xvfb xauth ffmpeg
-          dpkg -S /usr/bin/qwenpaw-desktop
-      - name: Install NSIS package and provision FFmpeg
+          sudo apt-get install -y --no-install-recommends build-essential curl file libtbb12 pkgconf libgtk-3-dev libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev xvfb
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install packaging
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check formatting of the backend command
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          rustup component add rustfmt
+          rustfmt --edition 2021 --check console/src-tauri/src/backend/command.rs
+      - uses: negrutiu/nsis-install@v2
+        if: runner.os == 'Windows'
+      - name: Build native desktop release
+        if: runner.os != 'Windows'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            test "$(uname -m)" = arm64
+            bash scripts/pack-tauri/build_macos_pyinstaller.sh
+          else
+            bash scripts/pack-tauri/build_linux_pyinstaller.sh
+          fi
+      - name: Build native Windows desktop release
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          $installer = (Get-ChildItem release/*-setup.exe | Select-Object -First 1).FullName
-          $proc = Start-Process -FilePath $installer -ArgumentList "/S" -Wait -PassThru -NoNewWindow
-          if ($proc.ExitCode -ne 0) { throw "NSIS failed ($($proc.ExitCode))" }
-          Start-Sleep -Seconds 5
-          $roots = @("$env:LOCALAPPDATA\QwenPaw Desktop","$env:LOCALAPPDATA\Programs\QwenPaw Desktop","$env:ProgramFiles\QwenPaw Desktop","${env:ProgramFiles(x86)}\QwenPaw Desktop")
-          foreach ($hive in @("HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall","HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall","HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")) {
-            $roots += @(Get-ChildItem $hive -ErrorAction SilentlyContinue | Get-ItemProperty -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match "QwenPaw" -and $_.InstallLocation } | Select-Object -ExpandProperty InstallLocation)
-          }
-          $exe = Get-ChildItem -Path $roots -Filter qwenpaw-desktop.exe -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $exe) { throw "Native app missing after NSIS install" }
-          "NATIVE_EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          python -m pip install imageio-ffmpeg==0.6.0
-      - name: Verify the speech fixture and Whisper base weights, prepare native CPU dependencies
         env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          UV_HTTP_TIMEOUT: '120'
-        run: python scripts/verify/issue6831/prepare.py
-      - name: Cold start the package, install the shipped plugin, check settings and transcribe
-        shell: bash
-        env:
-          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
-          WEBKIT_DISABLE_COMPOSITING_MODE: '1'
-          LIBGL_ALWAYS_SOFTWARE: '1'
+          GITHUB_TOKEN: ${{ github.token }}
+          NODE_OPTIONS: --max-old-space-size=8192
         run: |
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a dbus-run-session -- python scripts/verify/issue6831/desktop.py fixed
-          else
-            python scripts/verify/issue6831/desktop.py fixed
-          fi
-      - name: Check whether repairing a preinstalled 1.0.0 also fixes it
-        if: runner.os == 'macOS' && success()
-        run: python scripts/verify/issue6831/desktop.py legacy
+          ./scripts/pack-tauri/build_win_pyinstaller.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "console/src-tauri/target/release/bundle/nsis/*-setup.exe" "dist/QwenPaw-Tauri-Windows-setup.exe"
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: verification-d5bc193e6-${{ runner.os }}
-          path: evidence/**/*.json
-          if-no-files-found: ignore
-          retention-days: 5
+          name: desktop-939361483-${{ runner.os }}
+          path: |
+            dist/QwenPaw-Tauri-*-macOS.zip
+            dist/QwenPaw-Tauri-*-linux-*.deb
+            dist/QwenPaw-Tauri-Windows-setup.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
