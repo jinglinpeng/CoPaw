@@ -21,10 +21,20 @@ assert platform.machine() == 'arm64'
 assert Path('/opt/homebrew/bin/ffmpeg').is_file()
 assert shutil.which('ffmpeg', path=limited) is None
 ffmpeg_bin = Path('/opt/homebrew/opt/ffmpeg/bin')
-if kind=='keg':
+if kind=='single':
+    import tempfile
+    tmp = tempfile.TemporaryDirectory(prefix='qwenpaw-ffmpeg-')
+    ffmpeg_bin = Path(tmp.name)
+    assert not ffmpeg_bin.stat().st_mode & 0o077
+    (ffmpeg_bin/'ffmpeg').symlink_to('/opt/homebrew/bin/ffmpeg')
+if kind in ('single','keg'):
     assert ffmpeg_bin.joinpath('ffmpeg').samefile('/opt/homebrew/bin/ffmpeg')
     limited += ':' + str(ffmpeg_bin)
-    print('Tools inside formula bin:',sorted(x.name for x in ffmpeg_bin.iterdir()),flush=True)
+    print('Tools inside appended directory:',sorted(x.name for x in ffmpeg_bin.iterdir()),flush=True)
+    if kind=='single':
+        assert shutil.which('ffprobe',path=limited) is None
+        assert shutil.which('ffplay',path=limited) is None
+        assert shutil.which('brew',path=limited) is None
 assert not data.joinpath('runtime/shared/runtime.json').exists(), 'Must start cold'
 sample = evidence.parent/'jfk.flac'
 assert sample.read_bytes().startswith(b'fLaC')
@@ -63,7 +73,7 @@ assert path_match, 'PATH not found for backend'
 backend_path=path_match.group(1)
 assert '/opt/homebrew/bin' not in backend_path.split(':'),backend_path
 resolved = shutil.which('ffmpeg',path=backend_path)
-assert resolved == (str(ffmpeg_bin/'ffmpeg') if kind=='keg' else None), backend_path
+assert resolved == (str(ffmpeg_bin/'ffmpeg') if kind in ('single','keg') else None), backend_path
 save('launch',{'arch':platform.machine(),'macos':platform.mac_ver()[0],'app':app.name,'launcher':'LaunchServices open -n',
                'listening_pid':backend_pid,'backend_path':backend_path,'resolution_on_backend_path':resolved,
                'brew_ffmpeg':run('/opt/homebrew/bin/ffmpeg','-version').splitlines()[0],
@@ -120,3 +130,7 @@ if kind=='baseline':
     assert code==503 and response['detail']['code']=='TRANSCRIPTION_UNAVAILABLE'
 else:
     assert code==200 and 'your country can do for you' in response['text'].lower(), response
+
+if kind=='single':
+    tmp.cleanup()
+    assert not ffmpeg_bin.exists()
