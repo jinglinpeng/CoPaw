@@ -46,6 +46,8 @@ run("uv","pip","install","--python",py,"--target",site,"openai-whisper==20250625
 if mac:
     (work/"old").mkdir(exist_ok=True)
     run("cp","-Rc",data/"plugin_runtime",work/"old")
+    (work/"priority").mkdir(exist_ok=True)
+    run("cp","-Rc",data/"plugin_runtime",work/"priority")
     old=work/"old/plugins/local-whisper"
     old.mkdir(parents=True,exist_ok=True)
     for name in ("plugin.py","plugin.json","README.md"):
