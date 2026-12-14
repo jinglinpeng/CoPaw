@@ -14,14 +14,19 @@ from urllib import error, request
 kind, app_arg, data_arg = sys.argv[1:]
 app = Path(app_arg).resolve()
 data = Path(data_arg).resolve()
-evidence = Path('evidence')
-evidence.mkdir(exist_ok=True)
+evidence = Path('evidence') / kind
+evidence.mkdir(exist_ok=True,parents=True)
 limited = '/usr/bin:/bin:/usr/sbin:/sbin'
 assert platform.machine() == 'arm64'
 assert Path('/opt/homebrew/bin/ffmpeg').is_file()
 assert shutil.which('ffmpeg', path=limited) is None
+ffmpeg_bin = Path('/opt/homebrew/opt/ffmpeg/bin')
+if kind=='keg':
+    assert ffmpeg_bin.joinpath('ffmpeg').samefile('/opt/homebrew/bin/ffmpeg')
+    limited += ':' + str(ffmpeg_bin)
+    print('Tools inside formula bin:',sorted(x.name for x in ffmpeg_bin.iterdir()),flush=True)
 assert not data.joinpath('runtime/shared/runtime.json').exists(), 'Must start cold'
-sample = evidence/'jfk.flac'
+sample = evidence.parent/'jfk.flac'
 assert sample.read_bytes().startswith(b'fLaC')
 
 def run(*args):
@@ -57,12 +62,13 @@ path_match=re.search(r'(?:^|\s)PATH=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)',cmd_e
 assert path_match, 'PATH not found for backend'
 backend_path=path_match.group(1)
 assert '/opt/homebrew/bin' not in backend_path.split(':'),backend_path
-assert shutil.which('ffmpeg',path=backend_path) is None,backend_path
+resolved = shutil.which('ffmpeg',path=backend_path)
+assert resolved == (str(ffmpeg_bin/'ffmpeg') if kind=='keg' else None), backend_path
 save('launch',{'arch':platform.machine(),'macos':platform.mac_ver()[0],'app':app.name,'launcher':'LaunchServices open -n',
-               'listening_pid':backend_pid,'backend_path':backend_path,'resolution_on_backend_path':None,
+               'listening_pid':backend_pid,'backend_path':backend_path,'resolution_on_backend_path':resolved,
                'brew_ffmpeg':run('/opt/homebrew/bin/ffmpeg','-version').splitlines()[0],
                'audio_sha256':hashlib.sha256(sample.read_bytes()).hexdigest()})
-print('Cold start verified; Homebrew ffmpeg is outside the actual backend PATH.',flush=True)
+print('Backend PATH:',backend_path, 'resolved ffmpeg:',resolved,flush=True)
 
 def api(name,method='GET',payload=None):
     headers={}
@@ -75,7 +81,7 @@ def api(name,method='GET',payload=None):
 
 initial=api('local-whisper-status')
 save('initial', initial)
-assert initial['ffmpeg_installed'] == (kind=='fixed'),initial
+assert initial['ffmpeg_installed'] == (kind!='baseline'),initial
 api('transcription-provider-type','PUT',{'transcription_provider_type':'local_whisper'})
 deadline = time.monotonic() + 240
 while True:
@@ -97,15 +103,19 @@ for _ in range(300):
         raise RuntimeError('Plugin installation failed: '+str(state))
     time.sleep(2)
 else: raise RuntimeError('Local Whisper plugin not ready: '+str(state))
-assert state['ffmpeg_installed'] == (kind=='fixed'),state
-assert state['available'] == (kind=='fixed'),state
-print('Voice settings:',state,flush=True)
+assert state['ffmpeg_installed'] == (kind!='baseline'),state
+assert state['available'] == (kind!='baseline'),state
+manifest = data/'plugins/local-whisper/plugin.json'
+assert manifest.is_file(), str(manifest)
+version = json.loads(manifest.read_text())['version']
+print('Plugin version:',version,'Status:',state['state'], 'available:',state['available'],flush=True)
+assert version == ('1.0.1' if kind == 'fixed' else '1.0.0'),version
 result=subprocess.run(['/usr/bin/curl','--silent','--show-error','--max-time','240','--output',str(evidence/'response.json'),
           '--write-out','%{http_code}','--form',f'file=@{sample};type=audio/flac',base+'transcribe'],capture_output=True,text=True,check=True)
 code=int(result.stdout)
 response=json.loads((evidence/'response.json').read_text())
 print('Transcription',code,response,flush=True)
-save('result',{'kind':kind,'http':code,'body':response})
+save('result',{'plugin':version,'kind':kind,'http':code,'body':response})
 if kind=='baseline':
     assert code==503 and response['detail']['code']=='TRANSCRIPTION_UNAVAILABLE'
 else:

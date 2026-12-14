@@ -1,80 +1,67 @@
-name: QwenPaw 6831 native desktop builds
-run-name: "6831 desktop packages d5bc193e6 (${{ inputs.targets }})"
+name: QwenPaw 6831 stock desktop A/B
+run-name: '6831 compare original desktop 1.0.0 with only the ffmpeg formula directory added'
 on:
   workflow_dispatch:
     inputs:
-      targets:
-        type: string
-        default: '["macos-15", "windows-latest", "ubuntu-24.04"]'
+      desktop_os:
+        type: choice
+        options: [macos-15, macos-26]
+        default: macos-26
 permissions:
   contents: read
 jobs:
-  package:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(inputs.targets) }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+  old_plugin:
+    runs-on: ${{ inputs.desktop_os }}
+    timeout-minutes: 24
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d5bc193e6b3d4207e14d05092de2253ab66d936b
           persist-credentials: false
-          submodules: recursive
-      - name: Check source revision
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = d5bc193e6b3d4207e14d05092de2253ab66d936b
-          git log -1 --oneline
-          mkdir -p dist
-      - name: Linux build prerequisites
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential curl file libtbb12 pkgconf libgtk-3-dev libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev xvfb
+          sparse-checkout: scripts/verify/issue6831
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install packaging
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: negrutiu/nsis-install@v2
-        if: runner.os == 'Windows'
-      - name: Build native desktop release
-        if: runner.os != 'Windows'
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          NODE_OPTIONS: --max-old-space-size=8192
+      - name: Get and verify the unmodified official 2.3.1-beta.3 release
         run: |
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            test "$(uname -m)" = arm64
-            bash scripts/pack-tauri/build_macos_pyinstaller.sh
-          else
-            bash scripts/pack-tauri/build_linux_pyinstaller.sh
-          fi
-      - name: Build native Windows desktop release
-        if: runner.os == 'Windows'
-        shell: pwsh
+          mkdir -p release
+          curl -fsSL --retry 3 -o release/baseline-macOS.zip https://github.com/agentscope-ai/QwenPaw/releases/download/v2.3.1-beta.3/QwenPaw-Tauri-2.3.1b3-macOS.zip
+          echo 'ba043c7c258b40e10cdbec650b335e618e14ad16bdf951740731139e0ca8bfd0  release/baseline-macOS.zip' | shasum -a 256 -c -
+      - name: Set up already-installed Homebrew ffmpeg, actual Whisper and its public speech fixture
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          NODE_OPTIONS: --max-old-space-size=8192
+          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
-          ./scripts/pack-tauri/build_win_pyinstaller.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item "console/src-tauri/target/release/bundle/nsis/*-setup.exe" "dist/QwenPaw-Tauri-Windows-setup.exe"
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          mkdir -p evidence "$RUNNER_TEMP/app" "$RUNNER_TEMP/probe/cache/whisper"
+          ditto -x -k release/*-macOS.zip "$RUNNER_TEMP/app"
+          app="$RUNNER_TEMP/app/QwenPaw Desktop.app"
+          py="$app/Contents/Resources/binaries/python-runtime/python/bin/python3"
+          test -x "$py"
+          test -x /opt/homebrew/bin/ffmpeg || /opt/homebrew/bin/brew install ffmpeg
+          /opt/homebrew/bin/ffmpeg -version | head -n 1
+          curl -fsSL --retry 3 -o evidence/jfk.flac https://raw.githubusercontent.com/openai/whisper/v20250625/tests/jfk.flac
+          echo '63a4b1e4c1dc655ac70961ffbf518acd249df237e5a0152faae9a4a836949715  evidence/jfk.flac' | shasum -a 256 -c -
+          model="$RUNNER_TEMP/probe/cache/whisper/base.pt"
+          curl -fsSL --retry 3 -o "$model" https://openaipublic.azureedge.net/main/whisper/models/ed3a0b6b1c0edf879ad9b11b1af5a0e6ab5db9205f891f668f8b0e6c6326e34e/base.pt
+          echo "ed3a0b6b1c0edf879ad9b11b1af5a0e6ab5db9205f891f668f8b0e6c6326e34e  $model" | shasum -a 256 -c -
+          bucket=$("$py" -c 'import platform, sys; print(f"py{sys.version_info.major}.{sys.version_info.minor}-{platform.system().lower()}-{platform.machine().lower()}")')
+          site="$RUNNER_TEMP/probe/data/plugin_runtime/$bucket/site"
+          mkdir -p "$site"
+          uv pip install --python "$py" --target "$site" 'openai-whisper==20250625' 'torch==2.7.1'
+          mkdir -p "$RUNNER_TEMP/probe/stock"
+          cp -Rc "$RUNNER_TEMP/probe/data/plugin_runtime" "$RUNNER_TEMP/probe/stock/"
+      - name: Stock app with the Finder search path
+        run: python scripts/verify/issue6831/macos.py baseline "$RUNNER_TEMP/app/QwenPaw Desktop.app" "$RUNNER_TEMP/probe/stock"
+      - name: Stock app with only ffmpeg's formula directory appended
+        if: ${{ !cancelled() }}
+        run: python scripts/verify/issue6831/macos.py keg "$RUNNER_TEMP/app/QwenPaw Desktop.app" "$RUNNER_TEMP/probe/data"
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: desktop-d5bc193e6-${{ runner.os }}
-          path: |
-            dist/QwenPaw-Tauri-*-macOS.zip
-            dist/QwenPaw-Tauri-*-linux-*.deb
-            dist/QwenPaw-Tauri-Windows-setup.exe
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
+          name: stock-app-comparison
+          path: evidence/**/*.json
+          if-no-files-found: ignore
+          retention-days: 3
