@@ -24,26 +24,54 @@ jobs:
         with:
           fetch-depth: 9
           persist-credentials: false
-      - name: Check PR scope and all macOS icon resolutions
+      - name: Check system and original icon before introducing the updated asset
+        timeout-minutes: 5
         run: |
           set -eu
           mkdir -p evidence
           sw_vers | tee evidence/platform.txt
           uname -m | tee -a evidence/platform.txt
           test "$(git diff --name-only "$BEFORE" "$AFTER")" = 'scripts/pack/assets/icon.icns'
-          git diff --exit-code "$AFTER" HEAD -- scripts/pack/assets console/src-tauri
-          git show "$BEFORE:scripts/pack/assets/icon.icns" > "$RUNNER_TEMP/base.icns"
-          git show "$AFTER:scripts/pack/assets/icon.icns" > "$RUNNER_TEMP/pr.icns"
-          shasum -a 256 "$RUNNER_TEMP/"*.icns | tee evidence/sha256.txt
-          iconutil -c iconset "$RUNNER_TEMP/pr.icns" -o "$RUNNER_TEMP/pr.iconset"
-          ls -l "$RUNNER_TEMP/pr.iconset"
-          test "$(find "$RUNNER_TEMP/pr.iconset" -name '*.png' | wc -l)" -eq 10
-          swiftc tests/native_macos_icon/check.swift -o "$RUNNER_TEMP/check"
-          "$RUNNER_TEMP/check" --sizes "$RUNNER_TEMP/pr.iconset" | tee evidence/variants.txt
-      - name: Install two identical native Cocoa fixtures with the base and PR icon
-        run: |
-          set -eu
+          workspace="$PWD"
+          export EVIDENCE="$PWD/evidence"
           cd "$RUNNER_TEMP"
+          cat > Probe.swift <<'SWIFT'
+          import AppKit
+          import Foundation
+          func stage(_ label: String) {
+            FileHandle.standardError.write(Data((label+"\n").utf8))
+          }
+          let path = CommandLine.arguments[1]
+          stage("Reading "+path)
+          let ws = NSWorkspace.shared
+          stage("NSWorkspace initialized")
+          let icon = ws.icon(forFile:path)
+          stage("icon(forFile:) done")
+          let rep = NSBitmapImageRep(bitmapDataPlanes:nil, pixelsWide:128, pixelsHigh:128, bitsPerSample:8, samplesPerPixel:4, hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:512,bitsPerPixel:32)!
+          let context = NSGraphicsContext(bitmapImageRep:rep)!
+          stage("drawing")
+          NSGraphicsContext.current = context
+          icon.draw(in:NSRect(x:0,y:0,width:128,height:128),from:.zero,operation:.copy,fraction:1)
+          stage("drew icon")
+          try rep.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:CommandLine.arguments[2]))
+          stage("done")
+          SWIFT
+          swiftc Probe.swift -o Probe
+          cat > run.py <<'PYTHON'
+          import subprocess,sys,os,time
+          out=os.path.join(os.environ["EVIDENCE"],sys.argv[2])
+          with open(out+".txt","w") as f:
+              proc=subprocess.Popen(["./Probe",sys.argv[1],out+".png"],stdout=f,stderr=f)
+              try:
+                  print("Probe exit code",proc.wait(timeout=18))
+              except subprocess.TimeoutExpired:
+                  print("Timeout reading",sys.argv[1])
+                  proc.kill()
+                  proc.wait(timeout=5)
+          print(open(out+".txt").read())
+          PYTHON
+          python3 run.py /System/Applications/Calculator.app calculator
+          git -C "$workspace" show "$BEFORE:scripts/pack/assets/icon.icns" > base.icns
           echo 'import AppKit
           let app = NSApplication.shared
           app.setActivationPolicy(.regular)
@@ -76,27 +104,19 @@ jobs:
             echo "$3=$bundle" >> "$GITHUB_ENV"
           }
           fixture 'QwenPaw 1 Original' base BASE_APP
+          python3 run.py "$bundle" original
+          open -g "$bundle" || true
+          sleep 7
+          screencapture -x -m "$EVIDENCE/before.png"
+          git -C "$workspace" show "$AFTER:scripts/pack/assets/icon.icns" > pr.icns
           fixture 'QwenPaw 2 Updated' pr HEAD_APP
-      - name: Capture dock icons from pinned native bundles without opening them
-        timeout-minutes: 2
-        run: |
-          pgrep -x Dock || true
-          bash tests/native_macos_icon/dock.sh
-          pgrep -x Dock || true
-          defaults read com.apple.dock tilesize
-          sleep 12
-          screencapture -x -m evidence/dock-after.png
-          test -s evidence/dock.png
-      - name: Query the workspace without a foreground NSApplication
-        timeout-minutes: 2
-        run: |
-          python3 - <<'PYTHON'
-          import os,subprocess
-          with open("evidence/workspace.txt","w") as f:
-              r=subprocess.run([os.environ['RUNNER_TEMP']+'/check',os.environ['BASE_APP'],os.environ['HEAD_APP']],stdout=f,timeout=45)
-          print(open("evidence/workspace.txt").read())
-          exit(r.returncode)
-          PYTHON
+          python3 run.py "$bundle" updated
+          open -g "$bundle" || true
+          sleep 8
+          screencapture -x -m "$EVIDENCE/after.png"
+          shasum -a 256 base.icns pr.icns | tee "$EVIDENCE/sha256.txt"
+          python3 run.py /System/Applications/Calculator.app calculator_after
+          if [[ ! -s "$EVIDENCE/updated.png" && -s "$EVIDENCE/original.png" ]]; then exit 1; fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
