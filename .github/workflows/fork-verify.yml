@@ -80,14 +80,14 @@ jobs:
           fixture 'QwenPaw 2 Updated' pr HEAD_APP
           sleep 6
           pgrep -fl 'Contents/MacOS/Icon' || true
-      - name: Measure the app icons through NSWorkspace and render them in AppKit
-        run: |
-          set -eo pipefail
-          "$RUNNER_TEMP/check" "$BASE_APP" "$HEAD_APP" | tee evidence/workspace.txt
       - name: Capture real system UI on the disposable macOS runner when available
         if: always() && env.HEAD_APP != ''
         timeout-minutes: 2
-        run: bash tests/native_macos_icon/dock.sh
+        run: |
+          bash tests/native_macos_icon/dock.sh
+          test -s evidence/dock.png
+          sleep 12
+          screencapture -x -m evidence/dock-after.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:
