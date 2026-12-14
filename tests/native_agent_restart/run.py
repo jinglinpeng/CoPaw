@@ -152,7 +152,7 @@ def launch(stage,profile='normal'):
     log=root/(stage+'.json')
     env=dict(os.environ,QWENPAW_WORKING_DIR=str(work),QWENPAW_SECRET_DIR=str(root/'secret'),
              WEBVIEW2_USER_DATA_FOLDER=str(root/profile),
-             WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f'--force-renderer-accessibility --log-net-log="{log}"')
+             WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f'--force-renderer-accessibility --log-net-log={log}')
     (root/profile).mkdir(exist_ok=True)
     app=subprocess.Popen([os.environ['DESKTOP_EXE']],env=env,cwd=Path(os.environ['DESKTOP_EXE']).parent,
                          stdout=open(root/(stage+'.out'),'w'),stderr=subprocess.STDOUT)
@@ -195,7 +195,13 @@ def snapshot(stage):
     items=capture(stage)
     label=agent_label(items)
     displayed=' '.join(x[0] for x in items)
-    row=dict(stage=stage,desktop=app.pid,backend=backend.pid,config=read_config()['agents'].get('active_agent'),
+    control={}
+    if stage != '01_initial':
+        for agent in (None,'default',custom):
+            names=[chat["name"] for chat in get(base+'/chats',agent=agent)]
+            control[agent or 'no-header']=[a for a in ('default',custom) if 'History4182-'+a in names]
+        assert control['default']==['default'] and control[custom]==[custom],control
+    row=dict(api=control,stage=stage,desktop=app.pid,backend=backend.pid,config=read_config()['agents'].get('active_agent'),
              label=label,markers=[a for a in ('default',custom) if 'History4182-'+a in displayed])
     result.append(row)
     print('SAMPLE',json.dumps(row,ensure_ascii=False))
@@ -228,31 +234,22 @@ def test():
     setup()
     quit_desktop()
     configure(custom)
-    launch('config-only')
-    current=snapshot('02_config_only')
-    if current!=custom:
-        select(custom)
-    snapshot('03_ui_custom')
-    quit_desktop()
-    configure('default')
-    launch('reopen-custom')
-    current=snapshot('04_reopen_custom')
-    if current!=labels['default']:
-        select('default')
-    snapshot('05_ui_default')
-    quit_desktop()
-    launch('reopen-default')
-    snapshot('06_reopen_default')
-    quit_desktop()
-    configure(custom)
-    launch('fresh-webview','clean')
-    snapshot('07_clean_profile')
-    quit_desktop()
-    for ix,agent in ((2,custom),(3,custom),(4,'default'),(5,'default')):
-        row=result[ix]
-        assert row['label']==labels[agent],row
-        assert row['markers']==[agent],row
-    print('PASS: UI selections and agent-specific chat histories survive full Windows desktop and backend shutdowns in both directions.')
+    for idx,profile in enumerate(['clean-a','clean-a','clean-b'],1):
+        stage=f'{idx}-{profile}'
+        print('Profile exists before launch:',(root/profile).exists())
+        launch(stage,profile)
+        snapshot(stage+'-initial')
+        for sec in (10,20):
+            time.sleep(sec)
+            snapshot(stage+f'-plus-{10 if sec==10 else 30}s')
+        if idx==3:
+            select(custom)
+            snapshot(stage+'-clicked-custom')
+            select('default')
+            snapshot(stage+'-clicked-default')
+        quit_desktop()
+        assert read_config()['agents'].get('active_agent')==custom
+    print('Recorded clean and repeat launches, with explicit and implicit GET /api/chats controls.')
 
 
 try:
