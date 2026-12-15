@@ -1,0 +1,192 @@
+"""Fork-only browser acceptance. No backup APIs are called directly."""
+import contextlib, hashlib, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, traceback, zipfile
+from pathlib import Path
+from http.server import ThreadingHTTPServer
+import httpx
+from playwright.sync_api import sync_playwright
+repo = Path.cwd()
+sys.path.insert(0, str(repo/"tests/integration"))
+from helpers import MockLLMHandler, register_mock_provider
+
+release = sys.argv[1]
+root = Path(tempfile.mkdtemp(prefix="bkp-", dir=os.environ["RUNNER_TEMP"])).resolve()
+proof = repo/"proof"/release
+proof.mkdir(parents=True, exist_ok=True)
+oldpy = str(repo/(".old-"+release)/("Scripts/python.exe" if os.name=="nt" else "bin/python"))
+pys = {"fixed":sys.executable, "official":oldpy}
+model = ThreadingHTTPServer(("127.0.0.1",0),MockLLMHandler)
+threading.Thread(target=model.serve_forever,daemon=True).start()
+model_url = f"http://127.0.0.1:{model.server_port}/v1"
+step_count = 0
+def report(message):
+    print("EVIDENCE",message,flush=True)
+    with (proof/"results.txt").open("a",encoding="utf-8") as f: print(message,file=f)
+def snapshot(page, label):
+    global step_count
+    step_count+=1
+    page.screenshot(path=str(proof/f"{step_count:02}-{label}.png"),timeout=12000)
+def request(verb,path,**kw):
+    resp=httpx.request(verb,base+path,trust_env=False,timeout=kw.pop('timeout',60),**kw)
+    if resp.is_error: print(verb,path,resp.status_code,resp.text[:300],flush=True)
+    resp.raise_for_status()
+    return resp
+class API:
+    api_request=staticmethod(request)
+@contextlib.contextmanager
+def server(version,profile):
+    global base
+    user=root/profile
+    user.mkdir(exist_ok=True)
+    env=os.environ.copy()
+    env.update(PYTHONUTF8="1",QWENPAW_AUTH_ENABLED="false",QWENPAW_TELEMETRY_DISABLED="1",
+               QWENPAW_WORKING_DIR=str(user/"work"),QWENPAW_SECRET_DIR=str(user/"secrets"),
+               QWENPAW_BACKUP_DIR=str(user/"backups"),QWENPAW_DEPENDENCY_STATE_DIR=str(user/"deps"),
+               HOME=str(user),USERPROFILE=str(user),PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
+    env.pop("PYTHONPATH",None)
+    env.pop("QWENPAW_CONSOLE_STATIC_DIR",None)
+    if version=="fixed":
+        env.update(PYTHONPATH=str(repo/"src"),QWENPAW_CONSOLE_STATIC_DIR=str(repo/"console/dist"))
+    py=pys[version]
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0)); port=sock.getsockname()[1]
+    base=f"http://127.0.0.1:{port}"
+    log=user/f"server-{port}.log"
+    with log.open("wb") as out:
+        proc=None
+        try:
+            if not (user/"work/config.json").exists():
+                subprocess.run([py,"-m","qwenpaw","init","--defaults","--accept-security"],cwd=user,env=env,stdout=out,stderr=subprocess.STDOUT,timeout=240,check=True)
+            proc=subprocess.Popen([py,"-m","qwenpaw","app","--host","127.0.0.1","--port",str(port)],
+                    cwd=user,env=env,stdout=out,stderr=subprocess.STDOUT)
+            end=time.monotonic()+150
+            with httpx.Client(trust_env=False, timeout=8) as client:
+                while time.monotonic()<end:
+                    if proc.poll() is not None: raise RuntimeError("server exited")
+                    try:
+                        if client.get(base+"/api/agents").is_success and client.get(base+"/api/chats").is_success: break
+                    except httpx.HTTPError: pass
+                    time.sleep(1)
+                else: raise RuntimeError("server not ready")
+            print("READY",version,profile,flush=True)
+            yield
+        except BaseException:
+            lines=log.read_text(encoding="utf-8",errors="replace").splitlines()
+            print("App diagnostics:",'\n'.join(l[:350] for l in lines[-26:] if "secret" not in l.lower() and "key" not in l.lower()),flush=True)
+            raise
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try: proc.wait(timeout=25)
+                except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+@contextlib.contextmanager
+def tab(browser,label):
+    ctx=browser.new_context(locale='en-US',viewport={'width':1550,'height':980},accept_downloads=True)
+    page=ctx.new_page()
+    page.set_default_timeout(45000)
+    page.add_init_script("localStorage.setItem('language','en');localStorage.setItem('qwenpaw.desktop-mode-hint.dismissed','1')")
+    page.on('response',lambda r: print("HTTP",r.request.method,r.url.split('?')[0],r.status,flush=True) if '/api/backups' in r.url or r.status>=400 and '/api/' in r.url else None)
+    page.on('pageerror',lambda err: print('UI error',str(err)[:220],flush=True))
+    try: yield page
+    except BaseException:
+        with contextlib.suppress(Exception):
+            print("UI state",label,page.url,page.locator('body').inner_text(timeout=2000)[-1700:],flush=True)
+            snapshot(page,"failure-"+label)
+        raise
+    finally: ctx.close()
+def go(page,path):
+    page.goto(base+path,wait_until='domcontentloaded',timeout=90000)
+def btn(target,pattern):
+    return target.get_by_role('button',name=re.compile(r'^(?:'+pattern+r')$',re.I)).first
+def modal(page):
+    return page.locator('[role="dialog"]:visible, [role="alertdialog"]:visible').last
+def wait_history(page,question,answer):
+    area=page.locator('main').first
+    if not area.count(): area=page.locator('body')
+    area.get_by_text(question,exact=True).last.wait_for(timeout=75000)
+    area.get_by_text(answer,exact=True).last.wait_for(timeout=75000)
+def capture(browser,version):
+    name="Backup UI "+release+" "+version
+    question="Please remember the library code Cedar "+version+" 4678"
+    answer="The library code is Cedar "+version+" 4678"
+    model.response_text=answer
+    with server(version,"source-"+version),tab(browser,"source-"+version) as page:
+        register_mock_provider(API(),model_url)
+        go(page,"/chat")
+        editor=page.locator('.qwenpaw-sender [role="textbox"][contenteditable="true"]:visible,textarea.qwenpaw-sender-input:visible, [contenteditable="true"][role="textbox"]:visible, textarea[placeholder]:visible').first
+        editor.wait_for(timeout=75000)
+        editor.click(); page.keyboard.insert_text(question); editor.press('Enter')
+        wait_history(page,question,answer)
+        page.wait_for_url(re.compile(r"/chat/[^/?#]+"), timeout=30000)
+        route=page.url[len(base):]
+        page.reload(wait_until="domcontentloaded")
+        wait_history(page,question,answer)
+        snapshot(page,"before-"+version)
+        report(f"{version} saved real chat and re-opened it at {route}")
+        go(page,"/backups")
+        btn(page,'Create Backup').click()
+        dialog=modal(page)
+        dialog.get_by_placeholder('Enter backup name').fill(name)
+        btn(dialog,"Create Backup|Confirm|OK").click()
+        row=page.get_by_role("row").filter(has_text=name).first
+        row.wait_for(timeout=120000)
+        snapshot(page,"created-"+version)
+        btn(row,"Export").click()
+        with page.expect_download(timeout=120000) as download:
+            btn(modal(page),'Confirm Export|Export backup|Export|Confirm').click()
+        path=root/(version+'.zip')
+        download.value.save_as(str(path))
+        digest=hashlib.sha256(path.read_bytes()).hexdigest()
+        with zipfile.ZipFile(path) as z:
+            assert z.testzip() is None
+            assert z.namelist().count("meta.json")==1
+            meta=json.loads(z.read("meta.json"))
+            if version=="official": assert meta["qwenpaw_version"]==release,meta["qwenpaw_version"]
+            assert meta["signature"] and meta["agent_count"]>0 and all(meta["scope"].values()),meta['scope']
+            assert any(x.startswith("data/workspaces/default/") for x in z.namelist())
+            assert "data/config.json" in z.namelist()
+            report(f"Browser downloaded {version} v{meta['qwenpaw_version']} full backup, {path.stat().st_size} bytes, {len(z.namelist())} entries, SHA256={digest}")
+        return name,path,digest,route,question,answer
+def recover(browser,version,origin,package):
+    name,path,digest,route,question,answer=package
+    label=origin+"-to-"+version
+    target="fresh-"+label
+    with server(version,target),tab(browser,label) as page:
+        assert not any(c.get('id') in route for c in request('GET','/api/chats').json() if c.get('id'))
+        go(page,'/backups')
+        with page.expect_file_chooser() as fc: btn(page,"Import").click()
+        fc.value.set_files(str(path))
+        modal(page).get_by_text(re.compile("Trust this backup",re.I)).first.wait_for()
+        snapshot(page,"foreign-trust-"+label)
+        btn(modal(page),"Trust and import|Confirm|OK").click()
+        row=page.get_by_role("row").filter(has_text=name).first
+        row.wait_for(timeout=120000)
+        btn(row,"Restore").click()
+        btn(modal(page),"Skip backup|No, restore directly").click()
+        confirm=page.get_by_text("I confirm that I want to restore this backup",exact=True).last
+        confirm.click()
+        snapshot(page,"restore-"+label)
+        with page.expect_response(lambda r:r.request.method=="POST" and "/api/backups/" in r.url and r.url.endswith("/restore"),timeout=180000) as response:
+            btn(modal(page),"Restore selected data|Confirm|Restore|OK").click()
+        r=response.value
+        assert r.ok and r.json().get("ok"),(r.status,r.text()[:350])
+        data=r.request.post_data_json
+        assert data["mode"]=="full" and "default" in data["agent_ids"] and all(data[k] for k in ["include_agents","include_global_config","include_secrets","include_skill_pool"]),data
+        report(label+" confirmed foreign trust, full restore via UI HTTP "+str(r.status))
+        page.wait_for_timeout(1600)
+        assert hashlib.sha256(path.read_bytes()).hexdigest()==digest
+    with server(version,target),tab(browser,"restart-"+label) as page:
+        go(page,route)
+        wait_history(page,question,answer)
+        snapshot(page,"restored-"+label)
+        report("PASS "+label+": same user message and assistant reply visible after a clean server and browser restart")
+with sync_playwright() as pw:
+    browser=pw.chromium.launch()
+    try:
+        a=capture(browser,"official")
+        b=capture(browser,"fixed")
+        recover(browser,"fixed","official",a)
+        recover(browser,"official","fixed",b)
+    finally:
+        browser.close()
+        model.shutdown()
+
