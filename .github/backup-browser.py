@@ -81,17 +81,25 @@ def server(version,profile):
                 subprocess.run([py,"-m","qwenpaw","init","--defaults","--accept-security"],cwd=user,env=env,stdout=out,stderr=subprocess.STDOUT,timeout=240,check=True)
             proc=subprocess.Popen([py,"-m","qwenpaw","app","--host","127.0.0.1","--port",str(port)],
                     cwd=user,env=env,stdout=out,stderr=subprocess.STDOUT)
+            incompatible=False
             end=time.monotonic()+150
             with httpx.Client(trust_env=False, timeout=8) as client:
                 while time.monotonic()<end:
                     if proc.poll() is not None: raise RuntimeError("server exited")
                     try:
-                        if client.get(base+"/api/agents").is_success and client.get(base+"/api/chats").is_success: break
+                        if client.get(base+"/api/agents").is_success:
+                            chats=client.get(base+"/api/chats")
+                            if chats.is_success: break
+                            if version=="official" and release=="1.1.8.post1" and profile.startswith("fresh-") and chats.status_code==404:
+                                trace=log.read_text(encoding="utf-8",errors="replace")
+                                if "offload_retention_days" in trace and "less than or equal to 10" in trace and "input_value=30" in trace:
+                                    incompatible=True
+                                    break
                     except httpx.HTTPError: pass
                     time.sleep(1)
                 else: raise RuntimeError("server not ready")
-            print("READY",version,profile,flush=True)
-            yield
+            print("INCOMPATIBLE" if incompatible else "READY",version,profile,flush=True)
+            yield incompatible
         except BaseException:
             lines=log.read_text(encoding="utf-8",errors="replace").splitlines()
             print("App diagnostics:",'\n'.join(l[:350] for l in lines[-26:] if "secret" not in l.lower() and "key" not in l.lower()),flush=True)
@@ -206,8 +214,17 @@ def recover(browser,version,origin,package):
         report(label+" confirmed foreign trust, full restore via UI HTTP "+str(r.status))
         page.wait_for_timeout(1600)
         assert digest_of(path)==digest
-    with server(version,target),tab(browser,"restart-"+label) as page:
+    with server(version,target) as incompatible,tab(browser,"restart-"+label) as page:
         go(page,route)
+        if incompatible:
+            page.wait_for_timeout(5000)
+            snapshot(page,"downgrade-"+label)
+            with zipfile.ZipFile(path) as z:
+                cfg=json.loads(z.read('data/workspaces/default/agent.json'))
+                assert cfg['running']['light_context_config']['tool_result_pruning_config']['offload_retention_days']==30
+            assert httpx.get(base+"/api/chats",trust_env=False,timeout=25).status_code==404
+            report("DOWNGRADE "+label+" failed: 1.1.8.post1 cannot load default agent; offload_retention_days=30 exceeds its maximum of 10. GET /api/chats=404 after restart.")
+            return "agent startup rejected: retention 30 > 10"
         if version=="official":
             try:
                 page.get_by_text(question).last.wait_for(timeout=25000)
@@ -243,8 +260,8 @@ with sync_playwright() as pw:
             after=recover(browser,"official","fixed",b)
             report(f"Downgrade to {release}: unmodified parent={before}, patch={after}")
             assert before==after
-            if "missing" in after:
-                print("::warning::Downgrade has no visible chat messages on both unmodified parent and patch. Upgrade passed.")
+            if after!="messages visible":
+                print(f"::warning::Downgrade NOT compatible on both unmodified parent and patch ({after}). Upgrade passed.")
         else:
             recover(browser,other,"fixed",b)
     finally:
