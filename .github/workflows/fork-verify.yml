@@ -5,7 +5,7 @@ on:
     inputs:
       release:
         type: choice
-        options: ['2.3.0.post1', '1.1.8.post1']
+        options: ['2.3.0.post1', '1.1.8.post1', 'parent']
         default: '2.3.0.post1'
       platform:
         type: choice
@@ -50,11 +50,18 @@ jobs:
           git diff --exit-code "$REF" HEAD -- src tests console pyproject.toml
           python -c 'import platform; print(platform.platform(),platform.machine())'
           uv pip install --system -e .
-          uv venv --python 3.11 ".old-$VERSION"
-          old=".old-$VERSION/bin/python"
-          if [ "$RUNNER_OS" = "Windows" ]; then old=".old-$VERSION/Scripts/python.exe"; fi
-          uv pip install --python "$old" "qwenpaw==$VERSION" "setuptools<82" "mcp<2"
-          "$old" -c 'from qwenpaw.__version__ import __version__;print("Official wheel", __version__)'
+          if [ "$VERSION" = parent ]; then
+            test "$(git rev-parse "$REF"^)" = b794cf9ea8e8f963f5890cd8e0335279363afca7
+            mkdir -p .before
+            git archive "$REF"^ src/qwenpaw | tar -xf - -C .before
+            git diff --name-only "$REF"^ "$REF" -- src
+          else
+            uv venv --python 3.11 ".old-$VERSION"
+            old=".old-$VERSION/bin/python"
+            if [ "$RUNNER_OS" = "Windows" ]; then old=".old-$VERSION/Scripts/python.exe"; fi
+            uv pip install --python "$old" "qwenpaw==$VERSION" "setuptools<82" "mcp<2"
+            "$old" -c 'from qwenpaw.__version__ import __version__;print("Official wheel", __version__)'
+          fi
           python -m playwright install chromium
       - uses: actions/cache/restore@v4
         id: frontend
