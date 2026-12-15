@@ -179,6 +179,9 @@ def recover(browser,version,origin,package):
     label=origin+"-to-"+version
     target="fresh-"+label
     with server(version,target),tab(browser,label) as page:
+        if os.name=="nt" and version=="official":
+            report(f"{label} waiting 20s after opening the old Windows installation before restoring")
+            time.sleep(20)
         assert not any(c.get('id') in route for c in request('GET','/api/chats').json() if c.get('id'))
         go(page,'/backups')
         with page.expect_file_chooser() as fc: btn(page,"Import").click()
