@@ -298,7 +298,13 @@ plugin=Plugin()
             time.sleep(3)
         early=capture(stage+'-early')
         print('EARLY',stage,visible(early),catalog('early'))
-        time.sleep(30 if idx==1 else 17)
+        time.sleep(14)
+        def ready_panels():
+            active={r["id"] for r in get(base+'/frontend_plugin') if r.get("status")=="active"}
+            return {"longtext-input","prompt-optimizer-plus"}.issubset(active)
+        wait('two active panel plugins in backend',ready_panels,70)
+        print('BOTH PLUGINS ACTIVE',stage,round(time.monotonic()-stage_time,1))
+        time.sleep(24 if idx==1 else 12)
         if profile=='delay-test':
             stamp=fixture/'phase.txt'
             print('DELAY INTERVAL',stamp.read_text() if stamp.exists() else 'not applied',time.time())
@@ -322,8 +328,16 @@ plugin=Plugin()
                 print('DIAGNOSTIC',phrase, [l[:25] for l in data.splitlines() if phrase.lower() in l.lower()][-3:])
     for row in result:
         print('SUMMARY',row['stage'],{k:row.get(k) for k in ('dropdown_both','long_content','prompt_content')})
-    if not any(r.get('dropdown_both') for r in result):
-        raise RuntimeError("No two-model menu observation")
+    with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as out:
+        print('### Native Windows desktop cold starts on aa9216421',file=out)
+        print('Each observation follows a new backend and WebView2 process. Both plugin records were active for at least 12 seconds before opening the menu. A successful run means the observations and refresh controls were collected. Missing panels before F5 reproduce #7841.',file=out)
+        print('| Trial | Time since launch | Both models in menu | Long text opens | Prompt optimizer opens |',file=out)
+        print('| --- | --- | --- | --- | --- |',file=out)
+        for x in result:
+            print('|',x['stage'],'|',x['t'],'s |', ' | '.join('yes' if x.get(k) else 'no' for k in ('dropdown_both','long_content','prompt_content')),'|',file=out)
+    assert all(r.get('long_content') and r.get('prompt_content') for r in result if r['stage'].endswith('-F5')), 'Missing panel control after F5'
+    if not all(r.get('dropdown_both') for r in result):
+        raise RuntimeError("Model menu not confirmed at every step")
     for k in ('long_content','prompt_content'):
         if not any(r.get(k) for r in result):
             raise RuntimeError("No positive control for "+k)
