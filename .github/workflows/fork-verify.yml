@@ -1,92 +1,74 @@
-name: Windows packaged startup validation
-run-name: '7841 Windows desktop build from aa9216421'
-on: workflow_dispatch
+name: Windows Desktop WebView2 cold starts
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        type: choice
+        options: [stable, main]
+        required: true
 permissions:
   contents: read
+  actions: read
 jobs:
-  build-tauri-windows:
+  native:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 17
     env:
-      NODE_OPTIONS: "--max-old-space-size=8192"
+      PYTHONUTF8: '1'
+      QWENPAW_TELEMETRY_DISABLED: '1'
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          ref: aa921642195fb41c0db6eede32a649b5be76e49e
           persist-credentials: false
-          submodules: recursive
-
-      - name: Get version
-        id: version
-        uses: ./.github/actions/get-version
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-
-      - name: Secure Python certificate dependencies
-        shell: bash
-        run: |
-          python -m pip install --upgrade "pip>=26.2.2"
-          python -m pip install --upgrade "certifi>=2026.10.19"
-
-      - name: Install packaging helper dependencies
-        run: python -m pip install packaging
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+          python-version: '3.11'
+      - name: Install verifier dependencies (no standalone browser)
+        run: python -m pip install -q psutil pywin32 pywinauto pillow requests
+      - name: Fetch unmodified Windows app built from main aa9216421
+        if: inputs.target == 'main'
+        uses: actions/download-artifact@v4
         with:
-          version: "0.13.4"
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-          cache: "npm"
-          cache-dependency-path: console/package-lock.json
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: console/src-tauri
-
-      - name: Install NSIS
-        uses: negrutiu/nsis-install@v2
-
-      - name: Clean dist directory
-        shell: pwsh
-        run: |
-          if (Test-Path dist) {
-            Remove-Item -Recurse -Force dist
-          }
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-
-      - name: Build Tauri Windows package
-        shell: pwsh
-        env:
-          # Authenticate the python-build-standalone release lookup in
-          # stage_python_runtime.py to avoid anonymous API rate limits.
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./scripts/pack-tauri/build_win_pyinstaller.ps1
-
-      - name: Record packaged version and installer hash
-        shell: pwsh
-        run: |
-          git rev-parse HEAD
-          if ((git rev-parse HEAD) -ne 'aa921642195fb41c0db6eede32a649b5be76e49e') { throw "Unexpected SHA" }
-          $pkg = Get-ChildItem 'console/src-tauri/target/release/bundle/nsis/*-setup.exe' | Select-Object -First 1
-          if (!$pkg) { throw 'Missing Windows installer' }
-          Copy-Item $pkg.FullName "dist/QwenPaw-Tauri-${{ steps.version.outputs.version }}-Windows-setup.exe"
-          Get-FileHash -Algorithm SHA256 $pkg.FullName
-      - uses: actions/upload-artifact@v4
-        with:
+          github-token: ${{ github.token }}
+          run-id: 49569314515
           name: desktop-7841-aa9216421
-          path: dist/*-Windows-setup.exe
-          retention-days: 2
-          if-no-files-found: error
+          path: dist
+      - name: Verify official Windows release
+        if: inputs.target == 'stable'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item dist -ItemType Directory -Force | Out-Null
+          $name = "QwenPaw-Tauri-2.3.1-Windows-setup.exe"
+          curl.exe -fsSL --retry 3 "https://github.com/agentscope-ai/QwenPaw/releases/download/v2.3.1/$name" -o "dist/$name"
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          $sha = (Get-FileHash "dist/$name").Hash
+          if ($sha -ne '359fa0d035ba1eda17b51466c8b9200473453034e8d4ea680446f3986b190ea6') { throw 'Unexpected installer SHA256' }
+          Write-Host "Official installer SHA256 $sha"
+      - name: Install actual NSIS desktop package and stage pinned community plugins
+        shell: pwsh
+        run: |
+          Get-FileHash dist/*-Windows-setup.exe
+          $launch = Get-Content scripts/verify/launch_tauri_windows.ps1 -Raw
+          $install = $launch.Substring(0, $launch.IndexOf('# 3. Launch the full Tauri shell'))
+          if ($install -match 'remote-debugging-port' -or $install.Length -lt 500) { throw 'Installer block changed' }
+          . ([ScriptBlock]::Create($install))
+          "DESKTOP_EXE=$tauriExe" >> $env:GITHUB_ENV
+          curl.exe -fLsS --retry 3 'https://codeload.github.com/levodoubt/qwenpaw-longtext-input/zip/897ffe3aaeaae3e295990142ba83909494a7df9d' -o 'dist/plugin0.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Plugin 0 download failed' }
+          curl.exe -fLsS --retry 3 'https://codeload.github.com/ccy-max/prompt-optimizer-plus/zip/de0a2dd5c2c396f084124d60336a56a1ecdd99f0' -o 'dist/plugin1.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Plugin 1 download failed' }
+          curl.exe -fLsS --retry 3 'https://codeload.github.com/One-sixth/qwenpaw-plugin-file-tools/zip/ae0b228c5e28cd29c5d1037006d2ec0c4929ce1d' -o 'dist/plugin2.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Plugin 2 download failed' }
+          curl.exe -fLsS --retry 3 'https://codeload.github.com/One-sixth/qwenpaw-plugin-process-tools/zip/99b15e20f94a29fc4ea873b27b0e2db7f3d7eaeb' -o 'dist/plugin3.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Plugin 3 download failed' }
+      - name: Test native WebView2 after full shutdown; inspect model menu and plugin panels before and after F5
+        run: python -u .github/smoke7841.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: webview2-7841-${{ inputs.target }}
+          path: evidence/
+          if-no-files-found: ignore
+          retention-days: 7
 
