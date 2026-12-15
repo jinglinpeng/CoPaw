@@ -1,6 +1,12 @@
 name: QwenPaw backup compatibility across versions
 on:
   workflow_dispatch:
+    inputs:
+      mac:
+        type: choice
+        description: Runner for a macOS-only retry
+        options: [all, macos-15, macos-26, macos-15-intel]
+        default: all
 permissions:
   contents: read
 defaults:
@@ -11,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ inputs.mac == 'all' && fromJSON('["ubuntu-latest","windows-latest","macos-latest"]') || fromJSON(format('["{0}"]', inputs.mac)) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 26
     env:
