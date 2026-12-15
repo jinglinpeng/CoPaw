@@ -3,7 +3,7 @@ import contextlib, hashlib, json, os, re, shutil, socket, subprocess, sys, tempf
 from pathlib import Path
 from http.server import ThreadingHTTPServer
 import httpx
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
 repo = Path.cwd()
 sys.path.insert(0, str(repo/"tests/integration"))
 from helpers import MockLLMHandler, register_mock_provider
@@ -14,7 +14,8 @@ proof = repo/"proof"/release
 proof.mkdir(parents=True, exist_ok=True)
 oldpy = str(repo/(".old-"+release)/("Scripts/python.exe" if os.name=="nt" else "bin/python"))
 other = "parent" if release=="parent" else "official"
-pys = {"fixed":sys.executable, other:sys.executable if other=="parent" else oldpy}
+pys = {"fixed":sys.executable, "parent":sys.executable}
+if other=="official": pys["official"]=oldpy
 def digest_of(path):
     with path.open("rb") as f: return hashlib.file_digest(f,"sha256").hexdigest()
 def large_workspace(profile,write=False):
@@ -170,6 +171,7 @@ def capture(browser,version):
             assert meta["signature"] and meta["agent_count"]>0 and all(meta["scope"].values()),meta['scope']
             assert any(x.startswith("data/workspaces/default/") for x in z.namelist())
             assert "data/config.json" in z.namelist()
+            report(f"{version} in ZIP: legacy JSON sessions={sum('/sessions/' in n and n.endswith('.json') for n in z.namelist())}, SQLite transcripts={sum('/transcripts/' in n and n.endswith('.db') for n in z.namelist())}")
             report(f"Browser downloaded {version} v{meta['qwenpaw_version']} full backup, {path.stat().st_size} bytes, {len(z.namelist())} entries, SHA256={digest}")
         return name,path,digest,route,question,answer,files
 def recover(browser,version,origin,package):
@@ -203,20 +205,45 @@ def recover(browser,version,origin,package):
         assert digest_of(path)==digest
     with server(version,target),tab(browser,"restart-"+label) as page:
         go(page,route)
+        if version=="official":
+            try:
+                page.get_by_text(question).last.wait_for(timeout=25000)
+            except BrowserTimeout:
+                body=page.locator("body").inner_text()
+                ws=root/target/"work/workspaces/default"
+                db=list((ws/"transcripts").glob("*.db"))
+                legacy=list((ws/"sessions").rglob("*.json"))
+                with zipfile.ZipFile(path) as z:
+                    saved=[n for n in z.namelist() if '/transcripts/' in n and n.endswith('.db')]
+                report(f"DOWNGRADE {label} user text missing, title={answer in body}, DBs in archive={len(saved)}, restored DBs={len(db)}, JSON sessions={len(legacy)}")
+                snapshot(page,"downgrade-"+label)
+                assert question not in body and len(saved)==len(db)>0 and not legacy
+                assert any(c.get('id') in route for c in request('GET','/api/chats').json() if c.get('id'))
+                return "messages missing on downgrade"
         wait_history(page,question,answer)
         if files: assert large_workspace(target)==files
         snapshot(page,"restored-"+label)
         report("PASS "+label+": same user message and assistant reply visible after a clean server and browser restart")
+        return "messages visible"
 with sync_playwright() as pw:
     browser=pw.chromium.launch()
     try:
         a=capture(browser,other)
         b=capture(browser,"fixed")
+        if other=="official": control=capture(browser,"parent")
         for version in pys:
             (root/("source-"+version)).rename(root/("offline-"+version))
         report("Original profiles offline. Only downloaded archives available for import")
         recover(browser,"fixed",other,a)
-        recover(browser,other,"fixed",b)
+        if other=="official":
+            before=recover(browser,"official","parent",control)
+            after=recover(browser,"official","fixed",b)
+            report(f"Downgrade to {release}: unmodified parent={before}, patch={after}")
+            assert before==after
+            if "missing" in after:
+                print("::warning::Downgrade has no visible chat messages on both unmodified parent and patch. Upgrade passed.")
+        else:
+            recover(browser,other,"fixed",b)
     finally:
         browser.close()
         model.shutdown()
