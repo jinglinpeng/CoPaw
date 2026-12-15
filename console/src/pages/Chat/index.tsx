@@ -4909,7 +4909,6 @@ export default function ChatPage() {
           catalog={backendCatalog}
           selected={backendView.backend_id ?? (selectedAgentBackend !== agentDefault ? selectedAgentBackend : null)}
           agentDefault={agentDefault}
-          agentName={selectedAgentInfo?.name}
           saving={backendSaving}
           disabled={harnessLocked}
           setupHarness={setupHarness}
@@ -4939,7 +4938,6 @@ export default function ChatPage() {
       openHarnessMarket,
       selectedAgentBackend,
       agentDefault,
-      selectedAgentInfo?.name,
       harnessLocked,
       lockReason,
       setupHarness,
