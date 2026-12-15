@@ -59,7 +59,7 @@ jobs:
             uv venv --python 3.11 ".old-$VERSION"
             old=".old-$VERSION/bin/python"
             if [ "$RUNNER_OS" = "Windows" ]; then old=".old-$VERSION/Scripts/python.exe"; fi
-            uv pip install --python "$old" "qwenpaw==$VERSION" "setuptools<82" "mcp<2"
+            uv pip install --python "$old" "qwenpaw==$VERSION" "setuptools<82" "mcp<2" "agent-client-protocol<0.11"
             "$old" -c 'from qwenpaw.__version__ import __version__;print("Official wheel", __version__)'
           fi
           python -m playwright install chromium
