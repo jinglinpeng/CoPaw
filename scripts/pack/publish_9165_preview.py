@@ -14,9 +14,9 @@ BUCKET = "qwenpawtest"
 ENDPOINT = "oss-cn-beijing.aliyuncs.com"
 CDN = f"https://{BUCKET}.{ENDPOINT}"
 PREFIX = "previews/pr-9165/7de5c3867/"
-# Content identities of the two recorded demo packages, independent of ZIP times.
+# Content identities from a clean build of 7de5c3867, independent of ZIP times.
 EXPECTED = {
-    "qwenpaw-harness-claude-code-1.0.4": "1e0d0f07030057a62b06908f19247e22d93cf5163ce99f6b3b77951d1e21e919",
+    "qwenpaw-harness-claude-code-1.0.4": "989af9c78eae5311efa333370d7af5653c103cecb31c1c4a88ce29d4909f0d3a",
     "qwenpaw-harness-codex-1.1.2": "c38d3c30e170c38f7ded4d20a9b5b2d60d6f67636a4dd670d5f8bb1e329d8ad6",
 }
 
@@ -36,7 +36,7 @@ def validate():
                 or entry["url"] != "/files/plugins/" + rel
                 or entry["sha256"] != hashlib.sha256(payload).hexdigest()):
             raise ValueError(f"Unexpected build for {name}: {identity}")
-        print("Verified demo contents", name, digest)
+        print("Verified clean build contents", name, digest)
     return index
 
 
