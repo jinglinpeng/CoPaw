@@ -62,7 +62,7 @@ jobs:
           test ! -e "$baseline" && test ! -e "$candidate" || exit 1
           executable=$(plutil -extract CFBundleExecutable raw "$original/Contents/Info.plist")
           file "$original/Contents/MacOS/$executable"
-          lipo -verify_arch arm64 "$original/Contents/MacOS/$executable"
+          lipo -archs "$original/Contents/MacOS/$executable" | grep -w arm64
           cp -cR "$original" "$candidate" || ditto "$original" "$candidate"
           cp pr.icns "$candidate/Contents/Resources/$name"
           cmp "$candidate/Contents/Resources/$name" pr.icns
