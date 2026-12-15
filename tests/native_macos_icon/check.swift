@@ -52,6 +52,7 @@ if args[1]=="--sizes" {
     }
     exit(0)
 }
+let app=NSApplication.shared
 let workspace=NSWorkspace.shared
 let files=[args[1], args[2], "/System/Applications/Calculator.app", "/System/Applications/System Settings.app"]
 let images=files.map{ workspace.icon(forFile:$0) }

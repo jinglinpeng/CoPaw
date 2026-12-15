@@ -1,4 +1,4 @@
-name: Compare QwenPaw icons in native macOS test bundles
+name: Apple Silicon QwenPaw Dock and Launchpad icons
 on:
   workflow_dispatch:
     inputs:
@@ -11,7 +11,7 @@ jobs:
   icons:
     name: Native icons on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -22,101 +22,90 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 9
+          fetch-depth: 12
           persist-credentials: false
-      - name: Check system and original icon before introducing the updated asset
-        timeout-minutes: 5
+      - name: Check PR scope and all macOS icon resolutions
         run: |
           set -eu
           mkdir -p evidence
           sw_vers | tee evidence/platform.txt
           uname -m | tee -a evidence/platform.txt
+          sysctl -n machdep.cpu.brand_string | tee -a evidence/platform.txt
+          test "$(uname -m)" = arm64
+          test "$RUNNER_ARCH" = ARM64
           test "$(git diff --name-only "$BEFORE" "$AFTER")" = 'scripts/pack/assets/icon.icns'
-          workspace="$PWD"
-          export EVIDENCE="$PWD/evidence"
+          git diff --exit-code "$AFTER" HEAD -- scripts/pack/assets console/src-tauri
+          git show "$BEFORE:scripts/pack/assets/icon.icns" > "$RUNNER_TEMP/base.icns"
+          git show "$AFTER:scripts/pack/assets/icon.icns" > "$RUNNER_TEMP/pr.icns"
+          shasum -a 256 "$RUNNER_TEMP/"*.icns | tee evidence/sha256.txt
+          iconutil -c iconset "$RUNNER_TEMP/pr.icns" -o "$RUNNER_TEMP/pr.iconset"
+          ls -l "$RUNNER_TEMP/pr.iconset"
+          test "$(find "$RUNNER_TEMP/pr.iconset" -name '*.png' | wc -l)" -eq 10
+          swiftc tests/native_macos_icon/check.swift -o "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check" --sizes "$RUNNER_TEMP/pr.iconset" | tee evidence/variants.txt
+      - name: Prepare two copies of the verified release and replace only the candidate icon
+        run: |
+          set -eu
           cd "$RUNNER_TEMP"
-          cat > Probe.swift <<'SWIFT'
-          import AppKit
-          import Foundation
-          func stage(_ label: String) {
-            FileHandle.standardError.write(Data((label+"\n").utf8))
-          }
-          let path = CommandLine.arguments[1]
-          stage("Reading "+path)
-          let ws = NSWorkspace.shared
-          stage("NSWorkspace initialized")
-          let icon = ws.icon(forFile:path)
-          stage("icon(forFile:) done")
-          let rep = NSBitmapImageRep(bitmapDataPlanes:nil, pixelsWide:128, pixelsHigh:128, bitsPerSample:8, samplesPerPixel:4, hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:512,bitsPerPixel:32)!
-          let context = NSGraphicsContext(bitmapImageRep:rep)!
-          stage("drawing")
-          NSGraphicsContext.current = context
-          icon.draw(in:NSRect(x:0,y:0,width:128,height:128),from:.zero,operation:.copy,fraction:1)
-          stage("drew icon")
-          try rep.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:CommandLine.arguments[2]))
-          stage("done")
-          SWIFT
-          swiftc Probe.swift -o Probe
-          cat > run.py <<'PYTHON'
-          import subprocess,sys,os,time
-          out=os.path.join(os.environ["EVIDENCE"],sys.argv[2])
-          with open(out+".txt","w") as f:
-              proc=subprocess.Popen(["./Probe",sys.argv[1],out+".png"],stdout=f,stderr=f)
-              try:
-                  print("Probe exit code",proc.wait(timeout=18))
-              except subprocess.TimeoutExpired:
-                  print("Timeout reading",sys.argv[1])
-                  proc.kill()
-                  proc.wait(timeout=5)
-          print(open(out+".txt").read())
-          PYTHON
-          python3 run.py /System/Applications/Calculator.app calculator
-          git -C "$workspace" show "$BEFORE:scripts/pack/assets/icon.icns" > base.icns
-          echo 'import AppKit
-          let app = NSApplication.shared
-          app.setActivationPolicy(.regular)
-          app.run()' > Icon.swift
-          swiftc Icon.swift -o Icon
-          file Icon
-          lsreg=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+          curl -fLsS --max-time 250 --retry 2 https://github.com/agentscope-ai/QwenPaw/releases/download/v2.3.1-beta.3/QwenPaw-Tauri-2.3.1b3-macOS.zip -o desktop.zip
+          echo "ba043c7c258b40e10cdbec650b335e618e14ad16bdf951740731139e0ca8bfd0  desktop.zip" | shasum -a 256 -c -
+          ditto -x -k desktop.zip unpacked
+          original="$RUNNER_TEMP/unpacked/QwenPaw Desktop.app"
+          name=$(plutil -extract CFBundleIconFile raw "$original/Contents/Info.plist")
+          name="${name%.icns}.icns"
+          echo "CFBundleIconFile = $name"
+          cmp "$original/Contents/Resources/$name" base.icns
           root=/Applications
           if [[ ! -w "$root" ]]; then root="$HOME/Applications"; mkdir -p "$root"; fi
-          fixture() {
-            bundle="$root/$1.app"
-            mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
-            cp Icon "$bundle/Contents/MacOS/"
-            cp "$2.icns" "$bundle/Contents/Resources/icon.icns"
-            plist="$bundle/Contents/Info.plist"
-            plutil -create xml1 "$plist"
-            plutil -insert CFBundleIdentifier -string "io.agentscope.qwenpaw.icontest.$2" "$plist"
-            plutil -insert CFBundleName -string "$1" "$plist"
-            plutil -insert CFBundleDisplayName -string "$1" "$plist"
-            plutil -insert CFBundleExecutable -string Icon "$plist"
-            plutil -insert CFBundlePackageType -string APPL "$plist"
-            plutil -insert CFBundleIconFile -string icon.icns "$plist"
-            plutil -insert CFBundleShortVersionString -string 1.0 "$plist"
-            plutil -insert CFBundleVersion -string 1 "$plist"
-            plutil -insert NSHighResolutionCapable -bool YES "$plist"
-            codesign --force --sign - --timestamp=none "$bundle"
-            codesign --verify "$bundle"
-            cmp "$bundle/Contents/Resources/icon.icns" "$2.icns"
-            "$lsreg" -f "$bundle"
-            echo "$3=$bundle" >> "$GITHUB_ENV"
-          }
-          fixture 'QwenPaw 1 Original' base BASE_APP
-          python3 run.py "$bundle" original
-          open -g "$bundle" || true
-          sleep 7
-          screencapture -x -m "$EVIDENCE/before.png"
-          git -C "$workspace" show "$AFTER:scripts/pack/assets/icon.icns" > pr.icns
-          fixture 'QwenPaw 2 Updated' pr HEAD_APP
-          python3 run.py "$bundle" updated
-          open -g "$bundle" || true
-          sleep 8
-          screencapture -x -m "$EVIDENCE/after.png"
-          shasum -a 256 base.icns pr.icns | tee "$EVIDENCE/sha256.txt"
-          python3 run.py /System/Applications/Calculator.app calculator_after
-          if [[ ! -s "$EVIDENCE/updated.png" && -s "$EVIDENCE/original.png" ]]; then exit 1; fi
+          candidate="$root/QwenPaw Desktop.app"
+          baseline="$root/QwenPaw Before.app"
+          test ! -e "$baseline" && test ! -e "$candidate" || exit 1
+          executable=$(plutil -extract CFBundleExecutable raw "$original/Contents/Info.plist")
+          file "$original/Contents/MacOS/$executable"
+          lipo -verify_arch arm64 "$original/Contents/MacOS/$executable"
+          cp -cR "$original" "$candidate" || ditto "$original" "$candidate"
+          cp pr.icns "$candidate/Contents/Resources/$name"
+          cmp "$candidate/Contents/Resources/$name" pr.icns
+          cmp "$candidate/Contents/Info.plist" "$original/Contents/Info.plist"
+          cmp "$original/Contents/Resources/$name" base.icns
+          codesign --force --sign - --timestamp=none "$candidate"
+          codesign --verify "$candidate"
+          # Give only the control copy a separate identity to prevent Launch Services
+          # from treating the two Dock entries as the same application.
+          mv "$original" "$baseline"
+          plutil -replace CFBundleIdentifier -string io.agentscope.qwenpaw.icontest.before "$baseline/Contents/Info.plist"
+          plutil -replace CFBundleName -string 'QwenPaw Before' "$baseline/Contents/Info.plist"
+          plutil -replace CFBundleDisplayName -string 'QwenPaw Before' "$baseline/Contents/Info.plist"
+          codesign --force --sign - --timestamp=none "$baseline"
+          codesign --verify "$baseline"
+          cmp "$baseline/Contents/Resources/$name" base.icns
+          cmp "$candidate/Contents/Resources/$name" pr.icns
+          lsreg=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+          "$lsreg" -f "$baseline" || true
+          "$lsreg" -f "$candidate" || true
+          echo "BASE_APP=$baseline" >> "$GITHUB_ENV"
+          echo "HEAD_APP=$candidate" >> "$GITHUB_ENV"
+      - name: Measure the app icons through NSWorkspace and render them in AppKit
+        run: |
+          set -eo pipefail
+          python3 - <<'PYTHON'
+          import os,subprocess
+          with open('evidence/workspace.txt','w') as f:
+              r=subprocess.run([os.environ['RUNNER_TEMP']+'/check',os.environ['BASE_APP'],os.environ['HEAD_APP']],stdout=f,timeout=90)
+          print(open("evidence/workspace.txt").read())
+          exit(r.returncode)
+          PYTHON
+      - name: Capture real system UI on the disposable macOS runner when available
+        if: always() && env.HEAD_APP != ''
+        timeout-minutes: 2
+        run: |
+          bash tests/native_macos_icon/dock.sh
+          test -s evidence/dock.png
+          if [[ "$(sw_vers -productVersion | cut -d. -f1)" == 15 ]]; then test -s evidence/launchpad-search.png; fi
+      - name: Identify any system icon agent failures
+        if: failure()
+        run: |
+          launchctl print "gui/$(id -u)/com.apple.iconservices.iconservicesagent" | grep -E 'state =|successive crashes|last terminating signal' | tee evidence/agent.txt || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
