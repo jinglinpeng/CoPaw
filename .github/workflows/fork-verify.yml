@@ -3,6 +3,10 @@ run-name: 7841 desktop cold starts - ${{ inputs.target }}
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        type: choice
+        options: [all, delay, repeat]
+        default: all
       target:
         type: choice
         options: [stable, main, original]
@@ -15,6 +19,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 17
     env:
+      MODE: ${{ inputs.mode }}
       PYTHONUTF8: '1'
       QWENPAW_TELEMETRY_DISABLED: '1'
     steps:

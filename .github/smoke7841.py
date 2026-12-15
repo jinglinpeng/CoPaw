@@ -179,22 +179,28 @@ def find_item(items,pattern):
     return next((x for x in pos if x[1]=='Button'),pos[0] if pos else None)
 
 def visible(items):
-    return {k:bool(find_item(items,p)) for k,p in dict(main='CedarMain7841|cedar-main',extra='CedarExtra7841|cedar-extra',select='^Select model$|^选择模型$',long='长文本|打开编辑器',prompt='优化').items()}
+    return {k:bool(find_item(items,p)) for k,p in dict(main='CedarMain7841|cedar-main',extra='CedarExtra7841|cedar-extra',select='^Select (?:a )?model$|^Thinking intensity$|^选择模型$',long='长文本|打开编辑器',prompt='优化').items()}
 
 def observe(step,items):
     report=dict(stage=step,desktop_pid=app.pid,backend_pid=backend.pid,t=round(time.monotonic()-stage_time,2),catalog=catalog(step),shown=visible(items))
     print('BEFORE INTERACTION',step,report['shown'])
-    choice=find_item(items,r'^Select model$|^选择模型$') or find_item(items,'CedarMain7841|cedar-main')
+    choice=find_item(items,r'^Select (?:a )?model$|^Thinking intensity$|^选择模型$') or find_item(items,'CedarMain7841|cedar-main')
     if choice:
         click(choice)
         time.sleep(1.6)
         options=capture(step+'-model-dropdown')
+        sub=find_item(options,r'^Select (?:a )?model$|^选择模型$|CedarMain7841|cedar-main')
+        if choice[0]=='Thinking intensity' and sub and not visible(options)['extra']:
+            click(sub)
+            time.sleep(1.5)
+            options=capture(step+'-all-models')
         flags=visible(options)
+        print('MODEL MENU',step,[x[:2] for x in options if 'cedar' in x[0].lower() or '7841' in x[0] or 'model' in x[0].lower() or 'thinking' in x[0].lower()][:20])
         report['dropdown_both']=flags['main'] and flags['extra']
         keyboard.send_keys('{ESC}')
         time.sleep(.45)
-        if visible(controls())['extra']:
-            click(choice)
+        if visible(controls())['extra'] or match('Restore default model',controls()):
+            mouse.click(coords=(349,260))
             time.sleep(.45)
     longtext=find_item(controls(),r'长文本|打开编辑器')
     if longtext:
@@ -252,17 +258,43 @@ def test():
     capture('setup')
     add_models_and_plugins()
     quit_desktop()
-    for idx,profile in enumerate(['fresh-a','fresh-a','fresh-b'],1):
+    trials=['fresh-a','fresh-a','fresh-b','delay-test']
+    if os.getenv('MODE')=='delay': trials=['delay-test']
+    if os.getenv('MODE')=='repeat': trials=['fresh-a','delay-test']
+    for idx,profile in enumerate(trials,1):
+        if profile=='delay-test':
+            print('CONTROLLED DELAY ONLY: first phase-2 plugin awaits 12 seconds while server runs')
+            fixture=work/'plugins'/'aaa-startup-7841'
+            fixture.mkdir(exist_ok=True)
+            (fixture/'plugin.json').write_text(json.dumps(dict(id=fixture.name,version='1.0.0',type='general',name='Timing control',entry=dict(backend='plugin.py'))))
+            (fixture/'plugin.py').write_text("""import asyncio, time
+from pathlib import Path
+class Plugin:
+    async def register(self, api):
+        stamp=Path(__file__).parent / 'phase.txt'
+        stamp.write_text(str(time.time()))
+        await asyncio.sleep(12)
+        stamp.write_text(stamp.read_text()+' '+str(time.time()))
+plugin=Plugin()
+""")
         stage=f'{idx}-{profile}'
         print("Cold",stage,'existing WebView profile',(root/profile).exists())
         launch(stage,profile)
-        time.sleep(3)
+        if profile=='delay-test':
+            for _ in range(5):
+                print('TIMELINE',time.time(),catalog('before-delay-completes'))
+                time.sleep(.55)
+        else:
+            time.sleep(3)
         early=capture(stage+'-early')
         print('EARLY',stage,visible(early),catalog('early'))
-        time.sleep(16)
+        time.sleep(30 if idx==1 else 17)
+        if profile=='delay-test':
+            stamp=fixture/'phase.txt'
+            print('DELAY INTERVAL',stamp.read_text() if stamp.exists() else 'not applied',time.time())
         items=capture(stage+'-settled')
         observe(stage+'-settled',items)
-        print('F5 in desktop',stage)
+        print('F5 in desktop',stage,time.time())
         win32gui.SetForegroundWindow(hwnd)
         keyboard.send_keys('{F5}')
         time.sleep(1)
@@ -271,6 +303,13 @@ def test():
         observe(stage+'-F5',capture(stage+'-F5'))
         quit_desktop()
         trace(stage)
+        desktop=work/'desktop.log'
+        if desktop.exists():
+            data=desktop.read_text(encoding='utf8',errors='replace')
+            trace_lines=[m.group() for m in re.finditer(r'(?:GET|OPTIONS) /api/(?:frontend_plugin(?:/[\w\./-]+)?|chats/thinking-default|models(?:/active)?)(?: HTTP/[\d.]+)? \d\d\d',data)]
+            print('ROUTES',stage,trace_lines[-22:])
+            for phrase in ['Server ready','Agent startup complete','Core agents ready','Scanning plugin directory','Loaded plugin','Activated plugin']:
+                print('DIAGNOSTIC',phrase, [l[:25] for l in data.splitlines() if phrase.lower() in l.lower()][-3:])
     for row in result:
         print('SUMMARY',row['stage'],{k:row.get(k) for k in ('dropdown_both','long_content','prompt_content')})
     if not any(r.get('dropdown_both') for r in result):
