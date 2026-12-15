@@ -3,7 +3,7 @@ import contextlib, hashlib, json, os, re, shutil, socket, subprocess, sys, tempf
 from pathlib import Path
 from http.server import ThreadingHTTPServer
 import httpx
-from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
+from playwright.sync_api import sync_playwright, expect, TimeoutError as BrowserTimeout
 repo = Path.cwd()
 sys.path.insert(0, str(repo/"tests/integration"))
 from helpers import MockLLMHandler, register_mock_provider
@@ -134,7 +134,6 @@ def wait_history(page,question,answer):
     page.get_by_text(question).last.wait_for(timeout=60000)
     page.locator('[data-role=assistant], .qwenpaw-bubble-content, [class*="bubble-content"], p').filter(has_text=answer).last.wait_for(timeout=60000)
 def capture(browser,version):
-    name="Backup UI "+release+" "+version
     question="Please remember the library code Cedar "+version+" 4678"
     answer="The library code is Cedar "+version+" 4678"
     model.response_text=answer
@@ -157,8 +156,8 @@ def capture(browser,version):
         dialog=modal(page)
         field=dialog.get_by_placeholder('Enter backup name')
         field.wait_for()
-        page.wait_for_timeout(550)
-        field.fill(name)
+        expect(field).to_have_value(re.compile(r"Backup .+"),timeout=30000)
+        name=field.input_value()
         start=time.monotonic()
         btn(dialog,"Create Backup|Confirm|OK").click()
         row=page.get_by_role("row").filter(has_text=name).first
@@ -175,15 +174,16 @@ def capture(browser,version):
             assert z.testzip() is None
             assert z.namelist().count("meta.json")==1
             meta=json.loads(z.read("meta.json"))
+            assert meta["name"]==name
             if version=="official": assert meta["qwenpaw_version"]==release,meta["qwenpaw_version"]
             assert meta["signature"] and meta["agent_count"]>0 and all(meta["scope"].values()),meta['scope']
             assert any(x.startswith("data/workspaces/default/") for x in z.namelist())
             assert "data/config.json" in z.namelist()
             report(f"{version} in ZIP: legacy JSON sessions={sum('/sessions/' in n and n.endswith('.json') for n in z.namelist())}, SQLite transcripts={sum('/transcripts/' in n and n.endswith('.db') for n in z.namelist())}")
             report(f"Browser downloaded {version} v{meta['qwenpaw_version']} full backup, {path.stat().st_size} bytes, {len(z.namelist())} entries, SHA256={digest}")
-        return name,path,digest,route,question,answer,files
+        return meta["id"],path,digest,route,question,answer,files
 def recover(browser,version,origin,package):
-    name,path,digest,route,question,answer,files=package
+    archive_id,path,digest,route,question,answer,files=package
     label=origin+"-to-"+version
     target="fresh-"+label
     with server(version,target),tab(browser,label) as page:
@@ -197,7 +197,7 @@ def recover(browser,version,origin,package):
         modal(page).get_by_text(re.compile("Trust this backup",re.I)).first.wait_for(timeout=150000)
         snapshot(page,"foreign-trust-"+label)
         btn(modal(page),"Trust and import|Confirm|OK").click()
-        row=page.get_by_role("row").filter(has_text=name).first
+        row=page.get_by_role("row").filter(has_text=archive_id).first
         row.wait_for(timeout=300000)
         btn(row,"Restore").click()
         btn(modal(page),"Skip backup|No, restore directly").click()
