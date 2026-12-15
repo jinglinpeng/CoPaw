@@ -53,13 +53,26 @@ jobs:
           uv venv --python 3.11 ".old-$VERSION"
           old=".old-$VERSION/bin/python"
           if [ "$RUNNER_OS" = "Windows" ]; then old=".old-$VERSION/Scripts/python.exe"; fi
-          uv pip install --python "$old" "qwenpaw==$VERSION" "setuptools<82"
+          uv pip install --python "$old" "qwenpaw==$VERSION" "setuptools<82" "mcp<2"
           "$old" -c 'from qwenpaw.__version__ import __version__;print("Official wheel", __version__)'
           python -m playwright install chromium
+      - uses: actions/cache/restore@v4
+        id: frontend
+        with:
+          path: console/dist
+          key: console-${{ env.REF }}-${{ matrix.os }}-v1
+      - name: Build web console
+        if: steps.frontend.outputs.cache-hit != 'true'
+        run: |
           npm ci --prefix console --no-audit --no-fund
           cd console
           node --max-old-space-size=6144 node_modules/vite/bin/vite.js build > "$RUNNER_TEMP/vite.log" 2>&1 || { tail -n 30 "$RUNNER_TEMP/vite.log"; exit 1; }
           test -f dist/index.html
+      - uses: actions/cache/save@v4
+        if: steps.frontend.outputs.cache-hit != 'true'
+        with:
+          path: console/dist
+          key: console-${{ env.REF }}-${{ matrix.os }}-v1
       - name: Use both real UIs to chat, export ZIP, trust import, fully restore and reopen history
         run: python .github/backup-browser.py "$VERSION"
       - uses: actions/upload-artifact@v4

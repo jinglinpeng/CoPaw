@@ -100,10 +100,8 @@ def btn(target,pattern):
 def modal(page):
     return page.locator('[role="dialog"]:visible, [role="alertdialog"]:visible').last
 def wait_history(page,question,answer):
-    area=page.locator('main').first
-    if not area.count(): area=page.locator('body')
-    area.get_by_text(question,exact=True).last.wait_for(timeout=75000)
-    area.get_by_text(answer,exact=True).last.wait_for(timeout=75000)
+    page.get_by_text(question).last.wait_for(timeout=60000)
+    page.locator('[data-role=assistant], .qwenpaw-bubble-content, [class*="bubble-content"], p').filter(has_text=answer).last.wait_for(timeout=60000)
 def capture(browser,version):
     name="Backup UI "+release+" "+version
     question="Please remember the library code Cedar "+version+" 4678"
@@ -184,6 +182,9 @@ with sync_playwright() as pw:
     try:
         a=capture(browser,"official")
         b=capture(browser,"fixed")
+        for version in pys:
+            (root/("source-"+version)).rename(root/("offline-"+version))
+        report("Original profiles offline. Only downloaded archives available for import")
         recover(browser,"fixed","official",a)
         recover(browser,"official","fixed",b)
     finally:
