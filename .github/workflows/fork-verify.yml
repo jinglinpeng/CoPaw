@@ -1,10 +1,11 @@
 name: Windows Desktop WebView2 cold starts
+run-name: 7841 desktop cold starts - ${{ inputs.target }}
 on:
   workflow_dispatch:
     inputs:
       target:
         type: choice
-        options: [stable, main]
+        options: [stable, main, original]
         required: true
 permissions:
   contents: read
@@ -45,6 +46,18 @@ jobs:
           $sha = (Get-FileHash "dist/$name").Hash
           if ($sha -ne '359fa0d035ba1eda17b51466c8b9200473453034e8d4ea680446f3986b190ea6') { throw 'Unexpected installer SHA256' }
           Write-Host "Official installer SHA256 $sha"
+      - name: Verify official Windows release
+        if: inputs.target == 'original'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item dist -ItemType Directory -Force | Out-Null
+          $name = "QwenPaw-Tauri-2.2.1-Windows-setup.exe"
+          curl.exe -fsSL --retry 3 "https://github.com/agentscope-ai/QwenPaw/releases/download/v2.2.1/$name" -o "dist/$name"
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          $sha = (Get-FileHash "dist/$name").Hash
+          if ($sha -ne '9c12d9035ffe8449ed194bb01a8ccfeba3def072cd45acf99ab36c99858330ca') { throw 'Unexpected installer SHA256' }
+          Write-Host "Official installer SHA256 $sha"
       - name: Install actual NSIS desktop package and stage pinned community plugins
         shell: pwsh
         run: |
@@ -56,11 +69,11 @@ jobs:
           "DESKTOP_EXE=$tauriExe" >> $env:GITHUB_ENV
           curl.exe -fLsS --retry 3 'https://codeload.github.com/levodoubt/qwenpaw-longtext-input/zip/897ffe3aaeaae3e295990142ba83909494a7df9d' -o 'dist/plugin0.zip'
           if ($LASTEXITCODE -ne 0) { throw 'Plugin 0 download failed' }
-          curl.exe -fLsS --retry 3 'https://codeload.github.com/ccy-max/prompt-optimizer-plus/zip/de0a2dd5c2c396f084124d60336a56a1ecdd99f0' -o 'dist/plugin1.zip'
+          curl.exe -fLsS --retry 3 'https://codeload.github.com/ccy-max/prompt-optimizer-plus/zip/${{ inputs.target == 'original' && 'cacad2c0168b55081ce685e085bb7c05a9467416' || 'de0a2dd5c2c396f084124d60336a56a1ecdd99f0' }}' -o 'dist/plugin1.zip'
           if ($LASTEXITCODE -ne 0) { throw 'Plugin 1 download failed' }
-          curl.exe -fLsS --retry 3 'https://codeload.github.com/One-sixth/qwenpaw-plugin-file-tools/zip/ae0b228c5e28cd29c5d1037006d2ec0c4929ce1d' -o 'dist/plugin2.zip'
+          curl.exe -fLsS --retry 3 'https://codeload.github.com/One-sixth/qwenpaw-plugin-file-tools/zip/${{ inputs.target == 'original' && '272df16f7017d86191b0031ec6222c3850b329fa' || 'ae0b228c5e28cd29c5d1037006d2ec0c4929ce1d' }}' -o 'dist/plugin2.zip'
           if ($LASTEXITCODE -ne 0) { throw 'Plugin 2 download failed' }
-          curl.exe -fLsS --retry 3 'https://codeload.github.com/One-sixth/qwenpaw-plugin-process-tools/zip/99b15e20f94a29fc4ea873b27b0e2db7f3d7eaeb' -o 'dist/plugin3.zip'
+          curl.exe -fLsS --retry 3 'https://codeload.github.com/One-sixth/qwenpaw-plugin-process-tools/zip/${{ inputs.target == 'original' && 'ca71cbc8b4960fcd5cedb2caeceb0614cd6bfa5d' || '99b15e20f94a29fc4ea873b27b0e2db7f3d7eaeb' }}' -o 'dist/plugin3.zip'
           if ($LASTEXITCODE -ne 0) { throw 'Plugin 3 download failed' }
       - name: Test native WebView2 after full shutdown; inspect model menu and plugin panels before and after F5
         run: python -u .github/smoke7841.py

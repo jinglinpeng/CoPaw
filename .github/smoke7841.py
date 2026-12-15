@@ -121,7 +121,8 @@ def launch(stage,profile='normal'):
     win32gui.SetWindowPos(hwnd,win32con.HWND_TOPMOST,0,0,0,0,win32con.SWP_NOMOVE|win32con.SWP_NOSIZE|win32con.SWP_SHOWWINDOW)
     print('Native window',hwnd,win32gui.GetWindowText(hwnd))
     def ready():
-        runtime=json.loads((work/'runtime/shared/runtime.json').read_text())
+        meta=work/'runtime/shared/runtime.json'
+        runtime=json.loads(meta.read_text()) if meta.exists() else dict(port=int((work/'desktop_port').read_text()))
         url=f'http://127.0.0.1:{runtime["port"]}/api'
         if get(url+'/version'):
             return url
@@ -136,7 +137,7 @@ def launch(stage,profile='normal'):
 def quit_desktop():
     win32gui.PostMessage(hwnd,win32con.WM_CLOSE,0,0)
     time.sleep(1)
-    action=wait('Quit completely',lambda: match('Quit completely'),15)
+    action=wait('Quit completely',lambda: match('Quit completely') or match('Quit App') or match('退出应用'),15)
     click(action)
     assert app.wait(75)==0
     wait('backend exit',lambda:not backend.is_running(),45)
