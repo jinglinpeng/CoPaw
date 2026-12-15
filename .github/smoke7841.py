@@ -162,10 +162,16 @@ def add_models_and_plugins():
             print(resp.text[:450])
             resp.raise_for_status()
     print('Active',get(base+'/models/active?scope=global'))
-    for n in range(4):
+    import shutil
+    for n,component in enumerate(['chrome','computer-use'],4):
+        shutil.make_archive('dist/plugin'+str(n),'zip','matching/plugins/bundle/'+component)
+    for n in [4,5,0,1,2,3]:
         with open(f'dist/plugin{n}.zip','rb') as src:
             r=session.post(base+'/plugins/upload',files={'file':(f'plugin{n}.zip',src,'application/zip')},timeout=135)
         print('Installed',n,r.status_code, r.text[:360] if not r.ok else '')
+        if n==2 and not r.ok and (work/'desktop.log').exists():
+            for line in [l for l in (work/'desktop.log').read_text(encoding='utf8',errors='replace').splitlines() if re.search(r'No solution|unavailable|chardet|pathspec|pytrash|puremagic|incompatible',l,re.I)][-5:]:
+                if not any(word in line.lower() for word in ['https:', 'api_key', 'token', 'secret']): print("DEP",line[:200])
     print('Plugins on disk', [x.parent.name for x in (work/'plugins').glob('*/plugin.json')])
     catalog('setup')
 
@@ -216,7 +222,10 @@ def observe(step,items):
         time.sleep(.45)
     opt=find_item(controls(),r'优化')
     if opt:
-        click(opt)
+        if get(base+'/version')['version']=='2.2.1':
+            click((*opt[:4],opt[2]+14,opt[-1]))
+        else:
+            click(opt)
         time.sleep(1.35)
         dialog=capture(step+'-prompt')
         report['prompt_content']=any(re.search('优化设置|模板管理|原始提示词|优化结果|选择模板|当前输入|内置模板',x[0]) for x in dialog)
@@ -261,6 +270,7 @@ def test():
     trials=['fresh-a','fresh-a','fresh-b','delay-test']
     if os.getenv('MODE')=='delay': trials=['delay-test']
     if os.getenv('MODE')=='repeat': trials=['fresh-a','delay-test']
+    if os.getenv('MODE')=='original': trials=['fresh-a','fresh-a','fresh-b']
     for idx,profile in enumerate(trials,1):
         if profile=='delay-test':
             print('CONTROLLED DELAY ONLY: first phase-2 plugin awaits 12 seconds while server runs')

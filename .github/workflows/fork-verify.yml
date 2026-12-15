@@ -5,7 +5,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [all, delay, repeat]
+        options: [all, delay, repeat, original]
         default: all
       target:
         type: choice
@@ -26,6 +26,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Stage Chrome and Computer Use from matching QwenPaw sources
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: agentscope-ai/QwenPaw
+          ref: ${{ inputs.target == 'original' && 'cae5773707b26ab2fd00903f84b712387894b256' || inputs.target == 'stable' && '48ed7eb7d51e12642b46d2e293d85363af9b828b' || 'aa921642195fb41c0db6eede32a649b5be76e49e' }}
+          path: matching
+          sparse-checkout: |
+            plugins/bundle/chrome
+            plugins/bundle/computer-use
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
