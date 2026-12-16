@@ -261,11 +261,13 @@ function loadFrontendPlugin(
   }
 
   const promise = (async () => {
-    if (options.startup) return executePluginScript(options.startup);
-    const plugins = await fetchFrontendPlugins(
-      options.expectedType === "app" ? pluginId : undefined,
-    );
-    const plugin = plugins.find((item) => item.id === pluginId);
+    let plugin = options.startup;
+    if (!plugin) {
+      const plugins = await fetchFrontendPlugins(
+        options.expectedType === "app" ? pluginId : undefined,
+      );
+      plugin = plugins.find((item) => item.id === pluginId);
+    }
     try {
       if (options.expectedType === "app")
         requirePawAppFrontend(pluginId, plugin);
@@ -274,7 +276,7 @@ function loadFrontendPlugin(
         return;
       }
       if (options.force) removePluginRuntime(pluginId);
-      await refreshHarnessCatalog().catch(() => {});
+      if (!options.startup) await refreshHarnessCatalog().catch(() => {});
       if (!canExecute(plugin)) {
         if (options.expectedType === "app") {
           throw new Error(`PawApp frontend plugin is unavailable: ${pluginId}`);

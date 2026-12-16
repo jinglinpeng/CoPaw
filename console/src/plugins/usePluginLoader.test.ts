@@ -3,6 +3,7 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PluginProvider, usePlugins } from "./PluginContext";
+import { chatExtensions } from "./registry/chatExtensions";
 import { routeRegistry } from "./registry/store";
 import { harnessRegistry } from "./harnesses";
 import { loadHostUiDependencies } from "./hostUiDependencies";
@@ -66,6 +67,8 @@ describe("frontend plugin loader", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    vi.unstubAllGlobals();
+    chatExtensions.disposeAll("partial");
     URL.createObjectURL = originalCreateObjectUrl;
     URL.revokeObjectURL = originalRevokeObjectUrl;
     delete (globalThis as typeof globalThis & { __registerNotes?: () => void })
@@ -128,6 +131,27 @@ describe("frontend plugin loader", () => {
     expect(scripts[1]).toContain("/late/files/");
     await advanceStartup(6000);
     expect(requests).toBe(4);
+  });
+
+  it("cleans up partial registrations before retrying a failed script", async () => {
+    vi.stubGlobal("registerButton", () =>
+      chatExtensions.addSenderPrefix("partial", { id: "edit", node: "Edit" }),
+    );
+    const plugins = [plugin("partial", "frontend")];
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse({ pending: true, plugins }))
+      .mockResolvedValueOnce(jsonResponse({ backends: [] }))
+      .mockResolvedValueOnce(new Response(""))
+      .mockResolvedValueOnce(jsonResponse({ pending: false, plugins }))
+      .mockResolvedValueOnce(jsonResponse({ backends: [] }))
+      .mockResolvedValueOnce(new Response(""));
+    const script = "data:text/javascript,globalThis.registerButton()";
+    vi.mocked(URL.createObjectURL)
+      .mockReturnValueOnce(`${script};throw new Error('failed')`)
+      .mockReturnValueOnce(script);
+    expect((await loadAllPlugins()).failed).toHaveLength(1);
+    expect((await loadAllPlugins()).loaded).toBe(1);
+    expect(chatExtensions.getListSnapshot()["sender.prefix"]).toHaveLength(1);
   });
 
   it("stops startup retries on unmount or timeout", async () => {
