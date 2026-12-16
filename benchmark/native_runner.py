@@ -489,12 +489,12 @@ elif PHASE=='plugin-study':
             if RUNTIME.exists():stop()
 
     trial(0,'A','warmup')
-    base=[]
+    base_trials=[]
     for i in range(1,5):
         for variant in ('AB' if i%2 else 'BA'):
             row=trial(i,variant,'gate')
-            if variant=='A':base.append(row)
-    length=max(1,round(statistics.median([r['plugins']-r['host'] for r in base])/1000))
+            if variant=='A':base_trials.append(row)
+    length=max(1,round(statistics.median([r['plugins']-r['host'] for r in base_trials])/1000))
     def inspect_host(i,stats):
         start=time.monotonic()
         while time.monotonic()-start<55:
