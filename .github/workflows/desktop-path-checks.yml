@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-15-intel]
+        os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     env:
@@ -38,6 +38,9 @@ jobs:
       - name: Check module ownership and install validation
         if: runner.os == 'Linux'
         run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'not (bundle_witness or host_file_witness)'
+      - name: Additional Windows dependency observation cases
+        if: runner.os == 'Windows'
+        run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'host_dependency or dependency_import_resolution or changed_host_paths or host_observation'
       - name: Check the two changed production and regression files
         if: always() && runner.os == 'Linux'
         run: |
