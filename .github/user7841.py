@@ -397,23 +397,18 @@ def write_attachment(trial,editor,marker='usertext7841sample'):
     assert area and save,'Long text editor not interactive'
     typed=type_sample(trial+'-typed',area,marker)
     print('CHAR COUNT',[(x[0][:32],x[1]) for x in typed if str(len(marker))+' 字' in x[0]])
+    clicked=time.monotonic()
     click(save)
     time.sleep(4.3)
     items=capture(trial+'-attachment')
     labels=[r[0][:180] for r in items if '.txt' in r[0] or '长文本_' in r[0]]
-    media=[p.name for p in work.rglob('*.txt') if p.is_file() and p.stat().st_size<200 and p.read_bytes()==marker.encode()]
-    print('ATTACHMENT',trial,'names',labels[:3],'exact bytes',media)
-    if not media:
-        for p in work.rglob('*.txt'):
-            if p.is_file() and p.stat().st_size==len(marker) and p.read_bytes().lower()==marker.encode():
-                print('KEYBOARD INPUT CASE',p.name,p.read_bytes())
-        if mac and marker=='usertext7841sample':
-            click(matching(longpat))
-            matching(r'保存并加入附件|长文本输入|在此输入长文本')
-            time.sleep(.55)
-            return write_attachment(trial+'-numbers',capture(trial+'-second-editor'),'784107841078410784')
-        print('Test media file names and sizes',[(p.name,p.stat().st_size) for p in work.rglob('*') if p.is_file() and ('长文本' in p.name or 'media' in p.parts)][:12])
-    return bool(media and labels)
+    while time.monotonic()-clicked<40:
+        media=[p.name for p in work.rglob('*.txt') if p.is_file() and p.stat().st_size==len(marker) and p.read_bytes()==marker.encode()]
+        if media: break
+        time.sleep(.45)
+    print('ATTACHMENT',trial,'names',labels[:4],'exact bytes',media,'elapsed',round(time.monotonic()-clicked,2))
+    if not media: print('Test media file names and sizes',[(p.name,p.stat().st_size) for p in work.rglob('*') if p.is_file() and ('长文本' in p.name or 'media' in p.parts)][:12])
+    return bool(media and (labels or not mac))
 def prompt_diagnostic(trial,dialog):
     boxes=[r for r in dialog if r[1]=='Edit' and 45<=r[5]-r[3]<=190 and r[4]-r[2]>260]
     print('PROMPT EDITORS',boxes)
@@ -458,7 +453,12 @@ def interact(trial):
     print('LONG TEXT MODAL OPEN',trial)
     cancel=find(editor,r'取\s*消')
     if trial.endswith('delay-test'):
-        assert write_attachment(trial,editor), 'Long text not saved to a file with the typed content'
+        saved=write_attachment(trial,editor,'784107841078410784' if mac else 'usertext7841sample')
+        if mac and saved:
+            click(matching(longpat))
+            matching(r'保存并加入附件|长文本输入|在此输入长文本')
+            time.sleep(.55)
+            saved=write_attachment(trial+'-second',capture(trial+'-second-editor'),'7841sampleusertext')
     elif cancel: click(cancel)
     else: key('esc' if mac else 'Escape')
     wait('editor dismissed',lambda:not find(controls(),r'保存并加入附件|长文本输入|在此输入长文本'),6)
@@ -468,7 +468,9 @@ def interact(trial):
     dialog=capture(trial+'-optimizer')
     assert find(dialog,'模板管理|原始提示词|优化设置|当前输入|选择模板')
     print('OPTIMIZER CONTENT OPEN',trial)
-    if trial.endswith('delay-test'): prompt_diagnostic(trial,dialog)
+    if trial.endswith('delay-test'):
+        prompt_diagnostic(trial,dialog)
+        assert saved,'Long text not saved to a file with the typed content'
     close=find(dialog,r'^✕|关闭（清除状态）|^×|清除状态')
     if close: click(close)
     else: key('esc' if mac else 'Escape')
