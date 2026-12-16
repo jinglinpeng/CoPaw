@@ -267,7 +267,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
     (ROOT/'window.js').write_text(JS.replace('__QP_CONFIG__',json.dumps(cfg)),encoding='utf-8')
     fast = variant in ('C','D')
     env={**ENV,'QP_TEST_FAST':'1' if fast else '0','QP_DETAILS':'1' if profile else '0'}
-    if profile or mode=='sample':
+    if profile or mode in ('sample','gate','probe','warmup'):
         env['QP_TRACE_DIR']=str(TRACE)
     sampler=threading.Event()
     peak=[]
@@ -333,7 +333,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
             sample={'label':label,'platform':PLATFORM,'mode':mode,'variant':variant,'times':t,'network':reqs,
                     'requests':len(model.requests),'longtasks':record['long'],'resources':record['resources'],
                     'scripts':record['scripts'],'tours':record['tourCount'],'usage':peak,
-                    'python':trace_data(start,label) if profile else {},'delay':delay}
+                    'python':trace_data(start,label) if profile or mode in ('sample','gate','probe','warmup') else {},'delay':delay}
             if profile: print('PYTHON',label,sample['python'])
             save(sample)
             if not prime:
@@ -464,6 +464,94 @@ elif PHASE=='sample':
         run_one(i,'A','sample')
         t.join(32)
     if not any(results):raise RuntimeError('no application frames obtained')
+elif PHASE=='plugin-study':
+    # Same native artifact for normal trials and for sampling. Expensive
+    # import tracing is disabled in all trials after the fixture is prepared.
+    from collections import Counter
+    setup()
+    def trial(i,variant,mode):
+        label=f'{mode}-{i}-{variant}'
+        restore()
+        try:
+            t,_=window(label,variant,mode)
+            # Use the same launch origin as WebView/host marks (see saved data).
+            data=json.loads(read_lines(OUT/'samples.jsonl')[-1])
+            p=data['python']
+            b,e,agent=p['background'],p['pluginsReady'],p['agentsReady']
+            req,end=t['chatMake'],t['chatMakeHeaders']
+            row=dict(label=label,phase=e-b,after=agent-e,host=t['connected'],input=t['input'],
+                     req=req,end=end,bg=b,plugins=e,agent=agent,chat=end-req,
+                     overlap=max(0,min(end,e)-max(req,b)),
+                     afterAgent=end-agent,reply=t['reply'],model=t['model'],post=t.get('post'))
+            print('TIMELINE',json.dumps(row))
+            return row
+        finally:
+            if RUNTIME.exists():stop()
+
+    trial(0,'A','warmup')
+    base=[]
+    for i in range(1,5):
+        for variant in ('AB' if i%2 else 'BA'):
+            row=trial(i,variant,'gate')
+            if variant=='A':base.append(row)
+    length=max(1,round(statistics.median([r['plugins']-r['host'] for r in base])/1000))
+    def inspect_host(i,stats):
+        start=time.monotonic()
+        while time.monotonic()-start<55:
+            if RUNTIME.exists() and 'spawnBackend' in native():break
+            time.sleep(.01)
+        else: return
+        supervisor_pid=native()['spawnBackend'][0]
+        host=next(c for c in psutil.Process(supervisor_pid).children() if c.name().lower().startswith('qwenpaw-backend'))
+        exe=Path(host.exe()).resolve()
+        allowed={'Darwin':APP.parents[1]/'Resources','Linux':Path('/usr/lib/QwenPaw Desktop'),'Windows':APP.parent}[PLATFORM]
+        assert exe.is_relative_to(allowed.resolve()) and exe.name.lower() in ('qwenpaw-backend','qwenpaw-backend.exe'),exe
+        raw=OUT/f'plugin-stacks-{i}.txt'
+        cmd=[shutil.which('py-spy'),'record','--pid',str(host.pid),'--duration',str(length),
+             '--rate','100','--format','raw','--output',str(raw)]
+        if i!=2:cmd.append('--idle')
+        if PLATFORM!='Windows':cmd=['sudo','-n',*cmd]
+        print('PROFILER',i,'after publish ms',ms()-RUNTIME.stat().st_mtime_ns//1000000,'duration',length,flush=True)
+        result=subprocess.run(cmd,timeout=length+25)
+        if not raw.exists():return
+        weights=Counter()
+        groups=Counter()
+        sites=Counter()
+        callers=Counter()
+        names=['_capture_host_module_facts','_host_file_witness','_PathResolver','_stdlib_modules','_host_dependency_state',
+               'record_host_modules','dependency_metadata_identity','_bundle_dependency_fingerprint',
+               'read_dependency_inventory','resolve_default_channel_runtime','seed_builtin_hub_plugins','PluginManager.discover',
+               'prepare_startup_plugins','_is_within','Path.stat','Path.resolve','realpath','_find_and_load',
+               'plugin_install_lock','_dependency_environment','_recover_startup_transactions','_getfinalpathname_nonstrict']
+        for line in read_lines(raw):
+            if ' ' not in line: continue
+            stack,n=line.rsplit(' ',1)
+            if not n.isdigit():continue
+            frames=stack.split(';')
+            n=int(n)
+            for name in names:
+                if name in stack:weights[name]+=n
+            for fn in set(frames):
+                if ' (' in fn and not fn.startswith(('Thread.', '_worker ', '_WorkItem.', 'run (','_run_once','_run (','_bootstrap','_bootstrap_inner','_wait','wait (','select (','_poll','recv','_read','poll (','thread_body','run_forever','run_until_complete','_Proactor','Queue.get','_wait_for_tstate_lock')):
+                    groups[fn]+=n
+            for k in ('_capture_host_module_facts','dependency_metadata_identity'):
+                if k in stack:
+                    if k=='_capture_host_module_facts':
+                        key='witness' if '_host_file_witness' in stack else 'resolve' if '_PathResolver' in stack else 'stdlib' if '_stdlib_modules' in stack else 'other'
+                        sites[key]+=n
+                    callers[' > '.join(x.split(' (')[0] for x in frames[-6:])]+=n
+        print('HITS',i,json.dumps(weights))
+        print('FACTS',i,dict(sites))
+        print('WORK',i,groups.most_common(24))
+        print('STACKS',i,callers.most_common(7))
+        stats.append(len(groups))
+    stats=[]
+    for i in [1,2,3]:
+        t=threading.Thread(target=inspect_host,args=(i,stats),daemon=True)
+        t.start()
+        trial(i,'A','probe')
+        t.join(length+30)
+    if not any(stats):raise RuntimeError('No profiles collected. See samples.jsonl for all timing runs.')
 elif PHASE=='diagnose':
     details()
 else:
