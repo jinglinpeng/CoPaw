@@ -15,11 +15,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - {id: linux, os: ubuntu-24.04, source: 49746660242}
           - {id: windows, os: windows-latest, source: 49746660242}
     env:
       PYTHONUTF8: '1'
       PAIRS: '8'
-      ATTEMPT: '3'
+      ATTEMPT: '4'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -131,51 +132,13 @@ jobs:
           }
           Write-Host "Installed at: $tauriExe"
           "PROBE_APP=$tauriExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: First launch and four native smoke cases
+      - name: Cross-check immediate and one-second delayed input in eight blocks
         shell: bash
         run: |
           if [[ "$RUNNER_OS" = Linux ]]; then
-            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py smoke
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py typing
           else
-            python -u benchmark/native_runner.py smoke
-          fi
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: smoke-${{ matrix.id }}-${{ github.run_attempt }}
-          path: native-results/
-          retention-days: 7
-          if-no-files-found: warn
-      - name: Cold host - eight balanced blocks
-        shell: bash
-        run: |
-          if [[ "$RUNNER_OS" = Linux ]]; then
-            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py cold
-          else
-            python -u benchmark/native_runner.py cold
-          fi
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: cold-${{ matrix.id }}-${{ github.run_attempt }}
-          path: native-results/
-          retention-days: 7
-          if-no-files-found: warn
-      - name: Reopen window - eight balanced blocks
-        shell: bash
-        run: |
-          if [[ "$RUNNER_OS" = Linux ]]; then
-            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py warm
-          else
-            python -u benchmark/native_runner.py warm
-          fi
-      - name: Collect import profiles, history, second turn and injected delay
-        shell: bash
-        run: |
-          if [[ "$RUNNER_OS" = Linux ]]; then
-            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py diagnose
-          else
-            python -u benchmark/native_runner.py diagnose
+            python -u benchmark/native_runner.py typing
           fi
       - if: always()
         uses: actions/upload-artifact@v4
