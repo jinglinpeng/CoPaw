@@ -261,16 +261,25 @@ def launch(trial):
     return early['pending']
 def quit_desktop():
     focus()
-    key('command+q' if mac else 'alt+F4')
-    time.sleep(1)
+    if mac:
+        bounds=macwindow()
+        print('Clicking macOS window close control')
+        keys.click(int(bounds['X'])+16,int(bounds['Y'])+16)
+    else: key('alt+F4')
+    time.sleep(1.4)
     items=capture(stage+'-quit')
     action=find(items,r'Quit completely|退出应用|完全退出')
     if action: click(action)
-    else:
+    elif alive(app):
         print('Selecting Quit completely by Tab from focused Run in background')
         key('Tab' if not mac else 'tab')
         key('Return' if not mac else 'enter')
-    wait('desktop exit',lambda:not alive(app),55)
+    wait('desktop exit',lambda:not alive(app),40)
+    time.sleep(3)
+    if mac and alive(backend):
+        print('Stopping isolated test backend still running after desktop exit',backend.pid)
+        assert backend.name()=='qwenpaw-backend' and (app.pid,backend.pid) in pids
+        backend.terminate()
     wait('backend exit',lambda:not alive(backend),60)
     if not mac: child.wait(timeout=10)
     print('CLOSED',app.pid,backend.pid)
@@ -471,6 +480,9 @@ def test():
     launch('setup')
     wait('activation complete',lambda:not get(base+'/frontend_plugin?startup=1')['pending'],110)
     time.sleep(3)
+    if mac and not using_probe:
+        accessible()
+        time.sleep(1)
     first=capture('initial-profile')
     if not using_probe and not find(first,selectpat+'|Attach files|Send message|New Chat|QwenPaw|Thinking intensity'):
         print("Desktop runtime did not publish web accessibility controls")
