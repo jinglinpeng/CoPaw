@@ -572,6 +572,73 @@ elif PHASE=='paths':
         print('SECOND_OK',t['reply2']-t['nextSend'])
     finally:
         if RUNTIME.exists():stop()
+
+    # Cold failure and update handoff probes, after all timing trials. Only
+    # this job's isolated desktop process and profile are touched.
+    def boundary_checks():
+        global supervisor
+        loc=(Path(ENV["LOCALAPPDATA"]) if PLATFORM=="Windows" else HOME/"Library/Application Support" if PLATFORM=="Darwin" else Path(ENV['XDG_DATA_HOME']))/'io.agentscope.qwenpaw.desktop'
+        locks=list(loc.glob('installations/*/admission.lock'))
+        env={**ENV, "QP_STAGE_MODE":"W","QP_TEST_FAST":"0","QP_DETAILS":"0"}
+        def launch():
+            NATIVE.unlink(missing_ok=True)
+            EVENTS.unlink(missing_ok=True)
+            return subprocess.Popen([str(APP)],cwd=APP.parent,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        def diagnosis(proc):
+            return '\n'.join('\n'.join(read_lines(log)) for log in (loc/'logs/startup').glob('startup-*-'+str(proc.pid)+'-*.log'))
+        def exit_child(proc):
+            if proc.poll() is None:proc.kill()
+            proc.wait(timeout=10)
+        if len(locks)==1:
+            with locks[0].open('r+b') as fp:
+                if PLATFORM=='Windows':
+                    import msvcrt
+                    msvcrt.locking(fp.fileno(),msvcrt.LK_NBLCK,1)
+                else:
+                    import fcntl
+                    fcntl.flock(fp,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                proc=launch()
+                try:
+                    for _ in range(150):
+                        if 'Update deferred' in diagnosis(proc) or proc.poll() is not None: break
+                        time.sleep(.05)
+                    n=native()
+                    print("UPDATE_LOCK",json.dumps(dict(deferred='Update deferred' in diagnosis(proc),markers=list(n),runtime=RUNTIME.exists())),flush=True)
+                    assert 'spawnBackend' not in n and 'buildWindow' not in n and not RUNTIME.exists()
+                finally:exit_child(proc)
+        else:print('UPDATE_LOCK skipped, ambiguous install count',len(locks))
+        for v in 'AW':
+            restore()
+            env["QP_STAGE_MODE"]=v
+            if PLATFORM=='Windows':
+                # Unusable WebView2 profile forces WebView initialization to fail.
+                invalid=ROOT/'invalid-user-data-folder'
+                invalid.write_text("file")
+                env['WEBVIEW2_USER_DATA_FOLDER']=str(invalid)
+            proc=launch()
+            try:
+                until=time.monotonic()+10
+                while time.monotonic()<until:
+                    if proc.poll() is not None:break
+                    with suppress(ValueError,PermissionError):
+                        keys=native()
+                        if PLATFORM=='Windows':
+                            if 'FATAL:' in diagnosis(proc) or 'windowBuilt' in keys:break
+                        elif 'buildWindow' in keys and (v=='A' or 'spawnBackend' in keys or 'windowBuilt' in keys):break
+                    time.sleep(.002 if PLATFORM!='Windows' else .04)
+            finally:exit_child(proc)
+            time.sleep(.6)
+            n=native()
+            supervisor=n.get('spawnBackend',(None,))[0]
+            healthy=False
+            if supervisor or RUNTIME.exists():
+                try:
+                    ensure_ready()
+                    healthy=True
+                except RuntimeError:pass
+            print('FAILED_WINDOW',v,json.dumps(dict(fatal='FATAL:' in diagnosis(proc),markers=list(n),healthyAfterExit=healthy)),flush=True)
+            if healthy:stop()
+    boundary_checks()
 elif PHASE=='plugin-study':
     # Same native artifact for normal trials and for sampling. Expensive
     # import tracing is disabled in all trials after the fixture is prepared.
