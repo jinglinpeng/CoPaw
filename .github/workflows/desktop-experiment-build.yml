@@ -16,7 +16,7 @@ jobs:
         include:
           - {id: linux, os: ubuntu-24.04, suffix: 'linux-*.deb'}
           - {id: windows, os: windows-latest, suffix: 'Windows-setup.exe'}
-          - {id: macos, os: macos-15-intel, suffix: 'macOS.zip'}
+          - {id: macos, os: macos-26-intel, suffix: 'macOS.zip'}
     defaults:
       run:
         working-directory: q
@@ -48,7 +48,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "f65222a16f2fb5e67b7c99c20ee54d2db9acbe37"
           git log -1 --format='%H %s'
           test "$(git hash-object src/qwenpaw/plugins/python_backend.py)" = 0ed9eccf372f756db9b12bc5bafe0b6448e388c4
-          git hash-object ../src/qwenpaw/plugins/python_backend.py
+          test "$(git hash-object ../src/qwenpaw/plugins/python_backend.py)" = 72ec43caea3b09f652619a580410ae25f7bad894
           python ../benchmark/native_patch.py
           git diff --stat
           mkdir -p dist
@@ -129,7 +129,7 @@ jobs:
         run: python -c "import sys,hashlib; print(hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest(),sys.argv[1])" dist/QwenPaw-Tauri-*-${{ matrix.suffix }}
       - uses: actions/upload-artifact@v4
         with:
-          name: path-probe-${{ matrix.id }}
+          name: stage-probe-${{ matrix.id }}
           path: q/dist/QwenPaw-Tauri-*-${{ matrix.suffix }}
           compression-level: 0
           retention-days: 7
