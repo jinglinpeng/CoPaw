@@ -93,7 +93,7 @@
         if(input&&!t.input)t.input=now;
         if(tour){
           if(now-lastTour>250 && tourCount<12){lastTour=now;tourCount++;tour.click();}
-        } else if(input && now>t.input) {
+        } else if(input && now>t.input+cfg.pause) {
           if(cfg.init){void done(null);return;}
           if(!t.filled && !input.disabled){
             if(has('.qwenpaw-bubble.qwenpaw-bubble-end')){void done("prior chat visible");return;}
