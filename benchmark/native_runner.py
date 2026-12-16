@@ -639,6 +639,89 @@ elif PHASE=='paths':
             print('FAILED_WINDOW',v,json.dumps(dict(fatal='FATAL:' in diagnosis(proc),markers=list(n),healthyAfterExit=healthy)),flush=True)
             if healthy:stop()
     boundary_checks()
+elif PHASE=='admission-study':
+    from collections import Counter
+    ENV['QP_STAGE_MODE']='A'
+    setup()
+    length=4
+    def inspect_host(i,stats):
+        start=time.monotonic()
+        while time.monotonic()-start<55:
+            if RUNTIME.exists() and 'spawnBackend' in native():break
+            time.sleep(.01)
+        else: return
+        supervisor_pid=native()['spawnBackend'][0]
+        host=next(c for c in psutil.Process(supervisor_pid).children() if c.name().lower().startswith('qwenpaw-backend'))
+        exe=Path(host.exe()).resolve()
+        allowed={'Darwin':APP.parents[1]/'Resources','Linux':Path('/usr/lib/QwenPaw Desktop'),'Windows':APP.parent}[PLATFORM]
+        assert exe.is_relative_to(allowed.resolve()) and exe.name.lower() in ('qwenpaw-backend','qwenpaw-backend.exe'),exe
+        raw=OUT/f'plugin-stacks-{i}.txt'
+        cmd=[shutil.which('py-spy'),'record','--pid',str(host.pid),'--duration',str(length),
+             '--rate','100','--format','raw','--output',str(raw)]
+        if i<=4:cmd.append('--idle')
+        if PLATFORM!='Windows':cmd=['sudo','-n',*cmd]
+        print('PROFILER',i,'after publish ms',ms()-RUNTIME.stat().st_mtime_ns//1000000,'duration',length,flush=True)
+        result=subprocess.run(cmd,timeout=length+25)
+        if not raw.exists():return
+        weights=Counter()
+        groups=Counter()
+        sites=Counter()
+        callers=Counter()
+        names=['_plain_metadata','_bundle_parent_witness','_missing_bundle_source','_shared_observation','_inventory_sites','_is_within','_capture_host_module_facts','_host_file_witness','_PathResolver','_stdlib_modules','_host_dependency_state',
+               'record_host_modules','dependency_metadata_identity','_bundle_dependency_fingerprint',
+               'read_dependency_inventory','resolve_default_channel_runtime','seed_builtin_hub_plugins','PluginManager.discover',
+               'prepare_startup_plugins','_is_within','Path.stat','Path.resolve','realpath','_find_and_load',
+               'plugin_install_lock','_dependency_environment','_recover_startup_transactions','_getfinalpathname_nonstrict']
+        for line in read_lines(raw):
+            if ' ' not in line: continue
+            stack,n=line.rsplit(' ',1)
+            if not n.isdigit():continue
+            frames=stack.split(';')
+            n=int(n)
+            for name in names:
+                if name in stack:weights[name]+=n
+            for fn in set(frames):
+                if ' (' in fn and not fn.startswith(('Thread.', '_worker ', '_WorkItem.', 'run (','_run_once','_run (','_bootstrap','_bootstrap_inner','_wait','wait (','select (','_poll','recv','_read','poll (','thread_body','run_forever','run_until_complete','_Proactor','Queue.get','_wait_for_tstate_lock')):
+                    groups[fn]+=n
+            for k in ('_capture_host_module_facts','dependency_metadata_identity'):
+                if k in stack:
+                    if k=='_capture_host_module_facts':
+                        key='witness' if '_host_file_witness' in stack else 'resolve' if '_PathResolver' in stack else 'stdlib' if '_stdlib_modules' in stack else 'other'
+                        sites[key]+=n
+                    callers[' > '.join(x.split(' (')[0] for x in frames[-6:])]+=n
+        print('HITS',i,json.dumps(weights))
+        print('FACTS',i,dict(sites))
+        print('WORK',i,groups.most_common(24))
+        print('STACKS',i,callers.most_common(7))
+        stats.append(len(groups))
+    stats=[]
+    for i,v in enumerate('AFFAFAAFG',1):
+        ENV['QP_STAGE_MODE']=v
+        restore()
+        NATIVE.unlink(missing_ok=True)
+        t=threading.Thread(target=inspect_host,args=(i,stats),daemon=True)
+        t.start()
+        try:
+            marks,_=window(f'prof-{i}-{v}','A','probe')
+            p=json.loads(read_lines(OUT/'samples.jsonl')[-1])['python']
+            print('PROBE',i,v,json.dumps(dict(p=p,reply=marks['reply'],req=marks['chatMake'],input=marks['input'],chatEnd=marks['chatMakeHeaders'])),flush=True)
+        finally:
+            t.join(30)
+            if RUNTIME.exists(): stop()
+    for i,v in enumerate('AFFA',1):
+        ENV['QP_STAGE_MODE']=v
+        restore()
+        try:
+            window(f'quiet-{i}-{v}','A','probe',prime=True)
+            ensure_ready()
+            for j in range(300):
+                p=trace_data(0,'detached')
+                if 'agentsReady' in p:break
+                time.sleep(.05)
+            print('QUIET',i,v,json.dumps({k:at-p['background'] for k,at in p.items() if at>=p['background']}),flush=True)
+        finally:
+            if RUNTIME.exists():stop()
+    assert len(stats)>=2
 elif PHASE=='plugin-study':
     # Same native artifact for normal trials and for sampling. Expensive
     # import tracing is disabled in all trials after the fixture is prepared.
