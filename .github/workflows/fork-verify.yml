@@ -5,7 +5,7 @@ on:
     inputs:
       version:
         type: choice
-        options: [release, main]
+        options: [release, main, legacy]
         default: release
       trials:
         type: string
@@ -42,6 +42,15 @@ jobs:
           curl.exe -fsSL --retry 3 "https://github.com/agentscope-ai/QwenPaw/releases/download/v2.3.1/$installer" -o "dist/$installer"
           if ($LASTEXITCODE -ne 0) { throw "release download failed" }
           if ((Get-FileHash "dist/$installer").Hash -ne '359fa0d035ba1eda17b51466c8b9200473453034e8d4ea680446f3986b190ea6') {throw 'digest mismatch'}
+      - name: Fetch unmodified official NSIS installer and verify release SHA256
+        if: inputs.version == 'legacy'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $installer = 'QwenPaw-Tauri-2.1.0-Windows-setup.exe'
+          curl.exe -fsSL --retry 3 "https://github.com/agentscope-ai/QwenPaw/releases/download/v2.1.0/$installer" -o "dist/$installer"
+          if ($LASTEXITCODE -ne 0) { throw "release download failed" }
+          if ((Get-FileHash "dist/$installer").Hash -ne 'ceddc019ccee58eb95fcb49c5b7358d867d8d2822930ce7bd60c2df51a17e027') {throw 'digest mismatch'}
       - name: Fetch installer from upstream 287dde136 build
         if: inputs.version == 'main'
         uses: actions/download-artifact@v4
