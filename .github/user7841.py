@@ -418,7 +418,7 @@ def prompt_diagnostic(trial,dialog):
     templates=api.json().get('templates',[]) if api.status_code==200 else []
     names=[row['name'] for row in templates]
     visible_names=[n for n in names if any(n in txt for txt in texts)]
-    print('WEBVIEW TEMPLATE ROUTES',network)
+    if network: print('WEBVIEW TEMPLATE ROUTES',network)
     print('PLUGIN TEMPLATES',trial,'backend',api.status_code,'total',len(names),'displayed',visible_names,'empty label',any('暂无模板' in t for t in texts))
 
 def interact(trial):
@@ -494,7 +494,7 @@ def test():
     for idx,profile in enumerate(trials,1):
         if profile=='delay-test':
             print('CONTROLLED DELAY ONLY: first phase-2 plugin awaits 12 seconds while server runs')
-            record_requests()
+            if not mac: record_requests()
             fixture=work/'plugins'/'aaa-startup-7841'
             fixture.mkdir(exist_ok=True)
             (fixture/'plugin.json').write_text(json.dumps(dict(id=fixture.name,version='1.0.0',type='general',name='Timing control',entry=dict(backend='plugin.py'))))
