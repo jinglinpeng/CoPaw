@@ -15,29 +15,34 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: linux, os: ubuntu-24.04, source: 49746660242}
-          - {id: macos, os: macos-15-intel, source: 49757117617}
-          - {id: windows, os: windows-latest, source: 49746660242}
+          - {id: linux, prior: 49749348985, os: ubuntu-24.04, source: 49746660242}
+          - {id: macos, prior: 49764239088, os: macos-15-intel, source: 49757117617}
+          - {id: windows, prior: 49751577113, os: windows-latest, source: 49746660242}
     env:
       PYTHONUTF8: '1'
       PAIRS: '8'
-      ATTEMPT: '9'
+      ATTEMPT: '10'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           sparse-checkout: |
             benchmark
-            tests/integration
+            src/qwenpaw/plugins
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - name: Prepare runner-side driver
         shell: bash
         run: |
-          python -m pip install httpx psutil py-spy
-          python -m py_compile benchmark/native_runner.py
-          node --check benchmark/native_window.js
+          python -m pip install 'pyinstaller>=6.12,<7'
+          python -m py_compile benchmark/replay.py
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.prior }}
+          name: timings-${{ matrix.id }}-1
+          path: prior
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
@@ -133,14 +138,9 @@ jobs:
           }
           Write-Host "Installed at: $tauriExe"
           "PROBE_APP=$tauriExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Observe plugin readiness and profile the packaged Python host
+      - name: Compare paths from archived imports and inspect packaged metadata
         shell: bash
-        run: |
-          if [[ "$RUNNER_OS" = Linux ]]; then
-            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py plugin-study
-          else
-            python -u benchmark/native_runner.py plugin-study
-          fi
+        run: python -u benchmark/replay.py
       - if: always()
         uses: actions/upload-artifact@v4
         with:
