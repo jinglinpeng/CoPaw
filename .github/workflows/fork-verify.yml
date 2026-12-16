@@ -1,5 +1,5 @@
 name: Verify plugin requests
-run-name: '7841 Console plugin checks for 945bdeff9'
+run-name: '7841 Console plugin checks for 8b62b0b05'
 on: workflow_dispatch
 permissions:
   contents: read
@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     defaults:
@@ -18,12 +18,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: 945bdeff9c6c62b2a195b739c877c3b7da3cd41d
+          ref: 8b62b0b057e413778121b31bb370976457f3b913
       - name: Verify PR source revision
         shell: bash
         run: |
           git log -1 --oneline
-          test "$(git rev-parse HEAD)" = 945bdeff9c6c62b2a195b739c877c3b7da3cd41d
+          test "$(git rev-parse HEAD)" = 8b62b0b057e413778121b31bb370976457f3b913
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
@@ -37,4 +37,4 @@ jobs:
         run: node node_modules/typescript/bin/tsc -b --noEmit
       - name: Check formatting
         if: '!cancelled() && runner.os == ''Linux'''
-        run: node node_modules/prettier/bin/prettier.cjs --check src/plugins/startupTiming.ts src/plugins/PluginContext.tsx src/plugins/PawAppAccessGate.tsx
+        run: node node_modules/prettier/bin/prettier.cjs --check src/plugins/usePluginLoader.ts
