@@ -1,160 +1,170 @@
-name: 7841 baseline desktop installers
-run-name: '7841 desktop packages from 5c3a05453'
+name: 7841 regression controls
+run-name: '7841 ${{ inputs.variant }} control on ${{ inputs.targets }}'
 on:
   workflow_dispatch:
     inputs:
+      variant:
+        type: choice
+        options: [main, patched]
+        default: main
       targets:
         type: string
-        default: '["macos-26","ubuntu-24.04"]'
+        default: '["ubuntu-24.04","macos-26"]'
+      windows:
+        type: boolean
+        default: false
+      access:
+        type: string
+        default: native
 permissions:
   contents: read
+  actions: read
+env:
+  VARIANT: ${{ inputs.variant }}
 jobs:
-  package:
+  native:
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.targets) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 23
     env:
-      NODE_OPTIONS: --max-old-space-size=8192
+      ACCESS: ${{ inputs.access }}
+      PYTHONUTF8: '1'
+      QWENPAW_TELEMETRY_DISABLED: '1'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          submodules: recursive
-          ref: 5c3a05453bec5a059b971b1dbed2e2baa71ba96b
-      - name: Verify exact main source and platform
-        run: |
-          test "$(git rev-parse HEAD)" = 5c3a05453bec5a059b971b1dbed2e2baa71ba96b
-          uname -a
-          mkdir -p dist
-      - uses: ./.github/actions/get-version
-      - name: Install native Linux packaging dependencies
+          sparse-checkout: |
+            .github
+            plugins/bundle/chrome
+            plugins/bundle/computer-use
+      - name: Get native release from the same revision as Windows
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.variant == 'main' && '49732706542' || '49712734041' }}
+          name: desktop-7841-${{ runner.os }}
+          path: dist
+      - name: Install the Debian package and desktop accessibility support
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential curl file libtbb12 pkgconf libgtk-3-dev libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev xvfb
+          sha256sum dist/*.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ./dist/*.deb libtbb12 openbox xdotool xclip xauth xvfb dbus-x11 at-spi2-core wmctrl xdg-desktop-portal-gtk python3-gi python3-pyatspi python3-venv python3-tk gir1.2-gtk-3.0 gsettings-desktop-schemas x11-utils fonts-noto-cjk
+          dpkg -S /usr/bin/qwenpaw-desktop
+          /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/drivers"
+          "$RUNNER_TEMP/drivers/bin/python" -m pip install -q requests psutil pillow pyautogui
       - uses: actions/setup-python@v5
+        if: runner.os == 'macOS'
         with:
           python-version: '3.11'
-      - run: python -m pip install --upgrade "pip>=26.2.2" "certifi>=2026.10.19" packaging
-      - uses: astral-sh/setup-uv@v5
-        with:
-          version: "0.13.4"
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-          cache-dependency-path: console/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: console/src-tauri
-      - name: Build release Tauri app
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+      - name: Install the Apple Silicon bundle and accessibility client
+        if: runner.os == 'macOS'
         run: |
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            test "$(uname -m)" = arm64
-            bash scripts/pack-tauri/build_macos_pyinstaller.sh
-            shasum -a 256 dist/*macOS.zip
+          shasum -a 256 dist/*macOS.zip
+          mkdir -p "$HOME/Applications"
+          ditto -x -k dist/*macOS.zip "$HOME/Applications"
+          APP="$HOME/Applications/QwenPaw Desktop.app"
+          file "$APP/Contents/MacOS/qwenpaw-desktop"
+          test "$(uname -m)" = arm64
+          test -x "$APP/Contents/MacOS/qwenpaw-desktop"
+          echo "APP_BUNDLE=$APP" >> "$GITHUB_ENV"
+          python -m pip install -q requests psutil pillow pyautogui pyobjc-framework-ApplicationServices pyobjc-framework-Quartz
+      - name: Stage pinned releases of the plugins from the report
+        run: |
+          curl -fLsS --retry 3 'https://codeload.github.com/levodoubt/qwenpaw-longtext-input/zip/897ffe3aaeaae3e295990142ba83909494a7df9d' -o 'dist/plugin0.zip'
+          curl -fLsS --retry 3 'https://codeload.github.com/ccy-max/prompt-optimizer-plus/zip/de0a2dd5c2c396f084124d60336a56a1ecdd99f0' -o 'dist/plugin1.zip'
+          curl -fLsS --retry 3 'https://codeload.github.com/One-sixth/qwenpaw-plugin-file-tools/zip/ae0b228c5e28cd29c5d1037006d2ec0c4929ce1d' -o 'dist/plugin2.zip'
+          curl -fLsS --retry 3 'https://codeload.github.com/One-sixth/qwenpaw-plugin-process-tools/zip/99b15e20f94a29fc4ea873b27b0e2db7f3d7eaeb' -o 'dist/plugin3.zip'
+      - name: Drive the packaged app using the native desktop
+        env:
+          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
+          WEBKIT_DISABLE_COMPOSITING_MODE: '1'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export XDG_CURRENT_DESKTOP=XFCE GDK_BACKEND=x11 NO_AT_BRIDGE=0
+            xvfb-run -a -s "-screen 0 1600x1000x24" dbus-run-session -- bash -c '
+              gsettings set org.gnome.desktop.interface toolkit-accessibility true || true
+              openbox >"$RUNNER_TEMP/openbox.log" 2>&1 &
+              sleep 1
+              exec "$RUNNER_TEMP/drivers/bin/python" -u .github/user7841.py'
           else
-            bash scripts/pack-tauri/build_linux_pyinstaller.sh
-            sha256sum dist/*linux-*.deb
+            python -u .github/user7841.py
           fi
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: desktop-7841-${{ runner.os }}
-          path: |
-            dist/QwenPaw-Tauri-*-macOS.zip
-            dist/QwenPaw-Tauri-*-linux-*.deb
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 3
+          name: native-ui-7841-${{ runner.os }}
+          path: evidence/
+          if-no-files-found: ignore
+          retention-days: 7
 
-  build-tauri-windows:
+  windows:
+    if: inputs.windows
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 17
     env:
-      NODE_OPTIONS: "--max-old-space-size=8192"
+      MODE: delay
+      PYTHONUTF8: '1'
+      QWENPAW_TELEMETRY_DISABLED: '1'
     steps:
-      - name: Checkout
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check harness branch has no product changes over upstream/main
+        shell: bash
+        run: git diff --exit-code 5c3a05453bec5a059b971b1dbed2e2baa71ba96b HEAD -- src console tests plugins
+      - name: Stage Chrome and Computer Use from matching QwenPaw sources
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-          submodules: recursive
+          repository: agentscope-ai/QwenPaw
+
           ref: 5c3a05453bec5a059b971b1dbed2e2baa71ba96b
-
-      - name: Get version
-        id: version
-        uses: ./.github/actions/get-version
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+          path: matching
+          sparse-checkout: |
+            plugins/bundle/chrome
+            plugins/bundle/computer-use
+      - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-
-      - name: Secure Python certificate dependencies
-        shell: bash
-        run: |
-          python -m pip install --upgrade "pip>=26.2.2"
-          python -m pip install --upgrade "certifi>=2026.10.19"
-
-      - name: Install packaging helper dependencies
-        run: python -m pip install packaging
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+          python-version: '3.11'
+      - name: Install verifier dependencies (no standalone browser)
+        run: python -m pip install -q psutil pywin32 pywinauto pillow requests websocket-client
+      - name: Fetch the installer built from verified source
+        uses: actions/download-artifact@v4
         with:
-          version: "0.13.4"
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-          cache: "npm"
-          cache-dependency-path: console/package-lock.json
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: console/src-tauri
-
-      - name: Install NSIS
-        uses: negrutiu/nsis-install@v2
-
-      - name: Clean dist directory
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.variant == 'main' && '49732706542' || '49706133406' }}
+          name: ${{ inputs.variant == 'main' && 'desktop-7841-Windows' || 'desktop-7841-incremental-startup' }}
+          path: dist
+      - name: Install actual NSIS desktop package and stage pinned community plugins
         shell: pwsh
         run: |
-          if (Test-Path dist) {
-            Remove-Item -Recurse -Force dist
-          }
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-
-      - name: Build Tauri Windows package
-        shell: pwsh
-        env:
-          # Authenticate the python-build-standalone release lookup in
-          # stage_python_runtime.py to avoid anonymous API rate limits.
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./scripts/pack-tauri/build_win_pyinstaller.ps1
-
-      - name: Record packaged version and installer hash
-        shell: pwsh
-        run: |
-          git rev-parse HEAD
-          if ((git rev-parse HEAD) -ne '5c3a05453bec5a059b971b1dbed2e2baa71ba96b') { throw "Unexpected SHA" }
-          $pkg = Get-ChildItem 'console/src-tauri/target/release/bundle/nsis/*-setup.exe' | Select-Object -First 1
-          if (!$pkg) { throw 'Missing Windows installer' }
-          Copy-Item $pkg.FullName "dist/QwenPaw-Tauri-${{ steps.version.outputs.version }}-Windows-setup.exe"
-          Get-FileHash -Algorithm SHA256 $pkg.FullName
+          Get-FileHash dist/*-Windows-setup.exe
+          $launch = Get-Content scripts/verify/launch_tauri_windows.ps1 -Raw
+          $install = $launch.Substring(0, $launch.IndexOf('# 3. Launch the full Tauri shell'))
+          if ($install -match 'remote-debugging-port' -or $install.Length -lt 500) { throw 'Installer block changed' }
+          . ([ScriptBlock]::Create($install))
+          "DESKTOP_EXE=$tauriExe" >> $env:GITHUB_ENV
+          curl.exe -fLsS --retry 3 'https://codeload.github.com/levodoubt/qwenpaw-longtext-input/zip/897ffe3aaeaae3e295990142ba83909494a7df9d' -o 'dist/plugin0.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Plugin 0 download failed' }
+          curl.exe -fLsS --retry 3 'https://codeload.github.com/ccy-max/prompt-optimizer-plus/zip/de0a2dd5c2c396f084124d60336a56a1ecdd99f0' -o 'dist/plugin1.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Plugin 1 download failed' }
+          curl.exe -fLsS --retry 3 'https://codeload.github.com/One-sixth/qwenpaw-plugin-file-tools/zip/ae0b228c5e28cd29c5d1037006d2ec0c4929ce1d' -o 'dist/plugin2.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Plugin 2 download failed' }
+          curl.exe -fLsS --retry 3 'https://codeload.github.com/One-sixth/qwenpaw-plugin-process-tools/zip/99b15e20f94a29fc4ea873b27b0e2db7f3d7eaeb' -o 'dist/plugin3.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Plugin 3 download failed' }
+      - name: Observe the original plugins and the native picker in WebView2
+        run: python -u .github/verifywin7841.py
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: desktop-7841-Windows
-          path: dist/*-Windows-setup.exe
-          retention-days: 2
-          if-no-files-found: error
+          name: native-ui-7841-Windows
+          path: evidence/
+          if-no-files-found: ignore
+          retention-days: 7
