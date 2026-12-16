@@ -15,11 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: linux, os: ubuntu-24.04, source: 49746660242}
+          - {id: windows, os: windows-latest, source: 49746660242}
     env:
       PYTHONUTF8: '1'
       PAIRS: '8'
-      ATTEMPT: '2'
+      ATTEMPT: '3'
     steps:
       - uses: actions/checkout@v4
         with:
