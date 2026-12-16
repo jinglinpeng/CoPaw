@@ -15,11 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: macos, os: macos-26-intel, source: 49867796774}
+          - {id: windows, os: windows-latest, source: 49878866774}
     env:
       PYTHONUTF8: '1'
       PAIRS: '8'
-      ATTEMPT: '24'
+      ATTEMPT: '21'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,7 +40,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: ${{ matrix.source }}
-          name: stage-probe-${{ matrix.id }}
+          name: snapshot-probe-${{ matrix.id }}
           path: dist
       - name: Verify archive identity
         shell: bash
@@ -131,18 +131,18 @@ jobs:
           }
           Write-Host "Installed at: $tauriExe"
           "PROBE_APP=$tauriExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Measure six native launch variants, delayed input, history and follow-up checks
+      - name: Measure eight Python startup variants, late imports, memory and history
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
-            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py paths
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py snapshots
           else
-            python -u benchmark/native_runner.py paths
+            python -u benchmark/native_runner.py snapshots
           fi
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: stage-timings-${{ matrix.id }}-${{ github.run_attempt }}
+          name: snapshot-timings-${{ matrix.id }}-${{ github.run_attempt }}
           path: native-results/
           retention-days: 7
           if-no-files-found: warn
