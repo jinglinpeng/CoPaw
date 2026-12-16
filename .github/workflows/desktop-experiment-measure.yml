@@ -1,0 +1,186 @@
+name: "Desktop experiment • measure"
+on:
+  push:
+    branches: ['bench/pr8804-desktop-20261216']
+    paths: ['.github/workflows/desktop-experiment-measure.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  bench:
+    name: Native ${{ matrix.id }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 95
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {id: linux, os: ubuntu-24.04, source: 49746660242}
+    env:
+      PYTHONUTF8: '1'
+      PAIRS: '8'
+      ATTEMPT: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            benchmark
+            tests/integration
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Prepare runner-side driver
+        shell: bash
+        run: |
+          python -m pip install httpx psutil
+          python -m py_compile benchmark/native_runner.py
+          node --check benchmark/native_window.js
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.source }}
+          name: ci-probe-${{ matrix.id }}
+          path: dist
+      - name: Verify archive identity
+        shell: bash
+        run: python -c "import sys,hashlib; print(hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest(),sys.argv[1])" dist/QwenPaw-Tauri-*
+      - name: Install Debian package with its declared dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ./dist/QwenPaw-Tauri-*-linux-*.deb xvfb xauth dbus-x11 libtbb12
+          echo 'PROBE_APP=/usr/bin/qwenpaw-desktop' >> "$GITHUB_ENV"
+      - name: Expand packaged macOS application
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          ditto -xk dist/QwenPaw-Tauri-*-macOS.zip "$RUNNER_TEMP/native"
+          app="$RUNNER_TEMP/native/QwenPaw Desktop.app"
+          test -x "$app/Contents/MacOS/qwenpaw-desktop"
+          echo "PROBE_APP=$app/Contents/MacOS/qwenpaw-desktop" >> "$GITHUB_ENV"
+      - name: Install NSIS package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem dist/QwenPaw-Tauri-*-Windows-setup.exe |
+            Select-Object -First 1
+          if (-not $installer) { throw "NSIS installer not found in dist/" }
+          Write-Host "Installing $($installer.Name) silently..."
+          $proc = Start-Process -FilePath $installer.FullName -ArgumentList "/S" `
+            -Wait -PassThru -NoNewWindow
+          Write-Host "Installer exited with code $($proc.ExitCode)"
+          if ($proc.ExitCode -ne 0) {
+            throw "NSIS installer failed (exit $($proc.ExitCode))"
+          }
+          # Tauri NSIS spawns elevated child + finishes immediately; allow time for
+          # files to settle.
+          Start-Sleep -Seconds 5
+          
+          # 2. Locate the installed Tauri exe.
+          #    Priority: registry InstallLocation (canonical) → known candidate dirs.
+          $tauriExe = $null
+          
+          # Try registry first — Tauri NSIS always writes InstallLocation.
+          foreach ($hive in @("HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                              "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                              "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")) {
+            $reg = Get-ChildItem $hive -ErrorAction SilentlyContinue |
+              Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DisplayName -match "QwenPaw" } |
+              Select-Object -First 1
+            if ($reg) {
+              $loc = (Get-ItemProperty $reg.PSPath).InstallLocation
+              if ($loc -and (Test-Path $loc)) {
+                $found = Get-ChildItem -Path $loc -Filter "qwenpaw-desktop.exe" `
+                  -Recurse -Depth 3 -ErrorAction SilentlyContinue |
+                  Select-Object -First 1
+                if ($found) { $tauriExe = $found.FullName; break }
+              }
+            }
+          }
+          
+          # Fallback: search known install candidate directories.
+          if (-not $tauriExe) {
+            $candidateRoots = @(
+              (Join-Path $env:LOCALAPPDATA "QwenPaw Desktop"),
+              (Join-Path $env:LOCALAPPDATA "Programs\QwenPaw Desktop"),
+              (Join-Path $env:ProgramFiles "QwenPaw Desktop"),
+              (Join-Path ${env:ProgramFiles(x86)} "QwenPaw Desktop")
+            )
+            foreach ($root in $candidateRoots) {
+              if (Test-Path $root) {
+                $found = Get-ChildItem -Path $root -Filter "qwenpaw-desktop.exe" `
+                  -Recurse -Depth 3 -ErrorAction SilentlyContinue |
+                  Select-Object -First 1
+                if ($found) { $tauriExe = $found.FullName; break }
+              }
+            }
+          }
+          
+          if (-not $tauriExe) {
+            Write-Host "=== DEBUG: install location not found ==="
+            Write-Host "Registry entries matching QwenPaw:"
+            foreach ($hive in @("HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                                "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall")) {
+              Get-ChildItem $hive -ErrorAction SilentlyContinue |
+                Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DisplayName -match "QwenPaw" } |
+                ForEach-Object { Write-Host "  $((Get-ItemProperty $_.PSPath).InstallLocation)" }
+            }
+            throw "Tauri exe not found after NSIS install"
+          }
+          Write-Host "Installed at: $tauriExe"
+          "PROBE_APP=$tauriExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: First launch and four native smoke cases
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" = Linux ]]; then
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py smoke
+          else
+            python -u benchmark/native_runner.py smoke
+          fi
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ matrix.id }}-${{ github.run_attempt }}
+          path: native-results/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Cold host - eight balanced blocks
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" = Linux ]]; then
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py cold
+          else
+            python -u benchmark/native_runner.py cold
+          fi
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cold-${{ matrix.id }}-${{ github.run_attempt }}
+          path: native-results/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Reopen window - eight balanced blocks
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" = Linux ]]; then
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py warm
+          else
+            python -u benchmark/native_runner.py warm
+          fi
+      - name: Collect import profiles, history, second turn and injected delay
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" = Linux ]]; then
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py diagnose
+          else
+            python -u benchmark/native_runner.py diagnose
+          fi
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: timings-${{ matrix.id }}-${{ github.run_attempt }}
+          path: native-results/
+          retention-days: 7
+          if-no-files-found: warn
