@@ -146,10 +146,10 @@ mark("packageStart")
 import gc
 _old = gc.get_threshold()
 def restore_gc():
-    if _root and os.getenv("QP_STAGE_MODE") in ("G", "C"):
+    if _root and os.getenv("QP_STAGE_MODE") in ("G", "C", "H", "R"):
         gc.set_threshold(*_old)
         mark("gcRestore")
-if _root and os.getenv("QP_STAGE_MODE") in ("G", "C"):
+if _root and os.getenv("QP_STAGE_MODE") in ("G", "C", "H", "R"):
     gc.set_threshold(max(10000,_old[0]),*_old[1:])
     mark("gcRaise")
 finish = detail() if _root and os.getenv("QP_DETAILS")=="1" else lambda: None
@@ -189,24 +189,6 @@ change(workspace,'                await run_sync_io(acquire_lease)\n            
                 _qp_trace.mark("leaseDone")
             await recorder.start()''')
 print("Prepared temporary native timing build")
-
-# Test both startup orders without changing normal installation registration.
-change('console/src-tauri/src/backend.rs','pub(crate) fn setup(app: &mut tauri::App)', 'pub(crate) fn setup(app: &tauri::App)')
-p=Path(lib)
-s=p.read_text(encoding='utf-8')
-idx=s.index('    startup_diagnostics::record("Initialize installation coordination", "started");')
-end=s.index('    startup_diagnostics::record("Initialize system tray", "started");',idx)
-launch=s[idx:end]
-s=s[:idx]+'''    if !parallel {
-'''+launch+'''    }
-'''+s[end:]
-s=s.replace('    probe_mark("buildWindow");','''    let parallel = probe_dir().is_some() && matches!(std::env::var("QP_STAGE_MODE").as_deref(), Ok("B" | "W" | "C"));
-    if parallel {
-        probe_mark("parallel");
-'''+launch+'''        startup_diagnostics::record("Create main window", "label=main");
-    }
-    probe_mark("buildWindow");''')
-p.write_text(s,encoding='utf-8')
 
 # This branch's existing virtual origin optimization is common to all arms.
 backend='src/qwenpaw/plugins/python_backend.py'
@@ -257,7 +239,7 @@ change(loader,'context = DependencyEnvironmentContext.from_runtime(runtime)','co
 change(backend,'        context = await run_sync_io(factory) if factory is not None else None','''        from qwenpaw import _qp_trace as _tt
         import time as _timer
         now = _timer.perf_counter_ns()
-        fast = os.environ.get("QP_STAGE_MODE") in ("B","F","C")
+        fast = os.environ.get("QP_STAGE_MODE") in ("P","F","C","H")
         context = await run_sync_io(factory, read_only=fast) if factory is not None else None
         _tt.mark(f"admit:{int(fast)}:{(_timer.perf_counter_ns()-now)//1000}:{now}")''')
 change(bootstrap,'    metadata = []\n    for index, site in enumerate(sites):','''    from qwenpaw import _qp_trace as _tt
@@ -284,3 +266,26 @@ _qp_trace.mark("apiImports")
 from fastapi import APIRouter''')
 before('src/qwenpaw/app/routers/__init__.py','router = APIRouter()','apiInclude',0,'_qp_trace')
 change('src/qwenpaw/app/routers/__init__.py','router.include_router(terminal_router)','router.include_router(terminal_router)\n_qp_trace.mark("apiIncluded")')
+
+# Full snapshots should be compared, even when processing a partial batch.
+change(backend,'                    for attempt in range(2):','''                    from qwenpaw import _qp_trace as _trace
+                    import time as _clock
+                    fix = os.environ.get("QP_STAGE_MODE") in ("T", "P", "R", "C")
+                    pending = captured[1]
+                    for attempt in range(2):
+                        start_ns = _clock.perf_counter_ns()''')
+change(backend,'                            captured[1],\n                            known,','                            pending,\n                            known,')
+change(backend,'                        if not tail:\n                            return\n                        captured = (paths, tail)','''                        _trace.mark(f"batch:{attempt}:{len(pending)}:{len(tail)}:{(_clock.perf_counter_ns()-start_ns)//1000}:{start_ns}")
+                        if not tail:
+                            return
+                        captured, pending = (after if fix else (paths,tail)), tail''')
+change(backend,'                    valid = _host_paths(os.getcwd()) == progress.paths and all(','''                    from qwenpaw import _qp_trace as _trace
+                    import time as _clock
+                    start_ns = _clock.perf_counter_ns()
+                    valid = _host_paths(os.getcwd()) == progress.paths and all(''')
+change(backend, '                    usage.finish_host_module_observation(\n                        token,','''                    _trace.mark(f"settle:{len(progress.facts)}:{(_clock.perf_counter_ns()-start_ns)//1000}:{start_ns}")
+                    usage.finish_host_module_observation(
+                        token,''')
+change(router,'    _qp_trace.mark("postConsole")','''    import gc as _gc
+    _qp_trace.mark("postConsole")
+    _qp_trace.mark("threshold:" + ":".join(map(str, _gc.get_threshold())))''')
