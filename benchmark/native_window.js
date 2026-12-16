@@ -16,7 +16,13 @@
     return true;
   };
   const invoke = (cmd,args) => window.__TAURI_INTERNALS__.invoke(cmd,args);
-  const report = payload => invoke('probe_report',{payload});
+  const report = async payload => {
+    const post=()=>nativeFetch.call(window,cfg.sink,{
+      method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify(payload),
+      credentials:'omit',mode:'no-cors',cache:'no-store'
+    });
+    try {await post();} catch {await new Promise(r=>setTimeout(r,100));await post();}
+  };
   const nativeFetch = window.fetch;
   window.fetch = function(url, opts){
     const started=Date.now(), result=nativeFetch.apply(this,arguments);
