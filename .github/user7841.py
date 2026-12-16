@@ -513,12 +513,7 @@ def interact(trial):
         try: paperclip_control()
         except Exception as e: print('Picker check skipped',str(e)[:150])
     verify_files()
-def test():
-    launch('setup')
-    time.sleep(15)
-    capture('initial-profile')
-    add_models_and_plugins()
-    quit_desktop()
+def install_test_controls():
     observe_inputs()
     fixture=work/'plugins'/'aaa-startup-7841'
     fixture.mkdir(exist_ok=True)
@@ -534,23 +529,42 @@ class Plugin:
 plugin=Plugin()
 """)
 
+def test():
+    launch('setup')
+    time.sleep(15)
+    capture('initial-profile')
+    add_models_and_plugins()
+    quit_desktop()
+    if mode!='clean':
+        install_test_controls()
+    else:
+        print('NORMAL START: original plugin files only, no diagnostic plugin or injected delay')
+        print('Plugins on disk',[p.parent.name for p in (work/'plugins').glob('*/plugin.json')])
+        assert not (work/'plugins'/'zz-observe-files').exists()
     launch('cold')
     def activated():
         return panels.issubset({p['id'] for p in get(base+'/frontend_plugin') if p.get('status')=='active'})
     wait('plugin activation',activated,120)
-    start,stop=map(float,(fixture/'phase.txt').read_text().split())
-    print('DELAY',stop-start)
-    assert stop-start>11.9
+    if mode!='clean':
+        start,stop=map(float,(work/'plugins'/'aaa-startup-7841'/'phase.txt').read_text().split())
+        print('DELAY',stop-start)
+        assert stop-start>11.9
     time.sleep(9)
+    if mac:
+        accessible()
+        time.sleep(2)
     first=capture('cold-before-reopen')
     result84['controls_before_reopen']=[bool(find(first,p)) for p in (longpat,optpat)]
     print('COLD START',result84)
     # Match both versions by opening a new native client on the same ready backend.
-    old,oldbackend=app,backend
+    old,oldbackend,previous_window=app,backend,wid
     launch('warm')
     print('NATIVE CLIENTS',pids)
     assert oldbackend.pid==backend.pid, 'Backend restarted during second client start'
     time.sleep(4)
+    if mode=='clean' and not mac:
+        output('wmctrl','-i','-c',previous_window)
+        time.sleep(2)
     if alive(old):
         assert old.name()=='qwenpaw-desktop' and old.pid!=app.pid
         old.terminate()

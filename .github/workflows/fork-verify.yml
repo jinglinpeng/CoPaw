@@ -23,6 +23,7 @@ env:
   VARIANT: ${{ inputs.variant }}
 jobs:
   native:
+    if: inputs.targets != '[]'
     strategy:
       fail-fast: false
       matrix:
