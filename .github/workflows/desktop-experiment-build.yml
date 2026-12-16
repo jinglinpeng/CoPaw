@@ -9,7 +9,7 @@ jobs:
   build:
     name: Package ${{ matrix.id }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 100
+    timeout-minutes: 110
     strategy:
       fail-fast: false
       matrix:
@@ -66,7 +66,25 @@ jobs:
           cache-on-failure: true
       - if: runner.os == 'Windows'
         uses: negrutiu/nsis-install@v2
-      - name: Build Linux or macOS native package
+      - name: Sign the native helper before the Intel app bundle is signed
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          file=Path('scripts/pack-tauri/build_macos_pyinstaller.sh')
+          s=file.read_text()
+          assert s.count('  --bundles app')==1
+          s=s.replace('  --bundles app','''  --no-bundle
+          HELPER_BIN=src-tauri/target/release/qwenpaw-computer-use-helper
+          test -x "$HELPER_BIN"
+          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp=none "$HELPER_BIN"
+          codesign --verify --strict --verbose=2 "$HELPER_BIN"
+          npm exec -- tauri bundle --config src-tauri/tauri.version.conf.json --bundles app''')
+          file.write_text(s)
+          PY
+          bash -n scripts/pack-tauri/build_macos_pyinstaller.sh
+          git diff -- scripts/pack-tauri/build_macos_pyinstaller.sh
+      - name: Compile, sign helper, package and verify macOS
         if: runner.os != 'Windows'
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -86,6 +104,20 @@ jobs:
           $installer = Get-ChildItem "console/src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
           if (-not $installer) { throw "Installer missing" }
           Copy-Item -Force $installer.FullName "dist/QwenPaw-Tauri-Probe-Windows-setup.exe"
+      - name: Preserve assembled app for diagnosis if final signing fails
+        if: failure()
+        run: |
+          if [ -d "console/src-tauri/target/release/bundle/macos/QwenPaw Desktop.app" ]; then
+            tar -cf dist/diagnose-mac.tar -C console/src-tauri/target/release/bundle/macos "QwenPaw Desktop.app"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          path: q/dist/diagnose-mac.tar
+          name: mac-intermediate
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: ignore
       - name: Hash package
         run: python -c "import sys,hashlib; print(hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest(),sys.argv[1])" dist/QwenPaw-Tauri-*-${{ matrix.suffix }}
       - uses: actions/upload-artifact@v4
