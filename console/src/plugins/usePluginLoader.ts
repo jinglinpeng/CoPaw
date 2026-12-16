@@ -20,6 +20,7 @@ interface FrontendPluginInfo {
 export interface PluginLoadSummary {
   loaded: number;
   failed: string[];
+  pending: boolean;
 }
 
 export class PawAppStartingError extends Error {
@@ -27,6 +28,7 @@ export class PawAppStartingError extends Error {
 }
 
 const loadingPlugins = new Map<string, Promise<void>>();
+const executedPlugins = new Set<string>();
 let revision = 0;
 let stopChanges: (() => void) | undefined;
 
@@ -187,37 +189,59 @@ async function executePluginScript(plugin: FrontendPluginInfo): Promise<void> {
   );
   try {
     await import(/* @vite-ignore */ blobUrl);
+    executedPlugins.add(plugin.id);
   } finally {
     URL.revokeObjectURL(blobUrl);
   }
 }
 
-/** Load every installed frontend plugin during Console startup. */
-export async function loadAllPlugins(): Promise<PluginLoadSummary> {
+/** Load newly available frontends from one startup snapshot. */
+export async function loadAllPlugins(
+  signal?: AbortSignal,
+): Promise<PluginLoadSummary> {
   watchChanges();
+  const started = revision;
   let plugins: FrontendPluginInfo[];
+  let pending = false;
   try {
-    plugins = await fetchFrontendPlugins();
+    const response = await fetch(getApiUrl("/frontend_plugin?startup=1"), {
+      headers: authHeaders(),
+      cache: "no-store",
+      signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to list frontend plugins (${response.status})`);
+    }
+    const snapshot = await response.json();
+    // Older servers ignore the query parameter and return a plain list.
+    if (Array.isArray(snapshot)) plugins = snapshot;
+    else ({ plugins, pending } = snapshot);
   } catch (error) {
+    if (signal?.aborted) return { loaded: 0, failed: [], pending: false };
     console.warn("[PluginLoader] failed to fetch plugin list:", error);
-    return { loaded: 0, failed: [] };
+    return { loaded: 0, failed: [], pending: true };
   }
 
   // SDK Harness entries require the authoritative active owner snapshot.
   await refreshHarnessCatalog().catch(() => {});
-  const loadable = plugins.filter(canExecute);
+  if (signal?.aborted || started !== revision)
+    return { loaded: 0, failed: [], pending: true };
+  const loadable = plugins.filter(
+    (plugin) => !executedPlugins.has(plugin.id) && canExecute(plugin),
+  );
   const results = await Promise.allSettled(
-    loadable.map((plugin) => executePluginScript(plugin)),
+    loadable.map((item) => loadFrontendPlugin(item.id, { startup: item })),
   );
   const failed = results.flatMap((result, index) =>
     result.status === "rejected"
       ? [`${loadable[index].id}: ${result.reason}`]
       : [],
   );
-  return { loaded: loadable.length - failed.length, failed };
+  return { loaded: loadable.length - failed.length, failed, pending };
 }
 
 interface LoadPluginOptions {
+  startup?: FrontendPluginInfo;
   force?: boolean;
   expectedType?: "app";
   entryPage?: string;
@@ -237,6 +261,7 @@ function loadFrontendPlugin(
   }
 
   const promise = (async () => {
+    if (options.startup) return executePluginScript(options.startup);
     const plugins = await fetchFrontendPlugins(
       options.expectedType === "app" ? pluginId : undefined,
     );
@@ -329,6 +354,7 @@ export function reloadFrontendPlugin(pluginId: string): Promise<boolean> {
 /** Reset pending loads between unit tests. */
 export function resetPawAppLoaderForTests(): void {
   loadingPlugins.clear();
+  executedPlugins.clear();
   stopChanges?.();
   stopChanges = undefined;
   revision = 0;
