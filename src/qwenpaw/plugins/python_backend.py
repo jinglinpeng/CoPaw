@@ -128,14 +128,33 @@ def _host_dependency_state():
     return paths, tuple(loaded)
 
 
+def _missing_bundle_source(text):
+    """PyInstaller reports .py paths for modules stored in its archive."""
+    root = getattr(sys, "_MEIPASS", None)
+    if (
+        not root
+        or not text.startswith(root + os.sep)
+        or not text.endswith(".py")
+        or os.path.normpath(text) != text
+    ):
+        return False
+    try:
+        os.lstat(text)  # A dangling link still needs full resolution.
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
 class _PathResolver:
     """Return ``str(Path(value).resolve())``, resolving each directory once.
 
     Host observation resolves thousands of module files that share a few
     hundred directories. On POSIX, resolving ``parent/name`` equals resolving
     ``parent`` and appending ``name`` unless ``name`` is a symbolic link, so
-    one resolver per pass reuses directory results. Windows resolution also
-    canonicalizes case and junctions, so it always takes the full route.
+    one resolver per pass reuses directory results. On Windows only virtual
+    bundle sources can skip leaf case and junction resolution.
     """
 
     def __init__(self):
@@ -144,9 +163,11 @@ class _PathResolver:
     def __call__(self, value):
         text = os.fspath(value)
         parent, name = os.path.split(text)
-        if (
-            os.name == "nt"
-            or not name
+        if os.name == "nt":
+            if not _missing_bundle_source(text):
+                return str(Path(text).resolve())
+        elif (
+            not name
             or not os.path.isabs(text)
             or os.path.normpath(text) != text
         ):
@@ -156,7 +177,7 @@ class _PathResolver:
             directory = str(Path(parent).resolve())
             self._directories[parent] = directory
         candidate = os.path.join(directory, name)
-        if os.path.islink(candidate):
+        if os.name != "nt" and os.path.islink(candidate):
             return str(Path(candidate).resolve())
         return candidate
 
@@ -169,15 +190,41 @@ def _is_within(path, root):
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
-def _host_file_witness(origin, locations=()):
+def _bundle_parent_witness(parent, directories):
+    """Reuse only the resolved name of the same live bundle directory."""
+    while True:
+        try:
+            info = os.stat(parent)
+            break
+        except (FileNotFoundError, NotADirectoryError):
+            ancestor = os.path.dirname(parent)
+            if ancestor == parent:
+                raise
+            parent = ancestor
+    key = (parent, info.st_dev, info.st_ino)
+    if info.st_ino and key in directories:
+        return directories[key], info
+    path = Path(parent).resolve()
+    info = path.stat()
+    directories[parent, info.st_dev, info.st_ino] = path
+    return path, info
+
+
+def _host_file_witness(origin, locations=(), directories=None):
     values = []
     for value in dict.fromkeys((origin, *locations)):
-        path = Path(value)
-        while not path.exists() and path.parent != path:
-            path = path.parent
-        # A parent symlink may have changed since module classification.
-        path = path.resolve()
-        stat = path.stat()
+        if directories is not None and _missing_bundle_source(value):
+            path, stat = _bundle_parent_witness(
+                os.path.dirname(value),
+                directories,
+            )
+        else:
+            path = Path(value)
+            while not path.exists() and path.parent != path:
+                path = path.parent
+            # A parent symlink may have changed since module classification.
+            path = path.resolve()
+            stat = path.stat()
         values.append(
             (
                 str(path),
@@ -216,6 +263,8 @@ def _capture_host_module_facts(code_root, loaded, known):
         origin: Path(resolve(Path(origin))) for _name, origin in origins
     }
     standard = _stdlib_modules(origins, resolved)
+    # Do not share classification results or reuse witnesses across scans.
+    directories = {} if hasattr(sys, "_MEIPASS") else None
     for key, identity in pending:
         name, module_id, origin, locations = key
         if name in standard:
@@ -228,7 +277,7 @@ def _capture_host_module_facts(code_root, loaded, known):
             module_id,
             os.path.abspath(origin),
             locations,
-            _host_file_witness(origin, locations),
+            _host_file_witness(origin, locations, directories),
             namespace=not isinstance(
                 identity[0].__dict__.get("__file__"),
                 str,
