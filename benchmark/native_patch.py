@@ -191,6 +191,7 @@ change(workspace,'                await run_sync_io(acquire_lease)\n            
 print("Prepared temporary native timing build")
 
 # Test both startup orders without changing normal installation registration.
+change('console/src-tauri/src/backend.rs','pub(crate) fn setup(app: &mut tauri::App)', 'pub(crate) fn setup(app: &tauri::App)')
 p=Path(lib)
 s=p.read_text(encoding='utf-8')
 idx=s.index('    startup_diagnostics::record("Initialize installation coordination", "started");')
@@ -225,7 +226,7 @@ change(context,'@dataclass(frozen=True)\nclass DependencyEnvironmentContext:', '
         return entry.is_symlink()
 
     for site in sites:
-        if not site.is_dir() or site.resolve() != site:
+        if site.resolve() != site:
             return False
         with os.scandir(site) as entries:
             for entry in entries:
@@ -242,7 +243,15 @@ change(context,'@dataclass(frozen=True)\nclass DependencyEnvironmentContext:', '
 @dataclass(frozen=True)
 class DependencyEnvironmentContext:''')
 change(context,'def from_runtime(cls, runtime):','def from_runtime(cls, runtime, *, read_only=False):')
-change(context,'            if immutable\n            else None,','            if immutable and not (read_only and _plain_metadata(immutable))\n            else None,')
+change(context,'        return cls(\n            str(Path(runtime.python_executable).absolute()),','''        skip_fingerprint = False
+        if read_only:
+            try:
+                skip_fingerprint = _plain_metadata(immutable)
+            except OSError:
+                pass
+        return cls(
+            str(Path(runtime.python_executable).absolute()),''')
+change(context,'            if immutable\n            else None,','            if immutable and not skip_fingerprint\n            else None,')
 change(loader,'def _dependency_environment(self, snapshot=None):','def _dependency_environment(self, snapshot=None, *, read_only=False):')
 change(loader,'context = DependencyEnvironmentContext.from_runtime(runtime)','context = DependencyEnvironmentContext.from_runtime(runtime, read_only=read_only)')
 change(backend,'        context = await run_sync_io(factory) if factory is not None else None','''        from qwenpaw import _qp_trace as _tt
