@@ -62,6 +62,33 @@ def ms():
     return time.time_ns() // 1000000
 
 class Model(MockLLMHandler):
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header('Access-Control-Allow-Origin','*')
+        self.send_header('Access-Control-Allow-Methods','POST,OPTIONS')
+        self.send_header('Access-Control-Allow-Headers','content-type')
+        self.send_header('Access-Control-Allow-Private-Network','true')
+        self.end_headers()
+
+    def do_POST(self):
+        if self.path!=self.server.sink:
+            return super().do_POST()
+        size=int(self.headers.get('Content-Length',0))
+        if size>500000 or size<1:
+            self.send_error(400)
+            return
+        payload=json.loads(self.rfile.read(size))
+        if payload.get('id')!=self.server.active:
+            self.send_error(409)
+            return
+        with EVENTS.open('a',encoding='utf-8') as f:
+            print(json.dumps(payload),file=f)
+        self.send_response(200)
+        self.send_header('Access-Control-Allow-Origin','*')
+        self.send_header('Content-Length','2')
+        self.end_headers()
+        self.wfile.write(b'ok')
+
     def _read_body(self):
         now = ms()
         body = super()._read_body()
@@ -233,6 +260,9 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
          'profile':profile,'next':double,'history':bool(history),'path':history['path'] if history else None,
          'input':'.qwenpaw-sender [role="textbox"][contenteditable="true"], textarea.qwenpaw-sender-input',
          'button':'button.qwenpaw-sender-actions-btn.qwenpaw-btn-primary'}
+    model.sink='/probe-'+secrets.token_hex(16)
+    model.active=label
+    cfg['sink']=f'http://127.0.0.1:{model.server_port}'+model.sink
     (ROOT/'window.js').write_text(JS.replace('__QP_CONFIG__',json.dumps(cfg)),encoding='utf-8')
     fast = variant in ('C','D')
     env={**ENV,'QP_TEST_FAST':'1' if fast else '0','QP_DETAILS':'1' if profile else '0'}
