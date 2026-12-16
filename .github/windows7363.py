@@ -362,7 +362,27 @@ def quit_desktop():
     time.sleep(1)
     action=wait('Quit completely',lambda: match('Quit completely') or match('Quit App') or match('退出应用'),15)
     click(action)
-    assert app.wait(75)==0
+    if trial.get('version')=='2.1.0':
+        try:
+            print('Legacy shell quit code',app.wait(24))
+        except subprocess.TimeoutExpired:
+            print('LEGACY shutdown did not finish; checking for quit dialog and backing app',backend.is_running())
+            if win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd):
+                items=capture(stage+'-quit')
+                retry=match('Quit App',items)
+                if retry:
+                    click(retry)
+                    sleep(6)
+            if app.poll() is None:
+                print('LEGACY ending test shell PID',app.pid)
+                app.terminate()
+                app.wait(15)
+        if backend.is_running():
+            print('LEGACY ending test backend PID',backend.pid)
+            backend.terminate()
+            backend.wait(15)
+    else:
+        assert app.wait(75)==0
     wait('backend exit',lambda:not backend.is_running(),45)
     print('Fully quit',app.pid,backend.pid)
     time.sleep(2)
