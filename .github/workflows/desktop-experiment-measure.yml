@@ -15,11 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: macos, os: macos-26-intel, source: 49836437071}
+          - {id: linux, os: ubuntu-24.04, source: 49867796774}
     env:
       PYTHONUTF8: '1'
       PAIRS: '12'
-      ATTEMPT: '3'
+      ATTEMPT: '21'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,7 +40,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: ${{ matrix.source }}
-          name: path-probe-${{ matrix.id }}
+          name: stage-probe-${{ matrix.id }}
           path: dist
       - name: Verify archive identity
         shell: bash
@@ -131,7 +131,7 @@ jobs:
           }
           Write-Host "Installed at: $tauriExe"
           "PROBE_APP=$tauriExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Matched cold starts plus delayed input, equivalence, history and follow-up checks
+      - name: Measure six native launch variants, delayed input, history and follow-up checks
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
@@ -142,7 +142,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: paired-paths-${{ matrix.id }}-${{ github.run_attempt }}
+          name: stage-timings-${{ matrix.id }}-${{ github.run_attempt }}
           path: native-results/
           retention-days: 7
           if-no-files-found: warn
