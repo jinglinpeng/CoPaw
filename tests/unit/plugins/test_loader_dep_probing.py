@@ -1315,10 +1315,67 @@ def test_dependency_sites_classify_batch_once(tmp_path, monkeypatch):
             )
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
-def test_host_file_witness_resolves_like_pathlib(tmp_path):
+def test_bundle_witness_tracks_new_directories_and_files(tmp_path, monkeypatch):
     from qwenpaw.plugins import python_backend as backend
 
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    package = tmp_path / "nested" / "pkg"
+    origin = package / "Module.py"
+    directories = {}
+    resolve = backend._PathResolver()
+    for expected in (tmp_path, package, origin):
+        if expected == package:
+            package.mkdir(parents=True)
+        elif expected == origin:
+            origin.write_text("VALUE = 1\n")
+        for name in ("Module.py", "other.py", "module.py"):
+            source = package / name
+            assert resolve(source) == str(source.resolve())
+            witness = backend._host_file_witness(
+                str(source),
+                (str(package),),
+                directories,
+            )
+            assert witness == backend._host_file_witness(
+                str(source),
+                (str(package),),
+            )
+            if source.name == origin.name:
+                assert witness[0][0] == str(expected.resolve())
+
+
+def test_bundle_witness_follows_replaced_parent(tmp_path, monkeypatch):
+    from qwenpaw.plugins import python_backend as backend
+
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    link = tmp_path / "active"
+    origin = str(link / "virtual.py")
+    directories = {}
+    for version in ("v1", "v2"):
+        target = tmp_path / version
+        target.mkdir()
+        if sys.platform == "win32":
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                check=True,
+            )
+        else:
+            link.symlink_to(target)
+        assert backend._PathResolver()(origin) == str(Path(origin).resolve())
+        witness = backend._host_file_witness(origin, directories=directories)
+        assert witness[0][0] == str(target.resolve())
+        assert witness == backend._host_file_witness(origin)
+        if sys.platform == "win32":
+            link.rmdir()
+        else:
+            link.unlink()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+def test_host_file_witness_resolves_like_pathlib(tmp_path, monkeypatch):
+    from qwenpaw.plugins import python_backend as backend
+
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
     real = tmp_path / "real"
     (real / "pkg").mkdir(parents=True)
     (real / "pkg/mod.py").write_text("x = 1\n")
@@ -1337,6 +1394,10 @@ def test_host_file_witness_resolves_like_pathlib(tmp_path):
         f"{tmp_path}//real/./pkg/mod.py",
     ):
         assert resolve(spelling) == str(Path(spelling).resolve())
+        assert backend._host_file_witness(
+            str(spelling),
+            directories={},
+        ) == backend._host_file_witness(str(spelling))
 
     witness = backend._host_file_witness(
         str(tmp_path / "linked/pkg/alias.py"),
