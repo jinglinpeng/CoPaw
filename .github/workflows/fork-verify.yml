@@ -1,91 +1,156 @@
-# One-click release verification for fork repositories.
-# Builds the wheel, then runs all verification jobs (pip, Docker, script install).
-#
-# Docker uses public base images (node:22.23.4-slim, ghcr.io/astral-sh/uv) instead of
-# the private ACR registry, so forks can validate the full pipeline without credentials.
-#
-# Usage: trigger manually via Actions → Fork Release Verification → Run workflow.
-
-name: Fork Release Verification
-
+name: 7841 baseline desktop installers
+run-name: '7841 desktop packages from 828abc886'
 on:
   workflow_dispatch:
-
+    inputs:
+      targets:
+        type: string
+        default: '["ubuntu-24.04"]'
 permissions:
   contents: read
-
+env:
+  VARIANT: main-828abc886
 jobs:
-  # ── Build wheel (same steps as publish-pypi.yml build job) ─────────────────
-  build:
-    runs-on: ubuntu-latest
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.targets) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      NODE_OPTIONS: --max-old-space-size=8192
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-
-      - name: Secure Python certificate dependencies
-        shell: bash
+          persist-credentials: false
+          submodules: recursive
+          ref: 828abc886ebd03bbaa43a0b5016f5aff97b8e8cd
+      - name: Verify exact main source and platform
         run: |
-          python -m pip install --upgrade "pip>=26.2.2"
-          python -m pip install --upgrade "certifi>=2026.10.19"
-
-      - name: Set up Node (for console build)
-        uses: actions/setup-node@v4
+          test "$(git rev-parse HEAD)" = 828abc886ebd03bbaa43a0b5016f5aff97b8e8cd
+          uname -a
+          mkdir -p dist
+      - uses: ./.github/actions/get-version
+      - name: Install native Linux packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential curl file libtbb12 pkgconf libgtk-3-dev libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev xvfb
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install --upgrade "pip>=26.2.2" "certifi>=2026.10.19" packaging
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.4"
+      - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-          cache: "npm"
+          cache: npm
           cache-dependency-path: console/package-lock.json
-
-      - name: Build console frontend
-        run: |
-          cd console && npm ci && npm run build
-
-      - name: Copy console build into package
-        run: |
-          rm -rf src/qwenpaw/console/*
-          mkdir -p src/qwenpaw/console
-          cp -R console/dist/* src/qwenpaw/console/
-
-      - name: Bundle docs into package
-        run: |
-          rm -rf src/qwenpaw/docs
-          mkdir -p src/qwenpaw/docs
-          cp website/public/docs/*.md src/qwenpaw/docs/
-
-      - name: Install build dependencies
-        run: |
-          pip install setuptools wheel build
-          pip install -r scripts/pack/channel-contract-requirements.txt
-
-      - name: Build package
-        run: |
-          python scripts/pack/validate_channel_contracts.py
-          python -m build
-
-      - name: Upload dist artifacts
-        uses: actions/upload-artifact@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: qwenpaw-dist
-          path: dist/
-          retention-days: 7
-
-      - name: Upload version metadata
-        uses: actions/upload-artifact@v4
+          workspaces: console/src-tauri
+      - name: Build release Tauri app
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            test "$(uname -m)" = arm64
+            bash scripts/pack-tauri/build_macos_pyinstaller.sh
+            shasum -a 256 dist/*macOS.zip
+          else
+            bash scripts/pack-tauri/build_linux_pyinstaller.sh
+            sha256sum dist/*linux-*.deb
+          fi
+      - uses: actions/upload-artifact@v4
         with:
-          name: qwenpaw-version
-          path: src/qwenpaw/__version__.py
-          retention-days: 7
+          name: desktop-7841-${{ runner.os }}
+          path: |
+            dist/QwenPaw-Tauri-*-macOS.zip
+            dist/QwenPaw-Tauri-*-linux-*.deb
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
 
-  # ── Run all verification jobs ──────────────────────────────────────────────
-  verify:
-    needs: [build]
-    uses: ./.github/workflows/release-verify.yml
-    with:
-      verify_pip: true
-      verify_docker: true
-      verify_script_install: true
-      docker_node_image: "node:22.23.4-slim"
-      docker_uv_image: "ghcr.io/astral-sh/uv:0.13.4"
+  native:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.targets) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 23
+    env:
+      ACCESS: native
+      PYTHONUTF8: '1'
+      QWENPAW_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            plugins/bundle/chrome
+            plugins/bundle/computer-use
+      - name: Get native release from the same revision as Windows
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-7841-${{ runner.os }}
+          path: dist
+      - name: Install the Debian package and desktop accessibility support
+        if: runner.os == 'Linux'
+        run: |
+          sha256sum dist/*.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ./dist/*.deb libtbb12 openbox xdotool xclip xauth xvfb dbus-x11 at-spi2-core wmctrl xdg-desktop-portal-gtk python3-gi python3-pyatspi python3-venv python3-tk gir1.2-gtk-3.0 gsettings-desktop-schemas x11-utils fonts-noto-cjk
+          dpkg -S /usr/bin/qwenpaw-desktop
+          /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/drivers"
+          "$RUNNER_TEMP/drivers/bin/python" -m pip install -q requests psutil pillow pyautogui
+      - uses: actions/setup-python@v5
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.11'
+      - name: Install the Apple Silicon bundle and accessibility client
+        if: runner.os == 'macOS'
+        run: |
+          shasum -a 256 dist/*macOS.zip
+          mkdir -p "$HOME/Applications"
+          ditto -x -k dist/*macOS.zip "$HOME/Applications"
+          APP="$HOME/Applications/QwenPaw Desktop.app"
+          file "$APP/Contents/MacOS/qwenpaw-desktop"
+          test "$(uname -m)" = arm64
+          test -x "$APP/Contents/MacOS/qwenpaw-desktop"
+          echo "APP_BUNDLE=$APP" >> "$GITHUB_ENV"
+          python -m pip install -q requests psutil pillow pyautogui pyobjc-framework-ApplicationServices pyobjc-framework-Quartz
+      - name: Stage pinned releases of the plugins from the report
+        run: |
+          curl -fLsS --retry 3 'https://codeload.github.com/levodoubt/qwenpaw-longtext-input/zip/897ffe3aaeaae3e295990142ba83909494a7df9d' -o 'dist/plugin0.zip'
+          curl -fLsS --retry 3 'https://codeload.github.com/ccy-max/prompt-optimizer-plus/zip/de0a2dd5c2c396f084124d60336a56a1ecdd99f0' -o 'dist/plugin1.zip'
+          curl -fLsS --retry 3 'https://codeload.github.com/One-sixth/qwenpaw-plugin-file-tools/zip/ae0b228c5e28cd29c5d1037006d2ec0c4929ce1d' -o 'dist/plugin2.zip'
+          curl -fLsS --retry 3 'https://codeload.github.com/One-sixth/qwenpaw-plugin-process-tools/zip/99b15e20f94a29fc4ea873b27b0e2db7f3d7eaeb' -o 'dist/plugin3.zip'
+      - name: Drive the packaged app using the native desktop
+        env:
+          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
+          WEBKIT_DISABLE_COMPOSITING_MODE: '1'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export XDG_CURRENT_DESKTOP=XFCE GDK_BACKEND=x11 NO_AT_BRIDGE=0
+            xvfb-run -a -s "-screen 0 1600x1000x24" dbus-run-session -- bash -c '
+              gsettings set org.gnome.desktop.interface toolkit-accessibility true || true
+              openbox >"$RUNNER_TEMP/openbox.log" 2>&1 &
+              sleep 1
+              exec "$RUNNER_TEMP/drivers/bin/python" -u .github/user7841.py'
+          else
+            python -u .github/user7841.py
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-ui-7841-${{ runner.os }}
+          path: evidence/
+          if-no-files-found: ignore
+          retention-days: 7
