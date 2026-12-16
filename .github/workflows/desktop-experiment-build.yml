@@ -1,4 +1,4 @@
-name: "Desktop experiment • build once"
+name: "Desktop experiment • build matched installers"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
