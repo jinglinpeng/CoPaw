@@ -15,10 +15,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 49836437071}
+          - {id: macos, os: macos-15-intel, source: 49836437071}
     env:
       PYTHONUTF8: '1'
-      PAIRS: '8'
+      PAIRS: '12'
       ATTEMPT: '1'
     steps:
       - uses: actions/checkout@v4
@@ -131,7 +131,7 @@ jobs:
           }
           Write-Host "Installed at: $tauriExe"
           "PROBE_APP=$tauriExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Eight matched cold starts plus delayed input, equivalence, history and follow-up checks
+      - name: Matched cold starts plus delayed input, equivalence, history and follow-up checks
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
