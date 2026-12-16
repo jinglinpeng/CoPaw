@@ -33,20 +33,59 @@ jobs:
         run: |
           git show HEAD:benchmark/admission.patch | git apply --index -
           git show HEAD:benchmark/snapshots.patch | git apply --index -
+          git show HEAD:benchmark/startup-gc.patch | git apply --index -
           git diff --cached --check
           git diff --cached --stat
           python -m py_compile benchmark/native_runner.py
           uv pip install --system -e '.[dev,test]'
           git ls-files -s src/qwenpaw/plugins/python_backend.py tests/unit/plugins/test_loader_dep_probing.py
-      - name: Exercise virtual origins and link changes on the runner filesystem
-        run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'concurrent_imports or bundle_metadata or bundle_witness or host_file_witness or existing_dependency_read_admission'
-      - name: Check module ownership and install validation
-        if: runner.os == 'Linux'
-        run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'not (concurrent_imports or bundle_metadata or bundle_witness or host_file_witness or existing_dependency_read_admission)'
-      - name: Verify frozen read and install gates
-        if: runner.os == 'Linux' && !cancelled()
-        run: python -m pytest tests/unit/plugins/test_plugin_process.py -q -rs --tb=short -k 'frozen_ordinary_loader_gate or bundled_incomplete_metadata'
+      - name: Test the desktop entry
+        run: python -m pytest tests/unit/tauri/test_entry.py -q -rs --tb=short
+      - name: Check GC through a real entry call, without running a server
+        run: |
+          python - <<'PY'
+          import gc, os, runpy, sys, tempfile
+          from pathlib import Path
+          from unittest.mock import patch
+          import uvicorn
+          home=Path(tempfile.mkdtemp())
+          os.environ.update(QWENPAW_WORKING_DIR=str(home),QWENPAW_SECRET_DIR=str(home/'secret'),QWENPAW_DEPENDENCY_STATE_DIR=str(home/'state'))
+          (home/'config.json').write_text('{}')
+          from qwenpaw.tauri.backend_guard import BackendInstance
+          import qwenpaw.tauri.sidecar_logging as logs
+          logs.install_sidecar_logging=lambda *_:None
+          p="src/qwenpaw/tauri/entry.py"
+          sys.frozen=True
+          gc.set_threshold(777,11,12)
+          original=gc.get_threshold()
+          sys.argv=['qwenpaw-backend']
+          runpy.run_path(p,run_name='imported_module')
+          assert gc.get_threshold()==original
+          class EndOfCheck(Exception):pass
+          def check_publish(self,port):
+              assert gc.get_threshold()==original
+              print("PUBLISH",gc.get_threshold(),flush=True)
+              raise EndOfCheck
+          def check_start():
+              print("BOOTSTRAP",gc.get_threshold(),flush=True)
+              assert gc.get_threshold()==(10000,11,12)
+          def check_argument():
+              assert gc.get_threshold()==original
+              print("WITH_ARGUMENTS",gc.get_threshold(),flush=True)
+              raise EndOfCheck
+          import multiprocessing as mp
+          with patch.object(mp,'freeze_support',check_argument):
+              sys.argv.append('--multiprocessing-fork')
+              try:runpy.run_path(p,run_name='__main__')
+              except EndOfCheck:pass
+              else:raise AssertionError("worker not reached")
+              sys.argv.pop()
+          with patch.object(mp,'freeze_support',check_start),patch.object(BackendInstance,'publish',check_publish),patch.object(uvicorn.Server,'run',side_effect=AssertionError("must not run server")):
+              try:runpy.run_path(p,run_name='__main__')
+              except EndOfCheck:pass
+              else:raise AssertionError("server was not ready")
+          PY
       - name: Check the production and regression files
         if: always() && runner.os == 'Linux'
         run: |
-          pre-commit run --show-diff-on-failure --files src/qwenpaw/plugins/dependency_context.py src/qwenpaw/plugins/loader.py src/qwenpaw/plugins/python_backend.py tests/unit/plugins/test_loader_dep_probing.py
+          pre-commit run --show-diff-on-failure --files src/qwenpaw/tauri/entry.py
