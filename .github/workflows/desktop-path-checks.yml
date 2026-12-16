@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-26-intel]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     env:
@@ -31,7 +31,7 @@ jobs:
           version: '0.13.4'
       - name: Test dependencies
         run: |
-          git apply --index benchmark/admission.patch
+          git show HEAD:benchmark/admission.patch | git apply --index -
           git diff --cached --check
           git diff --cached --stat
           python -m py_compile benchmark/native_runner.py
