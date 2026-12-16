@@ -260,6 +260,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
          'profile':profile,'next':double,'history':bool(history),'path':history['path'] if history else None,
          'input':'.qwenpaw-sender [role="textbox"][contenteditable="true"], textarea.qwenpaw-sender-input',
          'button':'button.qwenpaw-sender-actions-btn.qwenpaw-btn-primary'}
+    cfg['pause']=1000 if mode=='pause' else 0
     model.sink='/probe-'+secrets.token_hex(16)
     model.active=label
     cfg['sink']=f'http://127.0.0.1:{model.server_port}'+model.sink
@@ -402,6 +403,26 @@ if PHASE=='smoke':
     setup()
     for variant in 'ABCD':
         run_one(0,variant,'smoke')
+elif PHASE=='typing':
+    setup()
+    for variant in 'AB':
+        run_one(0,variant,'warmup')
+    elapsed = {x:[] for x in 'ABEF'}
+    for i in range(TRIALS):
+        for case in ['ABFE','BEAF','EFBA','FAEB'][i%4]:
+            variant = {'E':'A','F':'B'}.get(case,case)
+            mode = 'pause' if case in 'EF' else 'now'
+            t=run_one(i+1,variant,mode)
+            if mode=='pause':assert t['filled']-t['input']>=990, t
+            elapsed[case].append(t['reply'])
+    with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
+        print('###', PLATFORM,'· ordinary vs preloaded chat, 8 matched blocks (ms)',file=out)
+        print('|entry|ordinary|preloaded|median paired saving|wins|',file=out)
+        print('|---|---:|---:|---:|---:|',file=out)
+        for title,default,early in [('immediate','A','B'),('wait 1 s before fill','E','F')]:
+            a,b=elapsed[default],elapsed[early]
+            d=[x-y for x,y in zip(a,b)]
+            print(title,statistics.median(a),statistics.median(b),statistics.median(d),sum(v>0 for v in d),sep='|',file=out)
 elif PHASE=='diagnose':
     details()
 else:
