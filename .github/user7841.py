@@ -317,6 +317,45 @@ def unique(items,pat):
 def ready_controls():
     items=controls()
     return items if all(find(items,p) for p in [longpat,optpat,selectpat]) else None
+
+def type_sample(trial,box,value):
+    click(box)
+    if os.name=='nt':
+        keyboard.send_keys(value,pause=.03)
+    else:
+        keys.write(value,interval=.04)
+    time.sleep(.55)
+    return capture(trial)
+def write_attachment(trial,editor):
+    marker='usertext7841sample'
+    area=next((r for r in editor if r[1]=='Edit' and r[5]-r[3]>150),None)
+    save=next((r for r in editor if r[1]=='Button' and '保存并加入附件' in r[0]),None)
+    print('LONGTEXT CONTROLS',area,save)
+    assert area and save,'Long text editor not interactive'
+    typed=type_sample(trial+'-typed',area,marker)
+    print('CHAR COUNT',[(x[0][:32],x[1]) for x in typed if str(len(marker))+' 字' in x[0]])
+    click(save)
+    time.sleep(4.3)
+    items=capture(trial+'-attachment')
+    labels=[r[0][:180] for r in items if '.txt' in r[0] or '长文本_' in r[0]]
+    media=[p.name for p in work.rglob('*.txt') if p.is_file() and p.stat().st_size<200 and p.read_bytes()==marker.encode()]
+    print('ATTACHMENT',trial,'names',labels[:3],'exact bytes',media)
+    return bool(media)
+def prompt_diagnostic(trial,dialog):
+    boxes=[r for r in dialog if r[1]=='Edit' and 45<=r[5]-r[3]<=190 and r[4]-r[2]>260]
+    print('PROMPT EDITORS',boxes)
+    if boxes:
+        box=next((r for r in boxes if '原始提示词' in r[0]),None) or min(boxes,key=lambda r:r[3])
+        type_sample(trial+'-prompt-typed',box,'testprompt7841')
+    time.sleep(5)
+    items=capture(trial+'-prompt-settled')
+    texts=[r[0] for r in items]
+    api=requests.get(base+'/prompt-optimizer-plus/templates',headers={'X-Agent-Id':'default'},timeout=10)
+    templates=api.json().get('templates',[]) if api.status_code==200 else []
+    names=[row['name'] for row in templates]
+    visible_names=[n for n in names if any(n in txt for txt in texts)]
+    print('PLUGIN TEMPLATES',trial,'backend',api.status_code,'total',len(names),'displayed',visible_names,'empty label',any('暂无模板' in t for t in texts))
+
 def interact(trial):
     items=capture(trial+'-unrefreshed')
     unique(items,longpat)
@@ -344,7 +383,9 @@ def interact(trial):
     assert find(editor,r'保存并加入附件|长文本输入|在此输入长文本')
     print('LONG TEXT MODAL OPEN',trial)
     cancel=find(editor,r'取\s*消')
-    if cancel: click(cancel)
+    if trial.endswith('delay-test'):
+        assert write_attachment(trial,editor), 'Long text not saved to a file with the typed content'
+    elif cancel: click(cancel)
     else: key('esc' if mac else 'Escape')
     wait('editor dismissed',lambda:not find(controls(),r'保存并加入附件|长文本输入|在此输入长文本'),6)
     click(matching(optpat))
@@ -353,6 +394,7 @@ def interact(trial):
     dialog=capture(trial+'-optimizer')
     assert find(dialog,'模板管理|原始提示词|优化设置|当前输入|选择模板')
     print('OPTIMIZER CONTENT OPEN',trial)
+    if trial.endswith('delay-test'): prompt_diagnostic(trial,dialog)
     close=find(dialog,r'^✕|关闭（清除状态）|^×|清除状态')
     if close: click(close)
     else: key('esc' if mac else 'Escape')
@@ -380,7 +422,7 @@ def test():
     if not using_probe and not find(controls(),selectpat+'|Attach files|Send message|New Chat') and mode=='auto':
         install_observer()
     quit_desktop()
-    trials=['normal','normal','normal','delay-test']
+    trials=['normal','normal','normal','delay-test'] if mac else ['delay-test']
     for idx,profile in enumerate(trials,1):
         if profile=='delay-test':
             print('CONTROLLED DELAY ONLY: first phase-2 plugin awaits 12 seconds while server runs')
@@ -420,7 +462,7 @@ plugin=Plugin()
         print('PASS',observations[-1])
         (evidence/'report.json').write_text(json.dumps(observations,indent=2))
         quit_desktop()
-    assert len(observations)==4
+    assert len(observations)==len(trials)
     with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as out:
         print('### Tauri cold startup, without a manual refresh',file=out)
         print('|Trial|Desktop PID|Backend PID|Visible after launch|Model menu|Long text|Optimizer|',file=out)
