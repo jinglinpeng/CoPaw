@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [ubuntu-24.04, windows-latest, macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     env:
@@ -32,16 +32,17 @@ jobs:
       - name: Test dependencies
         run: |
           git show HEAD:benchmark/admission.patch | git apply --index -
+          git show HEAD:benchmark/snapshots.patch | git apply --index -
           git diff --cached --check
           git diff --cached --stat
           python -m py_compile benchmark/native_runner.py
           uv pip install --system -e '.[dev,test]'
           git ls-files -s src/qwenpaw/plugins/python_backend.py tests/unit/plugins/test_loader_dep_probing.py
       - name: Exercise virtual origins and link changes on the runner filesystem
-        run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'bundle_metadata or bundle_witness or host_file_witness or existing_dependency_read_admission'
+        run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'concurrent_imports or bundle_metadata or bundle_witness or host_file_witness or existing_dependency_read_admission'
       - name: Check module ownership and install validation
         if: runner.os == 'Linux'
-        run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'not (bundle_metadata or bundle_witness or host_file_witness or existing_dependency_read_admission)'
+        run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'not (concurrent_imports or bundle_metadata or bundle_witness or host_file_witness or existing_dependency_read_admission)'
       - name: Verify frozen read and install gates
         if: runner.os == 'Linux' && !cancelled()
         run: python -m pytest tests/unit/plugins/test_plugin_process.py -q -rs --tb=short -k 'frozen_ordinary_loader_gate or bundled_incomplete_metadata'
