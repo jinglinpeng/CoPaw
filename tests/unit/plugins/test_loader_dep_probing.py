@@ -1315,7 +1315,7 @@ def test_dependency_sites_classify_batch_once(tmp_path, monkeypatch):
             )
 
 
-def test_bundle_witness_tracks_new_directories_and_files(tmp_path, monkeypatch):
+def test_bundle_witness_tracks_new_entries(tmp_path, monkeypatch):
     from qwenpaw.plugins import python_backend as backend
 
     monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
