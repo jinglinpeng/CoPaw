@@ -224,13 +224,14 @@ def configure():
     profiles=read_config()['agents']['profiles']
     print('AGENTS',list(profiles))
     assert len(profiles)==4 and 'default' in profiles
+    if trial.get('version')=='2.1.0':sleep(7)
     for aid,row in profiles.items():
         folder=Path(row['workspace_dir'])
         assert folder.resolve().is_relative_to(work.resolve())
         daily=folder/'memory'
         daily.mkdir(parents=True,exist_ok=True)
         (daily/(date.today().isoformat()+'.md')).write_text('# Test note\n\nThe following memory should be indexed for future conversations. The fir tree next to the lake is green. '+aid+'\n',encoding='utf8')
-    sleep(6)
+    sleep(12 if trial.get('version')=='2.1.0' else 6)
 
 def configure_reme():
     profile=read_config()
@@ -305,6 +306,9 @@ def message(tag):
     sleep(.25)
     send=since()
     keyboard.send_keys('{ENTER}')
+    if trial.get('version')=='2.1.0' and not calls.get(tag):
+        sleep(2)
+        if not calls.get(tag):capture(tag+'-pending')
     wait('input arrived at model '+tag,lambda:calls.get(tag),170)
     wait('reply visible in WebView2 '+tag,lambda:any('received'+tag in n.lower() for n,*_ in controls()),95)
     rendered=since()
@@ -357,32 +361,24 @@ def stats(stage):
                 checks=timings,console_events=len(logged),event_peak=max(counts.values(),default=0),
                 event_errors=sum('ERROR' in x for x in logged))
 
+def dismiss_intro():
+    if trial.get('version')!='2.1.0':return
+    sleep(1)
+    for _ in range(3):
+        items=controls()
+        action=match('Got it',items)
+        if not action:return
+        print('Dismissing first-run UI in 2.1.0')
+        click(action)
+        sleep(.8)
+
 def quit_desktop():
+    dismiss_intro()
     win32gui.PostMessage(hwnd,win32con.WM_CLOSE,0,0)
     time.sleep(1)
     action=wait('Quit completely',lambda: match('Quit completely') or match('Quit App') or match('退出应用'),15)
     click(action)
-    if trial.get('version')=='2.1.0':
-        try:
-            print('Legacy shell quit code',app.wait(24))
-        except subprocess.TimeoutExpired:
-            print('LEGACY shutdown did not finish; checking for quit dialog and backing app',backend.is_running())
-            if win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd):
-                items=capture(stage+'-quit')
-                retry=match('Quit App',items)
-                if retry:
-                    click(retry)
-                    sleep(6)
-            if app.poll() is None:
-                print('LEGACY ending test shell PID',app.pid)
-                app.terminate()
-                app.wait(15)
-        if backend.is_running():
-            print('LEGACY ending test backend PID',backend.pid)
-            backend.terminate()
-            backend.wait(15)
-    else:
-        assert app.wait(75)==0
+    assert app.wait(75)==0
     wait('backend exit',lambda:not backend.is_running(),45)
     print('Fully quit',app.pid,backend.pid)
     time.sleep(2)
@@ -405,6 +401,7 @@ for i,mode in enumerate(['setup']+os.environ['TRIALS'].split(',')):
             assert test.connect_ex(('127.0.0.1',11434))!=0
     try:
         launch(stage,trial)
+        dismiss_intro()
         if not i:
             configure()
             wait('4 configured agents',lambda:any(len(v[3])==4 for v in samples),80)
