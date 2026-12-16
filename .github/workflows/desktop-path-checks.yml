@@ -1,0 +1,44 @@
+name: Desktop path validation
+on:
+  push:
+    branches: ['bench/pr8804-desktop-20261216']
+    paths: ['.github/workflows/desktop-path-checks.yml']
+permissions:
+  contents: read
+jobs:
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      PYTHONUTF8: '1'
+      QWENPAW_TELEMETRY_DISABLED: 'true'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: '0.13.4'
+      - name: Test dependencies
+        run: |
+          uv pip install --system -e '.[dev,test]'
+          git ls-files -s src/qwenpaw/plugins/python_backend.py tests/unit/plugins/test_loader_dep_probing.py
+      - name: Exercise virtual origins and link changes on the runner filesystem
+        run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'bundle_witness or host_file_witness'
+      - name: Check module ownership and install validation
+        if: runner.os == 'Linux'
+        run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'not (bundle_witness or host_file_witness)'
+      - name: Check the two changed production and regression files
+        if: always() && runner.os == 'Linux'
+        run: |
+          pre-commit run --show-diff-on-failure --files src/qwenpaw/plugins/python_backend.py tests/unit/plugins/test_loader_dep_probing.py
