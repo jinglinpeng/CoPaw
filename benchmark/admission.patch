@@ -1,0 +1,180 @@
+diff --git a/src/qwenpaw/plugins/dependency_context.py b/src/qwenpaw/plugins/dependency_context.py
+index 0e957627c..0ead2be57 100644
+--- a/src/qwenpaw/plugins/dependency_context.py
++++ b/src/qwenpaw/plugins/dependency_context.py
+@@ -51,6 +51,32 @@ def host_bundle_identity():
+     return bundle_runtime_identity()
+ 
+ 
++def _plain_metadata(sites):
++    """Only plain entries under canonical roots can skip link resolution."""
++    import os
++    import stat
++
++    def linked(entry):
++        if os.name == "nt":
++            attrs = entry.stat(follow_symlinks=False).st_file_attributes
++            return bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
++        return entry.is_symlink()
++
++    for site in sites:
++        if site.resolve() != site:
++            return False
++        with os.scandir(site) as entries:
++            for entry in entries:
++                if not os.path.normcase(entry.name).endswith(".dist-info"):
++                    continue
++                if linked(entry) or not entry.is_dir(follow_symlinks=False):
++                    return False
++                with os.scandir(entry.path) as files:
++                    if any(linked(file) for file in files):
++                        return False
++    return True
++
++
+ @dataclass(frozen=True)
+ class DependencyEnvironmentContext:
+     """One trusted installer and publication policy across a transaction."""
+@@ -64,7 +90,7 @@ class DependencyEnvironmentContext:
+     immutable_identity: str | None = None
+ 
+     @classmethod
+-    def from_runtime(cls, runtime):
++    def from_runtime(cls, runtime, *, read_only=False):
+         from .channel_bootstrap import dependency_metadata_identity
+ 
+         target = runtime.dependency_install_target
+@@ -105,6 +131,14 @@ class DependencyEnvironmentContext:
+                             str(path): path for path in (*immutable, native)
+                         }.values(),
+                     )
++        # Read admission needs the runtime markers, not installation evidence.
++        # Keep the full containment checks for links and unusual filesystems.
++        skip_fingerprint = False
++        if read_only:
++            try:
++                skip_fingerprint = _plain_metadata(immutable)
++            except OSError:
++                pass
+         return cls(
+             str(Path(runtime.python_executable).absolute()),
+             Path(runtime.support_root).resolve(),
+@@ -120,7 +154,7 @@ class DependencyEnvironmentContext:
+             if runtime.runtime_identity is not None
+             else None,
+             dependency_metadata_identity(immutable, "immutable")
+-            if immutable
++            if immutable and not skip_fingerprint
+             else None,
+         )
+ 
+diff --git a/src/qwenpaw/plugins/loader.py b/src/qwenpaw/plugins/loader.py
+index 42cc85394..15a5e4373 100644
+--- a/src/qwenpaw/plugins/loader.py
++++ b/src/qwenpaw/plugins/loader.py
+@@ -532,7 +532,7 @@ class PluginLoader:  # pylint: disable=too-many-public-methods
+     def _channel_runtime_for(self, manifest):
+         return self._channel_backend.runtime_for(manifest)
+ 
+-    def _dependency_environment(self, snapshot=None):
++    def _dependency_environment(self, snapshot=None, *, read_only=False):
+         """Select host installation policy independently of plugin kind."""
+         from .dependency_context import DependencyEnvironmentContext
+         from .execution.environment import shared_dependency_paths
+@@ -553,8 +553,10 @@ class PluginLoader:  # pylint: disable=too-many-public-methods
+                 or runtime.dependency_install_target is None
+             ):
+                 raise ValueError("CHANNEL_RUNTIME_MISSING")
+-            context = DependencyEnvironmentContext.from_runtime(runtime)
+-            return context
++            return DependencyEnvironmentContext.from_runtime(
++                runtime,
++                read_only=read_only,
++            )
+         if snapshot is not None:
+             return DependencyEnvironmentContext.from_snapshot(snapshot)
+         return DependencyEnvironmentContext(
+diff --git a/src/qwenpaw/plugins/python_backend.py b/src/qwenpaw/plugins/python_backend.py
+--- a/src/qwenpaw/plugins/python_backend.py
++++ b/src/qwenpaw/plugins/python_backend.py
+@@ -586,7 +586,11 @@
+         cwd = os.getcwd()
+         paths = _host_paths(cwd)
+         factory = getattr(self.services, "dependency_environment", None)
+-        context = await run_sync_io(factory) if factory is not None else None
++        context = (
++            await run_sync_io(factory, read_only=True)
++            if factory is not None
++            else None
++        )
+         async with _shared_observation(prepared.targets):
+             prepared.validate()
+             try:
+diff --git a/tests/unit/plugins/test_loader_dep_probing.py b/tests/unit/plugins/test_loader_dep_probing.py
+--- a/tests/unit/plugins/test_loader_dep_probing.py
++++ b/tests/unit/plugins/test_loader_dep_probing.py
+@@ -1315,6 +1315,64 @@
+             )
+ 
+ 
++@pytest.mark.parametrize("link", ["directory", "file"])
++def test_bundle_metadata_read_preserves_containment(
++    tmp_path,
++    monkeypatch,
++    link,
++):
++    from qwenpaw.plugins import loader
++
++    site = tmp_path / "site"
++    info = site / "sample-1.0.dist-info"
++    info.mkdir(parents=True)
++    record = info / "RECORD"
++    record.write_bytes(b"sample.py,,\n")
++    runtime = SimpleNamespace(
++        python_executable=str(tmp_path / "interpreter"),
++        support_root=tmp_path,
++        dependency_paths=(site,),
++        dependency_install_target=tmp_path / "overlay",
++        runtime_identity={"version": [3, 11]},
++    )
++    monkeypatch.setattr(loader, "_is_frozen", lambda: True)
++    environment = partial(
++        PluginLoader._dependency_environment,
++        SimpleNamespace(registry=SimpleNamespace(channel_runtime=runtime)),
++    )
++    admission = environment(read_only=True)
++    assert admission.runtime_identity == runtime.runtime_identity
++    assert admission.immutable_identity is None
++    before = environment().immutable_identity
++    record.write_bytes(b"other_file.py,,\n")
++    assert before and environment().immutable_identity != before
++
++    # A subsequent admission must see a replacement even in the same process.
++    source = info if link == "directory" else record
++    outside = source.rename(tmp_path / "outside")
++    if sys.platform == "win32" and link == "directory":
++        subprocess.run(
++            ["cmd", "/c", "mklink", "/J", str(source), str(outside)],
++            check=True,
++        )
++    else:
++        try:
++            source.symlink_to(
++                outside,
++                target_is_directory=link == "directory",
++            )
++        except OSError as exc:
++            if getattr(exc, "winerror", None) == 1314:
++                pytest.skip("Windows file symlinks require privilege")
++            raise
++    for read_only in (True, False):
++        with pytest.raises(
++            ValueError,
++            match="CHANNEL_RUNTIME_MANIFEST_INVALID",
++        ):
++            environment(read_only=read_only)
++
++
+ def test_bundle_witness_tracks_new_entries(tmp_path, monkeypatch):
+     from qwenpaw.plugins import python_backend as backend
+ 
