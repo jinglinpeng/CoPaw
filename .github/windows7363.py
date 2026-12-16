@@ -284,7 +284,7 @@ def launch(stage,trial):
 
 def editor():
     items=controls()
-    return next((x for x in items if x[1]=='Edit' and x[4]-x[2]>190 and x[3]>200),None)
+    return next((x for x in items if x[1]=='Edit' and x[4]-x[2]>300 and x[3]>300),None)
 
 def cpu():
     out={}
@@ -299,6 +299,7 @@ def cpu():
 def message(tag):
     target=wait('message field',editor,15)
     before=cpu()
+    assert target[2]>220, target
     click(target)
     keyboard.send_keys(tag,pause=.04)
     sleep(.25)
@@ -322,6 +323,10 @@ def logs():
     if not p.exists():return ''
     return p.read_text(encoding='utf8',errors='replace').split('== qwenpaw tauri sidecar ')[-1]
 
+def files_with_logs():
+    native=Path(os.environ['LOCALAPPDATA'])/'io.agentscope.qwenpaw.desktop'/'logs'
+    return list(native.glob('qwenpaw-desktop.log*')) + [work/'runtime/shared/launcher.log',work/'qwenpaw.log']
+
 def stats(stage):
     data=logs()
     lines=data.splitlines()
@@ -335,7 +340,18 @@ def stats(stage):
     timings=[float(m) for m in re.findall(r'EMBEDDING HEALTH CHECK.*?elapsed=([0-9.]+)s',data,re.I)]
     logged=[x for x in lines if 'console event #' in x]
     counts=Counter(re.search(r'\d\d:\d\d:\d\d',x).group() for x in logged if re.search(r'\d\d:\d\d:\d\d',x))
-    return dict(probes=len(ping),first_response=ping[0][1] if ping else None,
+    native_counts={}
+    for path in files_with_logs():
+        if not path.is_file(): continue
+        with path.open('rb') as log:
+            size=path.stat().st_size
+            start=offsets.get(str(path),0)
+            if start<size:log.seek(start)
+            elif start==size: continue
+            data=log.read().decode('utf-8',errors='replace')
+        events=[line for line in data.splitlines() if 'console event #' in line]
+        native_counts[path.name]=dict(events=len(events),errors=sum('ERROR' in line.upper() for line in events))
+    return dict(files=native_counts,probes=len(ping),first_response=ping[0][1] if ping else None,
                 longest_gap=round(max(gaps,default=0),3),max_latency=round(max((x[1]-x[0] for x in ping),default=0),3),
                 probe_errors=sum(x[2] not in (503,200) for x in samples if ping and x[0]>ping[0][1]),
                 checks=timings,console_events=len(logged),event_peak=max(counts.values(),default=0),
@@ -361,6 +377,7 @@ for i,mode in enumerate(['setup']+os.environ['TRIALS'].split(',')):
     stop=threading.Event()
     samples=[]
     traces.clear()
+    offsets={str(p):p.stat().st_size for p in files_with_logs() if p.is_file()}
     listener=start_server(11434) if 'slow' in mode else None
     if 'off' in mode:
         with socket.socket() as test:
