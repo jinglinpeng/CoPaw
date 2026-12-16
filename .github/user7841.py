@@ -278,13 +278,32 @@ def observe_inputs():
     dest=work/'plugins'/'zz-observe-files'
     dest.mkdir(exist_ok=True,parents=True)
     (dest/'plugin.json').write_text(json.dumps(dict(id=dest.name,type='frontend',version='1.0.0',name='Observe file input targets',entry={'frontend':'report.js'})))
+    port=0
+    if not mac:
+        class Report(BaseHTTPRequestHandler):
+            def log_message(self,*args): pass
+            def do_POST(self):
+                data=self.rfile.read(min(600,int(self.headers.get('Content-Length',0)))).decode(errors='replace')
+                if data.startswith("OBS7841 "):
+                    print("WEBKIT EVENTS",data)
+                    result84["events"]=data
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin","*")
+                self.end_headers()
+        srv=ThreadingHTTPServer(('127.0.0.1',0),Report)
+        port=srv.server_port
+        threading.Thread(target=srv.serve_forever,daemon=True).start()
     js=r"""
     const panel=document.createElement('span');
     panel.style.cssText='position:fixed;left:2px;bottom:0;pointer-events:none;font:11px monospace;color:#333;background:white;z-index:2147483647';
     document.body.append(panel);
     const changes=[], uploads=[];
     let routes='-';
-    const show=()=>panel.textContent='OBS7841 inputs='+changes.join(',')+' uploads='+uploads.length+' routes='+routes;
+    const show=()=>{ const value='OBS7841 inputs='+changes.join(',')+' uploads='+uploads.length+' routes='+routes;
+      if(panel.textContent===value)return;
+      panel.textContent=value;
+      if(OUTPUTPORT)fetch('http://127.0.0.1:OUTPUTPORT/',{method:'POST',body:value}).catch(()=>{});
+    };
     show();
     document.addEventListener('change',ev=>{
         const node=ev.target;
@@ -319,7 +338,7 @@ def observe_inputs():
        show();
     },350);
     """
-    (dest/'report.js').write_text(js)
+    (dest/'report.js').write_text(js.replace('OUTPUTPORT',str(port)))
 def obs(phase,rows):
     seen=[r[0] for r in rows if 'OBS7841' in r[0]]
     if seen: result84[phase]=seen
@@ -425,6 +444,20 @@ def type_sample(trial,box,value):
         keys.write(value,interval=.04)
     time.sleep(.55)
     return capture(trial)
+def prompt_flow(trial):
+    click(matching(optpat))
+    matching('模板管理|原始提示词|优化设置|当前输入|选择模板')
+    time.sleep(.45)
+    dialog=capture(trial+'-optimizer')
+    assert find(dialog,'模板管理|原始提示词|优化设置|当前输入|选择模板')
+    print('OPTIMIZER CONTENT OPEN',trial)
+    if trial.endswith('delay-test'):
+        prompt_diagnostic(trial,dialog)
+    close=find(dialog,r'^✕|关闭（清除状态）|^×|清除状态')
+    if close: click(close)
+    else: key('esc' if mac else 'Escape')
+    time.sleep(1)
+
 def interact(trial):
     items=capture(trial+'-after-attach')
     unique(items,longpat)
@@ -445,6 +478,7 @@ def interact(trial):
         x,y,w,h=windowBounds()
         keys.click(int(x+w*.67),int(y+h*.18))
         time.sleep(.8)
+    if not mac: prompt_flow(trial)
     click(matching(longpat))
     matching(r'保存并加入附件|长文本输入|在此输入长文本')
     time.sleep(.55)
@@ -462,19 +496,15 @@ def interact(trial):
     elif cancel: click(cancel)
     else: key('esc' if mac else 'Escape')
     wait('editor dismissed',lambda:not find(controls(),r'保存并加入附件|长文本输入|在此输入长文本'),6)
-    click(matching(optpat))
-    matching('模板管理|原始提示词|优化设置|当前输入|选择模板')
-    time.sleep(.45)
-    dialog=capture(trial+'-optimizer')
-    assert find(dialog,'模板管理|原始提示词|优化设置|当前输入|选择模板')
-    print('OPTIMIZER CONTENT OPEN',trial)
-    if trial.endswith('delay-test'):
-        prompt_diagnostic(trial,dialog)
-        print('Both plugin files saved',saved)
-    close=find(dialog,r'^✕|关闭（清除状态）|^×|清除状态')
-    if close: click(close)
-    else: key('esc' if mac else 'Escape')
-    time.sleep(.3)
+    if not mac:
+        print("AFTER TWO FILES, desktop process return",child.poll())
+        if child.poll() is not None:
+            log=root/'warm.log'
+            print("APP EXIT",child.returncode,log.name,[l[:300] for l in log.read_text(errors='replace').splitlines()[-18:] if not re.search('token|api_key|secret|https?://',l,re.I)])
+            result84['desktop_exit']=child.returncode
+            verify_files()
+            return
+    if mac: prompt_flow(trial)
     if not find(controls(),'模板管理|原始提示词|优化设置|当前输入|选择模板'):
         final=capture(trial+'-final')
         unique(final,longpat)
@@ -529,10 +559,11 @@ plugin=Plugin()
     time.sleep(4)
     wait('both controls on ready host',ready_controls,36)
     interact('warm-delay-test')
-    quit_desktop()
+    if alive(app): quit_desktop()
 try:
     test()
 except Exception:
+    if not mac: print('DESKTOP STATUS',child.poll())
     print('Failure in',stage, 'view type',using_probe, 'snapshot keys',list(state))
     screenshot('failure')
     try:
