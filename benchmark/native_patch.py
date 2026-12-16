@@ -100,6 +100,7 @@ def detail():
     original = imp._find_and_load
     local = threading.local()
     totals = {}
+    parents = {}
     costs = [0,0,0]
     ticks = {}
     def callback(phase, info):
@@ -112,14 +113,19 @@ def detail():
     def load(name, import_):
         if not hasattr(local, "stack"):
             local.stack = []
+            local.names = []
         stack = local.stack
         stack.append(0)
+        local.names.append(name)
         start = time.perf_counter_ns()
         try:
             return original(name, import_)
         finally:
             elapsed = time.perf_counter_ns()-start
             own = elapsed - stack.pop()
+            local.names.pop()
+            if elapsed > 50000 and name not in parents:
+                parents[name] = local.names[-1] if local.names else "-"
             if stack:
                 stack[-1] += elapsed
             if elapsed > 50000:
@@ -134,9 +140,18 @@ def detail():
             f.write("modules\t%d\n" % len(sys.modules))
             f.write("gc_ns\t%d\t%d\t%d\n" % tuple(costs))
             for name,(own,total) in sorted(totals.items(),key=lambda item:-item[1][0]):
-                f.write("%s\t%d\t%d\n" % (name,own,total))
+                f.write("%s\t%d\t%d\t%s\n" % (name,own,total,parents[name]))
     return dump
 mark("packageStart")
+import gc
+_old = gc.get_threshold()
+def restore_gc():
+    if _root and os.getenv("QP_STAGE_MODE") in ("G", "C"):
+        gc.set_threshold(*_old)
+        mark("gcRestore")
+if _root and os.getenv("QP_STAGE_MODE") in ("G", "C"):
+    gc.set_threshold(max(10000,_old[0]),*_old[1:])
+    mark("gcRaise")
 finish = detail() if _root and os.getenv("QP_DETAILS")=="1" else lambda: None
 '''
 ast.parse(trace)
@@ -152,7 +167,7 @@ before(entry,'_install_desktop_runtime()','installRuntime')
 before(entry,'import uvicorn','uvicorn')
 before(entry,'from qwenpaw.app._app import app as fastapi_app','appImport')
 before(entry,'config = uvicorn.Config(','appImported')
-change(entry,'        instance.publish(port)','        probe.mark("publish")\n        probe.finish()\n        instance.publish(port)')
+change(entry,'        instance.publish(port)','        probe.mark("publish")\n        probe.restore_gc()\n        probe.finish()\n        instance.publish(port)')
 app='src/qwenpaw/app/_app.py'
 change(app,'import asyncio','from qwenpaw import _qp_trace as _qp\nimport asyncio')
 before(app,'app = FastAPI(','fastapi',0,'_qp')
@@ -175,47 +190,88 @@ change(workspace,'                await run_sync_io(acquire_lease)\n            
             await recorder.start()''')
 print("Prepared temporary native timing build")
 
-# Swap complete functions at import time only in this CI checkout. The
-# packaged reference is read from the pinned pre-change trial merge.
-module=Path('src/qwenpaw/plugins/python_backend.py')
-baseline=module.read_text(encoding='utf-8')
-candidate=(Path('..')/module).read_text(encoding='utf-8')
-assert candidate.split('def _missing_bundle_source')[0]==baseline.split('class _PathResolver')[0]
-assert candidate.split('def _stdlib_modules')[1]==baseline.split('def _stdlib_modules')[1]
-old=baseline[baseline.index('class _PathResolver'):baseline.index('def _stdlib_modules')]
-for token in ('_PathResolver','_host_file_witness','_capture_host_module_facts','_is_within'):
-    old=old.replace(token,'_ref'+token)
-extra=r'''
-from .. import _qp_trace as _qpt
-import time as _qptime
+# Test both startup orders without changing normal installation registration.
+p=Path(lib)
+s=p.read_text(encoding='utf-8')
+idx=s.index('    startup_diagnostics::record("Initialize installation coordination", "started");')
+end=s.index('    startup_diagnostics::record("Initialize system tray", "started");',idx)
+launch=s[idx:end]
+s=s[:idx]+'''    if !parallel {
+'''+launch+'''    }
+'''+s[end:]
+s=s.replace('    probe_mark("buildWindow");','''    let parallel = probe_dir().is_some() && matches!(std::env::var("QP_STAGE_MODE").as_deref(), Ok("B" | "W" | "C"));
+    if parallel {
+        probe_mark("parallel");
+'''+launch+'''        startup_diagnostics::record("Create main window", "label=main");
+    }
+    probe_mark("buildWindow");''')
+p.write_text(s,encoding='utf-8')
 
-_bench_mode = os.getenv('QP_PATH_MODE','B') if os.getenv('GITHUB_ACTIONS')=='true' else 'B'
-if _bench_mode=='A':
-    _selected_capture=_ref_capture_host_module_facts
-else:
-    _selected_capture=_capture_host_module_facts
-if _bench_mode=='W':
-    _PathResolver=_ref_PathResolver
-if _bench_mode=='R':
-    def _host_file_witness(origin, locations=(), directories=None):
-        return _ref_host_file_witness(origin, locations)
+# This branch's existing virtual origin optimization is common to all arms.
+backend='src/qwenpaw/plugins/python_backend.py'
+Path(backend).write_bytes((Path('..')/backend).read_bytes())
+context='src/qwenpaw/plugins/dependency_context.py'
+loader='src/qwenpaw/plugins/loader.py'
+bootstrap='src/qwenpaw/plugins/channel_bootstrap.py'
+change(context,'@dataclass(frozen=True)\nclass DependencyEnvironmentContext:', '''def _plain_metadata(sites):
+    """Only plain entries under canonical roots can skip link resolution."""
+    import os
+    import stat
 
-def _capture_host_module_facts(code_root,loaded,known):
-    reference=known.copy() if _bench_mode=='check' else None
-    begin=_qptime.perf_counter_ns()
-    facts=_selected_capture(code_root,loaded,known)
-    us=(_qptime.perf_counter_ns()-begin)//1000
-    _qpt.mark('paths:%s:%d:%d:%d'%( _bench_mode, len(loaded),len(facts),us))
-    if reference is not None:
-        other=_ref_capture_host_module_facts(code_root,loaded,reference)
-        eq=(other==facts and reference==known)
-        first=_PathResolver()
-        second=_ref_PathResolver()
-        diff=sum(first(Path(p))!=second(Path(p)) for _,_,p in loaded)
-        count=sum(_missing_bundle_source(p) for _,_,p in loaded)
-        _qpt.mark('verified:%d:%d:%d:%d'%(eq,diff,count,len(loaded)))
-    return facts
-'''
-result=candidate+'\n\n'+old+extra
-ast.parse(result)
-module.write_text(result,encoding='utf-8')
+    def linked(entry):
+        if os.name == "nt":
+            attrs = entry.stat(follow_symlinks=False).st_file_attributes
+            return bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return entry.is_symlink()
+
+    for site in sites:
+        if not site.is_dir() or site.resolve() != site:
+            return False
+        with os.scandir(site) as entries:
+            for entry in entries:
+                if not os.path.normcase(entry.name).endswith(".dist-info"):
+                    continue
+                if linked(entry) or not entry.is_dir(follow_symlinks=False):
+                    return False
+                with os.scandir(entry.path) as files:
+                    if any(linked(file) for file in files):
+                        return False
+    return True
+
+
+@dataclass(frozen=True)
+class DependencyEnvironmentContext:''')
+change(context,'def from_runtime(cls, runtime):','def from_runtime(cls, runtime, *, read_only=False):')
+change(context,'            if immutable\n            else None,','            if immutable and not (read_only and _plain_metadata(immutable))\n            else None,')
+change(loader,'def _dependency_environment(self, snapshot=None):','def _dependency_environment(self, snapshot=None, *, read_only=False):')
+change(loader,'context = DependencyEnvironmentContext.from_runtime(runtime)','context = DependencyEnvironmentContext.from_runtime(runtime, read_only=read_only)')
+change(backend,'        context = await run_sync_io(factory) if factory is not None else None','''        from qwenpaw import _qp_trace as _tt
+        import time as _timer
+        now = _timer.perf_counter_ns()
+        fast = os.environ.get("QP_STAGE_MODE") in ("B","F","C")
+        context = await run_sync_io(factory, read_only=fast) if factory is not None else None
+        _tt.mark(f"admit:{int(fast)}:{(_timer.perf_counter_ns()-now)//1000}:{now}")''')
+change(bootstrap,'    metadata = []\n    for index, site in enumerate(sites):','''    from qwenpaw import _qp_trace as _tt
+    import time as _timer
+    now = _timer.perf_counter_ns()
+    metadata = []
+    for index, site in enumerate(sites):''')
+change(bootstrap,'    return _bundle_dependency_fingerprint(identity, tuple(metadata))','''    result = _bundle_dependency_fingerprint(identity, tuple(metadata))
+    _tt.mark(f"fingerprint:{len(metadata)}:{(_timer.perf_counter_ns()-now)//1000}:{now}")
+    return result''')
+
+pkg='src/qwenpaw/__init__.py'
+before(pkg,'from . import _compat as _compat_bootstrap','compatBegin',0,'_qp_trace')
+before(pkg,'from .utils.logging import setup_logger','compatEnd',0,'_qp_trace')
+before(pkg,'from .envs import load_envs_into_environ','envBegin',4,'_qp_trace')
+before(pkg,'load_envs_into_environ()','envLoaded',4,'_qp_trace')
+before(pkg,'_t0 = time.perf_counter()','envDone',0,'_qp_trace')
+before(app, 'from fastapi import FastAPI, HTTPException, Request, Response','fastapiBegin',0,'_qp')
+before(app, 'from ..__version__ import __version__','fastapiEnd',0,'_qp')
+before(app, 'from .routers.runtime import router as runtime_router','routersBegin',0,'_qp')
+before(app, 'logger = setup_logger(os.environ.get(LOG_LEVEL_ENV, "info"))','routersEnd',0,'_qp')
+change('src/qwenpaw/app/routers/__init__.py','from fastapi import APIRouter','''from qwenpaw import _qp_trace
+_qp_trace.mark("apiImports")
+from fastapi import APIRouter''')
+before('src/qwenpaw/app/routers/__init__.py','router = APIRouter()','apiInclude',0,'_qp_trace')
+change('src/qwenpaw/app/routers/__init__.py','router.include_router(terminal_router)','router.include_router(terminal_router)\n_qp_trace.mark("apiIncluded")')
