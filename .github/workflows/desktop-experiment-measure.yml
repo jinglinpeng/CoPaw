@@ -18,8 +18,8 @@ jobs:
           - {id: macos, os: macos-26-intel, source: 49867796774}
     env:
       PYTHONUTF8: '1'
-      PAIRS: '12'
-      ATTEMPT: '21'
+      PAIRS: '8'
+      ATTEMPT: '24'
     steps:
       - uses: actions/checkout@v4
         with:
