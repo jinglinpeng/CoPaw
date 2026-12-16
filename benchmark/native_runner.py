@@ -267,7 +267,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
     (ROOT/'window.js').write_text(JS.replace('__QP_CONFIG__',json.dumps(cfg)),encoding='utf-8')
     fast = variant in ('C','D')
     env={**ENV,'QP_TEST_FAST':'1' if fast else '0','QP_DETAILS':'1' if profile else '0'}
-    if profile or mode in ('sample','gate','probe','warmup'):
+    if profile or PHASE=='paths' or mode in ('sample','gate','probe','warmup'):
         env['QP_TRACE_DIR']=str(TRACE)
     sampler=threading.Event()
     peak=[]
@@ -333,7 +333,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
             sample={'label':label,'platform':PLATFORM,'mode':mode,'variant':variant,'times':t,'network':reqs,
                     'requests':len(model.requests),'longtasks':record['long'],'resources':record['resources'],
                     'scripts':record['scripts'],'tours':record['tourCount'],'usage':peak,
-                    'python':trace_data(start,label) if profile or mode in ('sample','gate','probe','warmup') else {},'delay':delay}
+                    'python':trace_data(start,label) if profile or PHASE=='paths' or mode in ('sample','gate','probe','warmup') else {},'delay':delay}
             if profile: print('PYTHON',label,sample['python'])
             save(sample)
             if not prime:
@@ -464,6 +464,92 @@ elif PHASE=='sample':
         run_one(i,'A','sample')
         t.join(32)
     if not any(results):raise RuntimeError('no application frames obtained')
+elif PHASE=='paths':
+    # Neither Chat preloading nor polling frequency changes in these trials.
+    # Each trial uses the same configured profile with a new backend process.
+    ENV['QP_PATH_MODE']='A'
+    setup()
+    records=[]
+    def path_trial(index,version,scenario):
+        label=f'{scenario}-{index}-{version}'
+        ENV['QP_PATH_MODE']=version
+        restore()
+        try:
+            t,history=window(label,'A','pause' if scenario=='typed' else 'gate')
+            sample=json.loads(read_lines(OUT/'samples.jsonl')[-1])
+            p=sample['python']
+            path_marks=[(tag.split(':'),at) for tag,at in p.items() if tag.startswith('paths:')]
+            assert path_marks and {w[1] for w,at in path_marks}=={version},p
+            assert t['chatMake']<=t['chatMakeHeaders'] and t['chatMakeHeaders']<=t['post'],t
+            assert 'early' not in t and 'poll200' in t,t
+            if scenario=='typed':assert t['filled']-t['input']>=990,t
+            req,end=t['chatMake'],t['chatMakeHeaders']
+            bg,e,ready=p['background'],p['pluginsReady'],p['agentsReady']
+            row=dict(scenario=scenario,index=index,version=version,host=t['connected'],
+                beforeImport=p['packageStart'],package=p['entry']-p['packageStart'],
+                app=p['appImported']-p['appImport'],phase=e-bg,
+                modules=max(int(w[2]) for w,at in path_marks),
+                captures=len(path_marks),
+                scan=round(sum(int(w[4]) for w,at in path_marks if at<=e)/1000,1),
+                peakScan=round(max(int(w[4]) for w,at in path_marks)/1000,1),
+                input=t['input'],send=t['send'],req=req,chat=end-req,
+                end=end,plugins=e,agent=ready,remaining=ready-e,
+                overlap=max(0,min(e,end)-max(req,bg)),
+                afterAgent=end-ready,post=t['post'],model=t['model'],reply=t['reply'],
+                sendReply=t['sendReply'],postModel=t['postModel'],modelReply=t['modelReply'],
+                hostReply=t['reply']-t['connected'])
+            if version=='check':
+                audited=[tuple(map(int,tag.split(':')[1:])) for tag in p if tag.startswith('verified:')]
+                print('EQUIVALENCE',json.dumps(audited),flush=True)
+                row['equivalent']=bool(audited and max(a[2] for a in audited)>1000 and
+                    all(eq==1 and diff==0 for eq,diff,count,n in audited))
+            with (OUT/'path-results.jsonl').open('a',encoding='utf-8') as f:
+                print(json.dumps(row),file=f)
+            records.append(row)
+            print('RESULT',json.dumps(row),flush=True)
+            if scenario=='history':
+                if not history.get('path'):
+                    chats=Api().api_request('GET','/api/chats').json()
+                    history['path']='/chat/'+chats[0]['id']
+                ensure_ready()
+                time.sleep(.8)
+                th,_=window('reopen-'+label,'A','history',history=history)
+                print('HISTORY_OK',version,th['reply'])
+        finally:
+            if RUNTIME.exists():stop()
+    for version in 'AB':path_trial(0,version,'warmup')
+    # The two main variants are always adjacent within a pair. In four
+    # Windows blocks also time only the witness change and only the resolver.
+    for i in range(TRIALS):
+        order='AB' if i%2==0 else 'BA'
+        if PLATFORM=='Windows' and i in (0,3,4,7):
+            order={0:'WRAB',3:'BAWR',4:'ABRW',7:'RWBA'}[i]
+        for version in order:path_trial(i+1,version,'now')
+    for i in range(4):
+        for version in ('AB' if i%2==0 else 'BA'):
+            path_trial(i+1,version,'typed')
+    with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
+        for kind in ('now','typed'):
+            a=[r for r in records if r['scenario']==kind and r['version']=='A']
+            b=[r for r in records if r['scenario']==kind and r['version']=='B']
+            print('###', PLATFORM,kind,len(a),'paired cold processes, ms',file=f)
+            print('|phase|baseline|candidate|paired saving|wins|',file=f)
+            print('|---|---:|---:|---:|---:|',file=f)
+            for key in ('host','input','phase','scan','plugins','agent','chat','overlap','end','sendReply','hostReply','reply'):
+                d=[x[key]-y[key] for x,y in zip(a,b)]
+                print('',key,statistics.median([x[key] for x in a]),statistics.median([x[key] for x in b]),
+                      statistics.median(d),sum(t>0 for t in d),'',sep='|',file=f)
+    # These collect evidence, never enter the timing distributions above.
+    path_trial(0,'check','diagnostic')
+    path_trial(0,'B','history')
+    ENV['QP_PATH_MODE']='B'
+    restore()
+    try:
+        t,_=window('follow-up-B','A','gate',double=True)
+        print('SECOND_OK',t['reply2']-t['nextSend'])
+    finally:
+        if RUNTIME.exists():stop()
+    assert all(r.get('equivalent',True) for r in records),'packaged comparison failed'
 elif PHASE=='plugin-study':
     # Same native artifact for normal trials and for sampling. Expensive
     # import tracing is disabled in all trials after the fixture is prepared.
