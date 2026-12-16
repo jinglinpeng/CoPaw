@@ -15,12 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: linux, os: ubuntu-24.04, source: 49746660242}
           - {id: windows, os: windows-latest, source: 49746660242}
     env:
       PYTHONUTF8: '1'
       PAIRS: '8'
-      ATTEMPT: '4'
+      ATTEMPT: '5'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,7 +33,7 @@ jobs:
       - name: Prepare runner-side driver
         shell: bash
         run: |
-          python -m pip install httpx psutil
+          python -m pip install httpx psutil py-spy
           python -m py_compile benchmark/native_runner.py
           node --check benchmark/native_window.js
       - uses: actions/download-artifact@v4
@@ -132,13 +131,13 @@ jobs:
           }
           Write-Host "Installed at: $tauriExe"
           "PROBE_APP=$tauriExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Cross-check immediate and one-second delayed input in eight blocks
+      - name: Profile only the packaged Windows backend during initialization
         shell: bash
         run: |
           if [[ "$RUNNER_OS" = Linux ]]; then
-            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py typing
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py sample
           else
-            python -u benchmark/native_runner.py typing
+            python -u benchmark/native_runner.py sample
           fi
       - if: always()
         uses: actions/upload-artifact@v4
