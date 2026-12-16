@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 49878866774}
+          - {id: macos, os: macos-26-intel, source: 49878866774}
     env:
       PYTHONUTF8: '1'
       PAIRS: '8'
