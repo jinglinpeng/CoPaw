@@ -19,7 +19,7 @@ jobs:
     env:
       PYTHONUTF8: '1'
       PAIRS: '12'
-      ATTEMPT: '21'
+      ATTEMPT: '22'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,7 +33,7 @@ jobs:
       - name: Prepare runner-side driver
         shell: bash
         run: |
-          python -m pip install httpx psutil
+          python -m pip install httpx psutil py-spy
           python -m py_compile benchmark/native_runner.py
           node --check benchmark/native_window.js
       - uses: actions/download-artifact@v4
@@ -131,13 +131,13 @@ jobs:
           }
           Write-Host "Installed at: $tauriExe"
           "PROBE_APP=$tauriExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Measure six native launch variants, delayed input, history and follow-up checks
+      - name: Sample admissions on the installed Windows backend
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
-            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py paths
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py admission-study
           else
-            python -u benchmark/native_runner.py paths
+            python -u benchmark/native_runner.py admission-study
           fi
       - if: always()
         uses: actions/upload-artifact@v4
