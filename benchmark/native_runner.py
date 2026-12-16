@@ -267,7 +267,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
     (ROOT/'window.js').write_text(JS.replace('__QP_CONFIG__',json.dumps(cfg)),encoding='utf-8')
     fast = variant in ('C','D')
     env={**ENV,'QP_TEST_FAST':'1' if fast else '0','QP_DETAILS':'1' if profile else '0'}
-    if profile:
+    if profile or mode=='sample':
         env['QP_TRACE_DIR']=str(TRACE)
     sampler=threading.Event()
     peak=[]
@@ -326,6 +326,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                 if 'post' in t:t.update(sendPost=t['post']-t['send'],postModel=t['model']-t['post'])
             if history:assert not model.requests
             proc.wait(timeout=12)
+            if mode=="sample": print("SAMPLE_LOCKS",trace_data(start,label))
             if profile:
                 print('PROFILE',label,'resources',record['resources'],'scripts',record['scripts'],
                       'peak-process-RSS-MiB',max((p[1] for p in peak),default=0))
@@ -423,6 +424,46 @@ elif PHASE=='typing':
             a,b=elapsed[default],elapsed[early]
             d=[x-y for x,y in zip(a,b)]
             print(title,statistics.median(a),statistics.median(b),statistics.median(d),sum(v>0 for v in d),sep='|',file=out)
+elif PHASE=='sample':
+    # Sample only the packaged backend launched under this isolated CI profile.
+    from collections import Counter
+    setup()
+    def sample_backend(index, result):
+        start=time.monotonic()
+        while time.monotonic()-start<40:
+            if RUNTIME.exists() and 'spawnBackend' in native():
+                break
+            time.sleep(.02)
+        else: return
+        pid=native()['spawnBackend'][0]
+        child=next(c for c in psutil.Process(pid).children() if c.name().lower().startswith('qwenpaw-backend'))
+        assert Path(child.exe()).resolve().is_relative_to(APP.parent)
+        raw=OUT/f'stacks-{index}.txt'
+        cmd=['py-spy','record','--pid',str(child.pid),'--duration','7','--rate','50',
+             '--format','raw','--output',str(raw)]
+        if index!=2:cmd.append('--idle')
+        print('Sampling isolated packaged host',child.name(),'after publish, ms',ms()-RUNTIME.stat().st_mtime_ns//1000000)
+        r=subprocess.run(cmd,timeout=30)
+        if r.returncode or not raw.exists():return
+        groups,leaves=Counter(),Counter()
+        for line in read_lines(raw):
+            if ' ' not in line:continue
+            stack,n=line.rsplit(' ',1)
+            if not n.isdigit(): continue
+            frames=[e for e in stack.split(';') if 'qwenpaw' in e.lower() or 'plugin' in e.lower()]
+            if not frames:continue
+            groups.update({f:int(n) for f in set(frames)})
+            leaves[(frames[-1],stack.split(';')[-1])]+=int(n)
+        print('TOP_QWEN_FUNCS',index,groups.most_common(20))
+        print('TOP_QWEN_LEAVES',index,leaves.most_common(14))
+        result.append(len(groups))
+    results=[]
+    for i in [1,2,3]:
+        t=threading.Thread(target=sample_backend,args=(i,results),daemon=True)
+        t.start()
+        run_one(i,'A','sample')
+        t.join(32)
+    if not any(results):raise RuntimeError('no application frames obtained')
 elif PHASE=='diagnose':
     details()
 else:
