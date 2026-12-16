@@ -1,0 +1,62 @@
+name: "PR 8804 • Time desktop first reply"
+on:
+  push:
+    branches: ['bench/pr8804-desktop-20261216']
+    paths: ['.github/workflows/pr8804-desktop-test.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install WebKitGTK and the native driver
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libgtk-3-0t64 libayatana-appindicator3-1 pkexec libtbb12 webkit2gtk-driver xvfb xauth dbus-x11
+          python -m pip install httpx
+          python -m py_compile benchmark/pr8804_desktop.py
+          lscpu | head -n 18
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 49737649062
+          github-token: ${{ github.token }}
+          pattern: native-*
+          path: packages-ab
+      - name: Stage both native packages with switchable /usr/bin and /usr/lib entries
+        run: |
+          set -euo pipefail
+          df -h .
+          for v in main merged; do
+            sha256sum packages-ab/native-$v/*.deb
+            sudo dpkg-deb -x packages-ab/native-$v/*.deb /opt/qwen-$v
+            ls -l /opt/qwen-$v/usr/{bin,lib}
+            test -x /opt/qwen-$v/usr/bin/qwenpaw-desktop
+          done
+          mkdir -p "$RUNNER_TEMP/desktop"
+          for f in /opt/qwen-main/usr/{bin,lib}/*; do
+            path="${f#/opt/qwen-main}"
+            test ! -e "$path"
+            test -e "/opt/qwen-merged$path"
+            sudo ln -sT "$RUNNER_TEMP/desktop/current$path" "$path"
+          done
+      - name: Measure startup to visible assistant text in the native window
+        env:
+          PAIRS: '8'
+        run: |
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/pr8804_desktop.py
+      - name: Preserve raw samples and native-window evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-timing
+          path: results-ab/
+          retention-days: 7
+          if-no-files-found: warn
