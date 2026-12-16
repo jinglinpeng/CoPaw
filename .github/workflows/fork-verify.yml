@@ -1,25 +1,27 @@
-# One-click release verification for fork repositories.
-# Builds the wheel, then runs all verification jobs (pip, Docker, script install).
-#
-# Docker uses public base images (node:22.23.4-slim, ghcr.io/astral-sh/uv) instead of
-# the private ACR registry, so forks can validate the full pipeline without credentials.
-#
-# Usage: trigger manually via Actions → Fork Release Verification → Run workflow.
-
-name: Fork Release Verification
-
+name: Windows desktop startup check 7363
+run-name: '7363 desktop installer from upstream 287dde136'
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  # ── Build wheel (same steps as publish-pypi.yml build job) ─────────────────
-  build:
-    runs-on: ubuntu-latest
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          repository: agentscope-ai/QwenPaw
+          ref: 287dde136a5c719ff1045e67e5e67e67b65352bf
+          persist-credentials: false
+      - name: Confirm untouched upstream source
+        shell: bash
+        run: |
+          git log -1 --oneline
+          test "$(git rev-parse HEAD)" = 287dde136a5c719ff1045e67e5e67e67b65352bf
+      - name: Get version
+        id: version
+        uses: ./.github/actions/get-version
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -32,60 +34,55 @@ jobs:
           python -m pip install --upgrade "pip>=26.2.2"
           python -m pip install --upgrade "certifi>=2026.10.19"
 
-      - name: Set up Node (for console build)
+      - name: Install packaging helper dependencies
+        run: python -m pip install packaging
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.4"
+
+      - name: Set up Node
         uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
           cache: "npm"
           cache-dependency-path: console/package-lock.json
 
-      - name: Build console frontend
-        run: |
-          cd console && npm ci && npm run build
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Copy console build into package
-        run: |
-          rm -rf src/qwenpaw/console/*
-          mkdir -p src/qwenpaw/console
-          cp -R console/dist/* src/qwenpaw/console/
-
-      - name: Bundle docs into package
-        run: |
-          rm -rf src/qwenpaw/docs
-          mkdir -p src/qwenpaw/docs
-          cp website/public/docs/*.md src/qwenpaw/docs/
-
-      - name: Install build dependencies
-        run: |
-          pip install setuptools wheel build
-          pip install -r scripts/pack/channel-contract-requirements.txt
-
-      - name: Build package
-        run: |
-          python scripts/pack/validate_channel_contracts.py
-          python -m build
-
-      - name: Upload dist artifacts
-        uses: actions/upload-artifact@v4
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: qwenpaw-dist
-          path: dist/
-          retention-days: 7
+          workspaces: console/src-tauri
+      - name: Install NSIS
+        uses: negrutiu/nsis-install@v2
 
-      - name: Upload version metadata
-        uses: actions/upload-artifact@v4
+      - name: Build Tauri Windows package
+        shell: pwsh
+        env:
+          # Authenticate the python-build-standalone release lookup in
+          # stage_python_runtime.py to avoid anonymous API rate limits.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/pack-tauri/build_win_pyinstaller.ps1
+
+      - name: Stage Tauri Windows installer
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem "console/src-tauri/target/release/bundle/nsis/*.exe" |
+            Select-Object -First 1
+          if (-not $installer) { throw "No Tauri Windows installer found" }
+          $target = "dist/QwenPaw-Tauri-${{ steps.version.outputs.version }}-Windows-setup.exe"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Force $installer.FullName $target
+          Write-Host "Staged: $target"
+          Write-Host "Installer size: $($installer.Length) bytes ($([Math]::Round($installer.Length / 1MB, 2)) MiB)"
+      - name: Record installer digest
+        run: Get-FileHash dist/*-Windows-setup.exe
+      - uses: actions/upload-artifact@v4
         with:
-          name: qwenpaw-version
-          path: src/qwenpaw/__version__.py
-          retention-days: 7
-
-  # ── Run all verification jobs ──────────────────────────────────────────────
-  verify:
-    needs: [build]
-    uses: ./.github/workflows/release-verify.yml
-    with:
-      verify_pip: true
-      verify_docker: true
-      verify_script_install: true
-      docker_node_image: "node:22.23.4-slim"
-      docker_uv_image: "ghcr.io/astral-sh/uv:0.13.4"
+          name: windows-7363-main
+          path: dist/*-Windows-setup.exe
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
