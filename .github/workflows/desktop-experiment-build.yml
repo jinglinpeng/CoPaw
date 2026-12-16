@@ -14,9 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: linux, os: ubuntu-24.04, suffix: 'linux-*.deb'}
-          - {id: macos, os: macos-15, suffix: 'macOS.zip'}
-          - {id: windows, os: windows-latest, suffix: 'Windows-setup.exe'}
+          - {id: macos, os: macos-15-intel, suffix: 'macOS.zip'}
     defaults:
       run:
         working-directory: q
