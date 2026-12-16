@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest]
+        os: [ubuntu-24.04, windows-latest, macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     env:
@@ -31,17 +31,21 @@ jobs:
           version: '0.13.4'
       - name: Test dependencies
         run: |
+          git apply --index benchmark/admission.patch
+          git diff --cached --check
+          git diff --cached --stat
+          python -m py_compile benchmark/native_runner.py
           uv pip install --system -e '.[dev,test]'
           git ls-files -s src/qwenpaw/plugins/python_backend.py tests/unit/plugins/test_loader_dep_probing.py
       - name: Exercise virtual origins and link changes on the runner filesystem
-        run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'bundle_witness or host_file_witness'
+        run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'bundle_metadata or bundle_witness or host_file_witness or existing_dependency_read_admission'
       - name: Check module ownership and install validation
         if: runner.os == 'Linux'
-        run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'not (bundle_witness or host_file_witness)'
-      - name: Additional Windows dependency observation cases
-        if: runner.os == 'Windows'
-        run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'host_dependency or dependency_import_resolution or changed_host_paths or host_observation'
-      - name: Check the two changed production and regression files
+        run: python -m pytest tests/unit/plugins/test_loader_dep_probing.py -q -rs --tb=short -k 'not (bundle_metadata or bundle_witness or host_file_witness or existing_dependency_read_admission)'
+      - name: Verify frozen read and install gates
+        if: runner.os == 'Linux' && !cancelled()
+        run: python -m pytest tests/unit/plugins/test_plugin_process.py -q -rs --tb=short -k 'frozen_ordinary_loader_gate or bundled_incomplete_metadata'
+      - name: Check the production and regression files
         if: always() && runner.os == 'Linux'
         run: |
-          pre-commit run --show-diff-on-failure --files src/qwenpaw/plugins/python_backend.py tests/unit/plugins/test_loader_dep_probing.py
+          pre-commit run --show-diff-on-failure --files src/qwenpaw/plugins/dependency_context.py src/qwenpaw/plugins/loader.py src/qwenpaw/plugins/python_backend.py tests/unit/plugins/test_loader_dep_probing.py
