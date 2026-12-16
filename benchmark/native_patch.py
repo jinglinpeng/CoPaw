@@ -174,3 +174,48 @@ change(workspace,'                await run_sync_io(acquire_lease)\n            
                 _qp_trace.mark("leaseDone")
             await recorder.start()''')
 print("Prepared temporary native timing build")
+
+# Swap complete functions at import time only in this CI checkout. The
+# packaged reference is read from the pinned pre-change trial merge.
+module=Path('src/qwenpaw/plugins/python_backend.py')
+baseline=module.read_text(encoding='utf-8')
+candidate=(Path('..')/module).read_text(encoding='utf-8')
+assert candidate.split('def _missing_bundle_source')[0]==baseline.split('class _PathResolver')[0]
+assert candidate.split('def _stdlib_modules')[1]==baseline.split('def _stdlib_modules')[1]
+old=baseline[baseline.index('class _PathResolver'):baseline.index('def _stdlib_modules')]
+for token in ('_PathResolver','_host_file_witness','_capture_host_module_facts','_is_within'):
+    old=old.replace(token,'_ref'+token)
+extra=r'''
+from .. import _qp_trace as _qpt
+import time as _qptime
+
+_bench_mode = os.getenv('QP_PATH_MODE','B') if os.getenv('GITHUB_ACTIONS')=='true' else 'B'
+if _bench_mode=='A':
+    _selected_capture=_ref_capture_host_module_facts
+else:
+    _selected_capture=_capture_host_module_facts
+if _bench_mode=='W':
+    _PathResolver=_ref_PathResolver
+if _bench_mode=='R':
+    def _host_file_witness(origin, locations=(), directories=None):
+        return _ref_host_file_witness(origin, locations)
+
+def _capture_host_module_facts(code_root,loaded,known):
+    reference=known.copy() if _bench_mode=='check' else None
+    begin=_qptime.perf_counter_ns()
+    facts=_selected_capture(code_root,loaded,known)
+    us=(_qptime.perf_counter_ns()-begin)//1000
+    _qpt.mark('paths:%s:%d:%d:%d'%( _bench_mode, len(loaded),len(facts),us))
+    if reference is not None:
+        other=_ref_capture_host_module_facts(code_root,loaded,reference)
+        eq=(other==facts and reference==known)
+        first=_PathResolver()
+        second=_ref_PathResolver()
+        diff=sum(first(Path(p))!=second(Path(p)) for _,_,p in loaded)
+        count=sum(_missing_bundle_source(p) for _,_,p in loaded)
+        _qpt.mark('verified:%d:%d:%d:%d'%(eq,diff,count,len(loaded)))
+    return facts
+'''
+result=candidate+'\n\n'+old+extra
+ast.parse(result)
+module.write_text(result,encoding='utf-8')
