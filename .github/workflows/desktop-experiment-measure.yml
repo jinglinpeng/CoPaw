@@ -19,7 +19,7 @@ jobs:
     env:
       PYTHONUTF8: '1'
       PAIRS: '8'
-      ATTEMPT: '1'
+      ATTEMPT: '2'
     steps:
       - uses: actions/checkout@v4
         with:
