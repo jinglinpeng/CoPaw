@@ -1,0 +1,52 @@
+name: "Desktop experiment • stack analysis"
+on:
+  push:
+    branches: ['bench/pr8804-desktop-20261216']
+    paths: ['.github/workflows/desktop-experiment-summary.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  stacks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49757461774
+          name: timings-windows-1
+          path: results
+      - name: Inspect complete stacks across Python workers
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          from collections import Counter
+          for file in sorted(Path('results').glob('stacks-*.txt')):
+              frames=Counter()
+              real=Counter()
+              leaves=Counter()
+              filters=Counter()
+              chains=Counter()
+              count=0
+              for record in file.read_text(errors='replace').splitlines():
+                  s,n=record.rsplit(' ',1)
+                  n=int(n)
+                  count+=n
+                  funcs=s.split(';')
+                  labels=[f.split(' (')[0] for f in funcs]
+                  leaves[funcs[-1]]+=n
+                  for f in set(funcs): frames[f]+=n
+                  for key in ['dependency_metadata_identity','_dependency_environment','read_dependency_inventory','DependencyEnvironmentContext.from_runtime','_capture_host_module_facts','_is_within','channel_bootstrap.py','python_backend.py','dependency_maintenance.py','discovery.py','loader.py','ntpath','Path.stat','Path.resolve','Path.read_bytes','Path.open','os.stat','zipfile.py','metadata','_find_and_load','scandir']:
+                      if key in s: filters[key]+=n
+                  if any(fn in s for fn in ['Path.stat','Path.resolve','ntpath','Path.open','scandir','Path.read_bytes']):
+                      for f in set(funcs):real[f]+=n
+                      chains[' > '.join(labels[-9:])]+=n
+              print('RUN',file.name,count)
+              print('SOURCES',filters.most_common())
+              print('FRAMES',frames.most_common(22))
+              print('LEAVES',leaves.most_common(12))
+              print('PATHS',real.most_common(24))
+              for path,n in chains.most_common(10): print('STACK',n,path)
+          PY
