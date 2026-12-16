@@ -14,6 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - {id: linux, os: ubuntu-24.04, suffix: 'linux-*.deb'}
+          - {id: windows, os: windows-latest, suffix: 'Windows-setup.exe'}
           - {id: macos, os: macos-15-intel, suffix: 'macOS.zip'}
     defaults:
       run:
@@ -28,7 +30,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          sparse-checkout: benchmark
+          sparse-checkout: |
+            benchmark
+            src/qwenpaw/plugins
       - uses: actions/checkout@v4
         with:
           path: q
@@ -43,6 +47,8 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "f65222a16f2fb5e67b7c99c20ee54d2db9acbe37"
           git log -1 --format='%H %s'
+          test "$(git hash-object src/qwenpaw/plugins/python_backend.py)" = 0ed9eccf372f756db9b12bc5bafe0b6448e388c4
+          git hash-object ../src/qwenpaw/plugins/python_backend.py
           python ../benchmark/native_patch.py
           git diff --stat
           mkdir -p dist
@@ -67,6 +73,7 @@ jobs:
       - if: runner.os == 'Windows'
         uses: negrutiu/nsis-install@v2
       - name: Sign the native helper before the Intel app bundle is signed
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           python - <<'PY'
@@ -84,7 +91,7 @@ jobs:
           PY
           bash -n scripts/pack-tauri/build_macos_pyinstaller.sh
           git diff -- scripts/pack-tauri/build_macos_pyinstaller.sh
-      - name: Compile, sign helper, package and verify macOS
+      - name: Build Linux or macOS native package
         if: runner.os != 'Windows'
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -105,7 +112,7 @@ jobs:
           if (-not $installer) { throw "Installer missing" }
           Copy-Item -Force $installer.FullName "dist/QwenPaw-Tauri-Probe-Windows-setup.exe"
       - name: Preserve assembled app for diagnosis if final signing fails
-        if: failure()
+        if: failure() && runner.os == 'macOS'
         run: |
           if [ -d "console/src-tauri/target/release/bundle/macos/QwenPaw Desktop.app" ]; then
             tar -cf dist/diagnose-mac.tar -C console/src-tauri/target/release/bundle/macos "QwenPaw Desktop.app"
@@ -122,7 +129,7 @@ jobs:
         run: python -c "import sys,hashlib; print(hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest(),sys.argv[1])" dist/QwenPaw-Tauri-*-${{ matrix.suffix }}
       - uses: actions/upload-artifact@v4
         with:
-          name: ci-probe-${{ matrix.id }}
+          name: path-probe-${{ matrix.id }}
           path: q/dist/QwenPaw-Tauri-*-${{ matrix.suffix }}
           compression-level: 0
           retention-days: 7
