@@ -238,6 +238,61 @@ def visible(items):
     return {k:bool(find_item(items,p)) for k,p in dict(main='CedarMain7841|cedar-main',extra='CedarExtra7841|cedar-extra',select='^Select (?:a )?model$|^Thinking intensity$|^选择模型$',long='长文本|打开编辑器',prompt='优化').items()}
 
 
+
+# Isolated, read-only diagnostics for the delayed launch. Nothing patches the third-party code.
+import threading
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+network={}
+def record_requests():
+    class Stats(BaseHTTPRequestHandler):
+        def log_message(self,*args): pass
+        def finish_report(self):
+            self.send_response(204)
+            self.send_header('Access-Control-Allow-Origin','*')
+            self.send_header('Access-Control-Allow-Methods','POST, OPTIONS')
+            self.send_header('Access-Control-Allow-Headers','Content-Type')
+            self.send_header('Access-Control-Allow-Private-Network','true')
+            self.end_headers()
+        do_OPTIONS=finish_report
+        def do_POST(self):
+            n=int(self.headers.get('Content-Length','0'))
+            if self.path=='/stats' and 0<n<8000:
+                data=json.loads(self.rfile.read(n))
+                network.update(data)
+                (evidence/'webview-paths.json').write_text(json.dumps(data,indent=2))
+            self.finish_report()
+    srv=ThreadingHTTPServer(('127.0.0.1',0),Stats)
+    threading.Thread(target=srv.serve_forever,daemon=True).start()
+    dest=work/'plugins'/'zz-check-template-source'
+    dest.mkdir(exist_ok=True,parents=True)
+    (dest/'plugin.json').write_text(json.dumps(dict(id=dest.name,type='frontend',version='1.0.0',name='Template URL check',entry={'frontend':'report.js'})))
+    js=r"""
+    const target='/prompt-optimizer-plus/templates', relative='/api'+target;
+    const actual=()=>performance.getEntriesByType('resource')
+      .filter(x=>x.name.includes(relative+'?_=' )).map(x=>x.name.split('?')[0]).slice(-4);
+    const stats={shell:location.origin,relative:new URL(relative,location.href).href,viaHost:window.QwenPaw.host.getApiUrl(target)};
+    async function test(url) {
+      try {
+        const res=await fetch(url+'?qa=1',{headers:{'Content-Type':'application/json','X-Agent-Id':'default'},cache:'no-store'});
+        const data=await res.json().catch(()=>null);
+        return {http:res.status,type:res.headers.get('Content-Type'),templates:data?.templates?.length??null};
+      } catch(e){return {failure:e.name};}
+    }
+    function show() {
+      const times=performance.getEntriesByType('resource').filter(x=>x.name.includes('/api/frontend_plugin?startup=1')).map(x=>Math.round(x.startTime));
+      fetch('http://127.0.0.1:STATPORT/stats',{method:'POST',body:JSON.stringify({...stats,times,pluginRequests:actual()})}).catch(()=>{});
+    }
+    setInterval(show,1000);
+    const p=setInterval(async () => {
+      if(!document.querySelector('.po-input-edit')) return;
+      clearInterval(p);
+      stats.directResult=await test(stats.relative);
+      stats.hostResult=await test(stats.viaHost);
+      show();
+    },300);
+    """
+    (dest/'report.js').write_text(js.replace('STATPORT',str(srv.server_port)))
+
 def type_sample(trial,box,value):
     click(box)
     if os.name=='nt':
@@ -274,6 +329,7 @@ def prompt_diagnostic(trial,dialog):
     templates=api.json().get('templates',[]) if api.status_code==200 else []
     names=[row['name'] for row in templates]
     visible_names=[n for n in names if any(n in txt for txt in texts)]
+    print('WEBVIEW TEMPLATE ROUTES',network)
     print('PLUGIN TEMPLATES',trial,'backend',api.status_code,'total',len(names),'displayed',visible_names,'empty label',any('暂无模板' in t for t in texts))
 
 def observe(step,items):
@@ -371,6 +427,7 @@ def test():
     for idx,profile in enumerate(trials,1):
         if profile=='delay-test':
             print('CONTROLLED DELAY ONLY: first phase-2 plugin awaits 12 seconds while server runs')
+            record_requests()
             fixture=work/'plugins'/'aaa-startup-7841'
             fixture.mkdir(exist_ok=True)
             (fixture/'plugin.json').write_text(json.dumps(dict(id=fixture.name,version='1.0.0',type='general',name='Timing control',entry=dict(backend='plugin.py'))))
