@@ -15,39 +15,32 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: linux, prior: 49749348985, os: ubuntu-24.04, source: 49746660242}
-          - {id: macos, prior: 49764239088, os: macos-15-intel, source: 49757117617}
-          - {id: windows, prior: 49751577113, os: windows-latest, source: 49746660242}
+          - {id: linux, os: ubuntu-24.04, source: 49836437071}
     env:
       PYTHONUTF8: '1'
       PAIRS: '8'
-      ATTEMPT: '10'
+      ATTEMPT: '1'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           sparse-checkout: |
             benchmark
-            src/qwenpaw/plugins
+            tests/integration
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - name: Prepare runner-side driver
         shell: bash
         run: |
-          python -m pip install 'pyinstaller>=6.12,<7'
-          python -m py_compile benchmark/replay.py
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ matrix.prior }}
-          name: timings-${{ matrix.id }}-1
-          path: prior
+          python -m pip install httpx psutil
+          python -m py_compile benchmark/native_runner.py
+          node --check benchmark/native_window.js
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
           run-id: ${{ matrix.source }}
-          name: ci-probe-${{ matrix.id }}
+          name: path-probe-${{ matrix.id }}
           path: dist
       - name: Verify archive identity
         shell: bash
@@ -84,11 +77,11 @@ jobs:
           # Tauri NSIS spawns elevated child + finishes immediately; allow time for
           # files to settle.
           Start-Sleep -Seconds 5
-          
+
           # 2. Locate the installed Tauri exe.
           #    Priority: registry InstallLocation (canonical) → known candidate dirs.
           $tauriExe = $null
-          
+
           # Try registry first — Tauri NSIS always writes InstallLocation.
           foreach ($hive in @("HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
                               "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -106,7 +99,7 @@ jobs:
               }
             }
           }
-          
+
           # Fallback: search known install candidate directories.
           if (-not $tauriExe) {
             $candidateRoots = @(
@@ -124,7 +117,7 @@ jobs:
               }
             }
           }
-          
+
           if (-not $tauriExe) {
             Write-Host "=== DEBUG: install location not found ==="
             Write-Host "Registry entries matching QwenPaw:"
@@ -138,13 +131,18 @@ jobs:
           }
           Write-Host "Installed at: $tauriExe"
           "PROBE_APP=$tauriExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Compare paths from archived imports and inspect packaged metadata
+      - name: Eight matched cold starts plus delayed input, equivalence, history and follow-up checks
         shell: bash
-        run: python -u benchmark/replay.py
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py paths
+          else
+            python -u benchmark/native_runner.py paths
+          fi
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: timings-${{ matrix.id }}-${{ github.run_attempt }}
+          name: paired-paths-${{ matrix.id }}-${{ github.run_attempt }}
           path: native-results/
           retention-days: 7
           if-no-files-found: warn
