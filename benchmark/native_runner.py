@@ -167,11 +167,22 @@ def read_lines(path):
         return []
     return path.read_text(encoding='utf-8',errors='replace').splitlines()
 
+class CollidedMark(ValueError): pass
+
 def native():
     items = {}
     for line in read_lines(NATIVE):
-        pid, timestamp, name = line.split('\t')
-        items[name] = (int(pid),int(timestamp))
+        if not line:continue
+        parts=line.split('\t')
+        if len(parts)==3 and parts[0].isdigit() and parts[1].isdigit() and parts[2]:
+            items[parts[2]]=(int(parts[0]),int(parts[1]))
+            continue
+        # Two writes from the same PID within the same exact millisecond
+        # can interleave. Split only unambiguous, byte-identical pairs.
+        m=re.fullmatch(r'(\d+)\1\t\t(\d{13})\2\t\t(poll200buildWindow|buildWindowpoll200)',line)
+        if not m:raise CollidedMark(line[:120])
+        print('SAME_MS_MARKS',line,flush=True)
+        items['poll200']=items['buildWindow']=(int(m[1]),int(m[2]))
     return items
 
 def save(data):
@@ -278,7 +289,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
         if profile or label.startswith("memory-"):
             threading.Thread(target=capacity,args=(sampler,peak,start),daemon=True).start()
         try:
-            until=time.monotonic()+65
+            until=time.monotonic()+95
             while time.monotonic()<until:
                 for item in event_data():
                     if item.get('complete') and item['id']==label:
@@ -489,6 +500,12 @@ elif PHASE=='paths':
         print('ROUTES',label,json.dumps(top({k:v for k,v in sub.items() if k.startswith('qwenpaw.app.routers.')},16)))
         print('GC',label,lines[:2])
     def trial(index,v,scenario):
+        for _ in range(3):
+            try:return _trial(index,v,scenario)
+            except CollidedMark as exc:
+                print("RETRY_MARK",str(exc),flush=True)
+        raise RuntimeError("unrecoverable interleaved marks")
+    def _trial(index,v,scenario):
         label=f'{scenario}-{index}-{v}'
         ENV['QP_STAGE_MODE']=v
         restore()
@@ -664,6 +681,12 @@ elif PHASE=='snapshots':
         print('ROUTES',label,json.dumps(top({k:v for k,v in sub.items() if k.startswith('qwenpaw.app.routers.')},16)))
         print('GC',label,lines[:2])
     def trial(index,v,scenario):
+        for _ in range(3):
+            try:return _trial(index,v,scenario)
+            except CollidedMark as exc:
+                print("RETRY_MARK",str(exc),flush=True)
+        raise RuntimeError("unrecoverable interleaved marks")
+    def _trial(index,v,scenario):
         label=f'{scenario}-{index}-{v}'
         ENV['QP_STAGE_MODE']=v
         restore()
