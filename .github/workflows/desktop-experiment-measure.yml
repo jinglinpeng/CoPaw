@@ -15,11 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: macos, os: macos-15-intel, source: 49836437071}
+          - {id: macos, os: macos-26-intel, source: 49836437071}
     env:
       PYTHONUTF8: '1'
       PAIRS: '12'
-      ATTEMPT: '1'
+      ATTEMPT: '3'
     steps:
       - uses: actions/checkout@v4
         with:
