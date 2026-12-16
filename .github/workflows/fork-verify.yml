@@ -1,198 +1,74 @@
-name: Windows packaged startup validation
-run-name: '7841 Windows installer, WebView2 and plugin tests'
-on: workflow_dispatch
+name: 7841 Linux and Apple Silicon installers
+run-name: '7841 desktop packages from 3466f34e0'
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        type: string
+        default: '["macos-26","ubuntu-24.04"]'
 permissions:
   contents: read
 jobs:
-  build-tauri-windows:
-    runs-on: windows-latest
-    timeout-minutes: 60
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.targets) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     env:
-      NODE_OPTIONS: "--max-old-space-size=8192"
+      NODE_OPTIONS: --max-old-space-size=8192
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
           submodules: recursive
-
-      - name: Get version
-        id: version
-        uses: ./.github/actions/get-version
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Secure Python certificate dependencies
-        shell: bash
+          ref: 3466f34e022c589bf8774698a0152a363de6228b
+      - name: Verify exact Windows source and platform
         run: |
-          python -m pip install --upgrade "pip>=26.2.2"
-          python -m pip install --upgrade "certifi>=2026.10.19"
-
-      - name: Install packaging helper dependencies
-        run: python -m pip install packaging
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          version: "0.13.4"
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-          cache: "npm"
-          cache-dependency-path: console/package-lock.json
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: console/src-tauri
-
-      - name: Install NSIS
-        uses: negrutiu/nsis-install@v2
-
-      - name: Clean dist directory
-        shell: pwsh
+          test "$(git rev-parse HEAD)" = 3466f34e022c589bf8774698a0152a363de6228b
+          uname -a
+          mkdir -p dist
+      - uses: ./.github/actions/get-version
+      - name: Install native Linux packaging dependencies
+        if: runner.os == 'Linux'
         run: |
-          if (Test-Path dist) {
-            Remove-Item -Recurse -Force dist
-          }
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-
-      - name: Build Tauri Windows package
-        shell: pwsh
-        env:
-          # Authenticate the python-build-standalone release lookup in
-          # stage_python_runtime.py to avoid anonymous API rate limits.
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./scripts/pack-tauri/build_win_pyinstaller.ps1
-
-      - name: Record packaged version and installer hash
-        shell: pwsh
-        run: |
-          git rev-parse HEAD
-          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Unexpected SHA" }
-          $pkg = Get-ChildItem 'console/src-tauri/target/release/bundle/nsis/*-setup.exe' | Select-Object -First 1
-          if (!$pkg) { throw 'Missing Windows installer' }
-          Copy-Item $pkg.FullName "dist/QwenPaw-Tauri-${{ steps.version.outputs.version }}-Windows-setup.exe"
-          Get-FileHash -Algorithm SHA256 $pkg.FullName
-      - uses: actions/upload-artifact@v4
-        with:
-          name: desktop-7841-incremental-startup
-          path: dist/*-Windows-setup.exe
-          retention-days: 2
-          if-no-files-found: error
-
-
-  native:
-    needs: build-tauri-windows
-    runs-on: windows-latest
-    timeout-minutes: 17
-    env:
-      MODE: all
-      PYTHONUTF8: '1'
-      QWENPAW_TELEMETRY_DISABLED: '1'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Stage Chrome and Computer Use from matching QwenPaw sources
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          repository: agentscope-ai/QwenPaw
-
-          ref: 5c3a05453bec5a059b971b1dbed2e2baa71ba96b
-          path: matching
-          sparse-checkout: |
-            plugins/bundle/chrome
-            plugins/bundle/computer-use
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential curl file libtbb12 pkgconf libgtk-3-dev libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev xvfb
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install verifier dependencies (no standalone browser)
-        run: python -m pip install -q psutil pywin32 pywinauto pillow requests websocket-client
-      - name: Fetch the installer built from verified source
-        uses: actions/download-artifact@v4
+      - run: python -m pip install --upgrade "pip>=26.2.2" "certifi>=2026.10.19" packaging
+      - uses: astral-sh/setup-uv@v5
         with:
-          name: desktop-7841-incremental-startup
-          path: dist
-      - name: Install actual NSIS desktop package and stage pinned community plugins
-        shell: pwsh
-        run: |
-          Get-FileHash dist/*-Windows-setup.exe
-          $launch = Get-Content scripts/verify/launch_tauri_windows.ps1 -Raw
-          $install = $launch.Substring(0, $launch.IndexOf('# 3. Launch the full Tauri shell'))
-          if ($install -match 'remote-debugging-port' -or $install.Length -lt 500) { throw 'Installer block changed' }
-          . ([ScriptBlock]::Create($install))
-          "DESKTOP_EXE=$tauriExe" >> $env:GITHUB_ENV
-          curl.exe -fLsS --retry 3 'https://codeload.github.com/levodoubt/qwenpaw-longtext-input/zip/897ffe3aaeaae3e295990142ba83909494a7df9d' -o 'dist/plugin0.zip'
-          if ($LASTEXITCODE -ne 0) { throw 'Plugin 0 download failed' }
-          curl.exe -fLsS --retry 3 'https://codeload.github.com/ccy-max/prompt-optimizer-plus/zip/de0a2dd5c2c396f084124d60336a56a1ecdd99f0' -o 'dist/plugin1.zip'
-          if ($LASTEXITCODE -ne 0) { throw 'Plugin 1 download failed' }
-          curl.exe -fLsS --retry 3 'https://codeload.github.com/One-sixth/qwenpaw-plugin-file-tools/zip/ae0b228c5e28cd29c5d1037006d2ec0c4929ce1d' -o 'dist/plugin2.zip'
-          if ($LASTEXITCODE -ne 0) { throw 'Plugin 2 download failed' }
-          curl.exe -fLsS --retry 3 'https://codeload.github.com/One-sixth/qwenpaw-plugin-process-tools/zip/99b15e20f94a29fc4ea873b27b0e2db7f3d7eaeb' -o 'dist/plugin3.zip'
-          if ($LASTEXITCODE -ne 0) { throw 'Plugin 3 download failed' }
-      - name: Test native WebView2 after full shutdown; inspect model menu and plugin panels before and after F5
-        run: python -u .github/smoke7841.py
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: webview2-7841-patched
-          path: evidence/
-          if-no-files-found: ignore
-          retention-days: 7
-
-
-  console:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: console
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          fetch-depth: 3
+          version: "0.13.4"
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: console/package-lock.json
-      - run: npm ci
-      - name: Confirm a broken plugin leaves a duplicate before cleanup
-        shell: bash
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: console/src-tauri
+      - name: Build release Tauri app
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          export NO_COLOR=1
-          file=src/plugins/usePluginLoader.ts
-          git show 2fa405f331c7bdab2aad4172deee54454f9b4cfe:console/$file > "$file"
-          trap 'git restore -- "$file"' EXIT
-          if node node_modules/vitest/vitest.mjs run src/plugins/usePluginLoader.test.ts -t 'cleans up partial registrations' > "$RUNNER_TEMP/duplicate.txt" 2>&1; then
-            echo "Regression control unexpectedly passed"
-            exit 1
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            test "$(uname -m)" = arm64
+            bash scripts/pack-tauri/build_macos_pyinstaller.sh
+            shasum -a 256 dist/*macOS.zip
+          else
+            bash scripts/pack-tauri/build_linux_pyinstaller.sh
+            sha256sum dist/*linux-*.deb
           fi
-          cat "$RUNNER_TEMP/duplicate.txt"
-          grep -iE '(length of 2|received.*2|length 2|actual.*2|got 2)' "$RUNNER_TEMP/duplicate.txt"
-          git restore -- "$file"
-          git diff --exit-code
-      - name: Plugin loading, registry, Harness, login and PawApp tests
-        if: '!cancelled()'
-        run: node node_modules/vitest/vitest.mjs run src/plugins
-      - name: TypeScript
-        if: '!cancelled()'
-        run: node node_modules/typescript/bin/tsc -b --noEmit
-      - name: Check formatting
-        if: '!cancelled()'
-        run: |
-          for file in src/plugins/{PluginContext.tsx,usePluginLoader.ts,usePluginLoader.test.ts}; do
-            node node_modules/prettier/bin/prettier.cjs "$file" | diff -u "$file" - || status=1
-          done
-          exit "${status:-0}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-7841-${{ runner.os }}
+          path: |
+            dist/QwenPaw-Tauri-*-macOS.zip
+            dist/QwenPaw-Tauri-*-linux-*.deb
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
