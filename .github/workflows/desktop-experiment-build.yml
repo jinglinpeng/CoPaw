@@ -1,4 +1,4 @@
-name: "Desktop experiment • build matched installers"
+name: "Desktop experiment • build module observation study"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -129,7 +129,7 @@ jobs:
         run: python -c "import sys,hashlib; print(hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest(),sys.argv[1])" dist/QwenPaw-Tauri-*-${{ matrix.suffix }}
       - uses: actions/upload-artifact@v4
         with:
-          name: stage-probe-${{ matrix.id }}
+          name: snapshot-probe-${{ matrix.id }}
           path: q/dist/QwenPaw-Tauri-*-${{ matrix.suffix }}
           compression-level: 0
           retention-days: 7
