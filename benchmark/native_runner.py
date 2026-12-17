@@ -704,6 +704,44 @@ if LANE=='core':
     run(0,combo,'cal')
     design(['T','TE','TQ','TQE','TC','TCE','TCQ',combo],'now',8)
     design(['T','TE','TCQ',combo],'typed',4)
+elif LANE=='confirm':
+    combo='TQE'
+    run(0,combo,'cal')
+    design(['T','TE','TQ',combo],'now',4)
+    design(['T','TE','TQ',combo],'typed',4)
+    summarize()
+    print('ISSUES',json.dumps(errors),flush=True)
+    # Save a single conversation and replay its deep link with a fresh host
+    # on each launch. No model request may be sent when reading history.
+    restore()
+    try:
+        _,saved=window('seed',configure('T'),'gate')
+        if not saved.get('path'):
+            chats=Api().api_request('GET','/api/chats',timeout=30).json()
+            assert len(chats)==1
+            saved['path']='/chat/'+chats[0]['id']
+        assert saved['path'].startswith('/chat/') and saved['path']!='/chat/new'
+    finally:
+        if RUNTIME.exists():stop()
+    FIX=ROOT/'saved-conversation'
+    shutil.copytree(HOME,FIX,symlinks=True,ignore=shutil.ignore_patterns('Singleton*','*.sock','*.socket','*.lock-wal'))
+    for i in range(1,5):
+        for v in (['T',combo] if i%2 else [combo,'T']):
+            restore()
+            try:
+                t,_=window(f'history-{i}-{v}',configure(v),'history',history=saved)
+                sample=read_last()
+                errors_http=[(x[0],x[4]) for x in sample['network'] if len(x)==5 and x[4]>=400]
+                print('HISTORY',json.dumps(dict(i=i,arm=v,reply=t['reply'],connected=t['connected'],earlyDone=t.get('earlyDone'),chat=t.get('chatBegin'),loaded=t.get('chatLoaded'),requests=sample['requests'],http=errors_http)),flush=True)
+                assert sample['requests']==0 and ('E' in v)==('earlyDone' in t)
+                assert ('Q' in v)==('prioritized' in sample['python'])
+            finally:
+                if RUNTIME.exists():stop()
+    print('FINAL_ISSUES',json.dumps(errors),flush=True)
+    model.shutdown()
+    model.server_close()
+    assert not errors,errors
+    sys.exit(0)
 elif LANE=='follow':
     combo='TNBQE'
     run(0,combo,'cal')
