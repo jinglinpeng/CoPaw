@@ -1,4 +1,4 @@
-name: "Desktop experiment • separate host bootstrap and first turn scheduling"
+name: "Desktop experiment • verify model response decoding and repeat timer interaction"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,12 +15,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50082650180, lane: turn1}
-          - {id: windows, os: windows-latest, source: 50082650180, lane: turn2}
-          - {id: macos, os: macos-26-intel, source: 50082650180, lane: turn1}
-          - {id: macos, os: macos-26-intel, source: 50082650180, lane: turn2}
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: turn1}
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: turn2}
+          - {id: windows, os: windows-latest, source: 50082650180, lane: body1}
+          - {id: windows, os: windows-latest, source: 50082650180, lane: body2}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: body1}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: body2}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: body1}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: body2}
     env:
       PYTHONUTF8: '1'
       STUDY: ${{ matrix.lane }}
