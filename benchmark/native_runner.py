@@ -32,6 +32,7 @@ PROMPT = 'Hi DesktopPing'
 APP = Path(os.environ["PROBE_APP"]).resolve()
 assert APP.is_file(), APP
 JS = Path('benchmark/native_window.js').read_text(encoding='utf-8')
+if sys.argv[1]=='hubs':JS=JS.replace('},45000);','},78000);')
 FIX = ROOT / 'saved'
 TRACE = ROOT / 'trace'
 TRACE.mkdir(exist_ok=True)
@@ -411,7 +412,92 @@ def details():
     finally:
         if RUNTIME.exists():stop()
 
-if PHASE=='smoke':
+if PHASE=='hubs':
+    # Only in the ephemeral runner HOME. Each process starts with identical settings
+    # from FIX. Keep the "already seeded" flag that also preserves user uninstalls.
+    ENV['QP_STAGE_MODE']='C'
+    setup()
+    results=[]
+    hubs=['qwenpaw-hub','aliyun-hub','modelscope-hub','clawhub-hub']
+    arms={'A':(4,False),'B':(4,True),'D':(1,False),'E':(1,True),'Z':(0,False),'X':(0,True)}
+    def trial(i,v,kind):
+        n,early=arms[v]
+        label=f'{kind}-{i}-{v}'
+        restore()
+        plugins=WORK/'plugins'
+        marker=json.loads((plugins/'.hub-defaults.json').read_text(encoding='utf-8'))
+        assert set(hubs)<=set(marker),marker
+        for name in hubs[n:]:
+            assert not (plugins/name).is_symlink()
+            (plugins/name).rename(HOME/('parked-'+name))
+        try:
+            if kind=='warm':
+                window('prime-'+label,'A','gate',prime=True)
+                ensure_ready()
+                time.sleep(1)
+            t,_=window(label,'B' if early else 'A','pause' if kind=='typed' else 'gate')
+            sample=json.loads(read_lines(OUT/'samples.jsonl')[-1])
+            p=sample['python']
+            assert ('early' in t)==early and 'poll200' in t
+            assert 'gcRestore' in p and 'gcRaise' in p
+            assert sum((plugins/x/'plugin.json').exists() for x in hubs)==n
+            endpoint=Api().api_request('GET','/api/market/providers',timeout=18)
+            providers=sorted(x['key'] for x in endpoint.json())
+            assert len(providers)==n,(label,providers)
+            req,end=t['chatMake'],t['chatMakeHeaders']
+            bg,pre,agt=p['background'],p['pluginsReady'],p['agentsReady']
+            batch=[list(map(int,k.split(':')[1:5])) for k,when in p.items() if k.startswith('batch:') and when<=pre]
+            relevant=[k.split(':') for k,when in p.items() if k.startswith('admit:') and when<=pre]
+            assert all(k[1]=='1' for k in relevant)
+            if early:assert 'earlyDone' in t,t
+            assert req<=end<=t['post']
+            net=sample['network']
+            nr=[(q[0],q[1],q[2],q[3]-q[2] if len(q)>3 else None,q[4] if len(q)>4 else None) for q in net if q[2]<=t['model']]
+            if i==1 or kind=='warmup':
+                print("NETWORK",label,json.dumps(nr),flush=True)
+                print("MARKS",label,json.dumps(p),flush=True)
+            row=dict(kind=kind,i=i,arm=v,hubs=n,providers=providers,early=early,host=t['connected'],
+                bg=bg,pre=pre,ready=agt,plugin=pre-bg,other=agt-pre,calls=len(relevant),
+                ctx=round(sum(int(k[2]) for k in relevant)/1000,1),capture=round(sum(x[3] for x in batch)/1000,1),
+                firstCapture=round(batch[0][3]/1000,1) if batch else 0,mods=batch[0][1] if batch else 0,
+                importMs=p['publish']-p['packageStart'],package=p['entry']-p['packageStart'],
+                envLoad=p['envDone']-p['envLoaded'],routes=p['apiInclude']-p['apiImports'],
+                initApp=p['appImported']-p['appImport'],lifespan=p['lifespanReady']-p['publish'],
+                auth=t.get('authHeaders',0)-t.get('auth',0),info=t.get('infoDone',0)-t.get('infoBegin',0),
+                input=t['input'],send=t['send'],chatReady=t.get('chatLoaded'),chatLoad=t.get('chatLoad'),
+                make=req,made=end,chat=end-req,overlap=max(0,min(pre,end)-max(req,bg)),
+                agentOverlap=max(0,min(agt,end)-max(req,bg)),post=t['post'],toPost=t['post']-end,
+                reply=t['reply'],sendReply=t['sendReply'],model=t['model'],postModel=t['postModel'],
+                modelReply=t['modelReply'],lease=p.get('leaseDone',0)-p.get('lease',0),
+                think=t.get('thinkingHeaders',0)-t.get('thinking',0),hostReply=t['reply']-t['connected'],
+                hostInput=t['input']-t['connected'],sendPost=t['sendPost'],requests=len(nr),
+                marketReq=sum('/market/' in x[0] for x in nr),tours=sample['tours'])
+            results.append(row)
+            print('HUBROW',json.dumps(row),flush=True)
+            with (OUT/'hubs.jsonl').open('a',encoding='utf-8') as f:print(json.dumps(row),file=f)
+        finally:
+            if RUNTIME.exists():stop()
+    for v in 'ADZX':trial(0,v,'warmup')
+    # Each arm is equally often first/last, each ordered pair equally often adjacent.
+    for i in range(TRIALS):
+        for shift in (0,1,5,2,4,3):
+            trial(i+1,'ADZBEX'[(i+shift)%6],'now')
+    for i in range(4):
+        for v in ('AZXB','ZBAX','BXZA','XABZ')[i]:trial(i+1,v,'typed')
+    for i in range(3):
+        for v in ('AB' if i%2==0 else 'BA'):trial(i+1,v,'warm')
+    with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
+        print('###',PLATFORM,'paired launches, milliseconds',file=out)
+        print('All use the most recent Python improvements. A/B all four hubs, D/E one, Z/X none. B/E/X preload Chat. The reduced fixtures estimate headroom, not a release proposal.',file=out)
+        print('|arms|measure|left|right|paired saving|wins|',file=out)
+        print('|---|---|---:|---:|---:|---:|',file=out)
+        for va,vb in ['AD','DZ','AZ','AB','ZX','AX']:
+            a=[r for r in results if r['kind']=='now' and r['arm']==va]
+            b=[r for r in results if r['kind']=='now' and r['arm']==vb]
+            for key in ('host','plugin','capture','ready','input','chat','sendReply','reply'):
+                d=[x[key]-y[key] for x,y in zip(a,b)]
+                print('',va+vb,key,statistics.median([x[key] for x in a]),statistics.median([x[key] for x in b]),statistics.median(d),sum(t>0 for t in d),'',sep='|',file=out)
+elif PHASE=='smoke':
     setup()
     for variant in 'ABCD':
         run_one(0,variant,'smoke')
