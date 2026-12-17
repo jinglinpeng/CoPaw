@@ -1,4 +1,4 @@
-name: Desktop experiment • check if late ReMe parsing changes default agent readiness
+name: Desktop experiment • recheck ReMe startup with bounded macOS processes
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -10,9 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-26-intel]
+        os: [macos-26-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 22
     env:
       PYTHONUTF8: '1'
       QWENPAW_TELEMETRY_DISABLED: 'true'
@@ -69,6 +69,9 @@ jobs:
           cat > attribute.py <<'PY'
           import asyncio,gc,json,os,sys,time
           from pathlib import Path
+          import faulthandler
+          faulthandler.dump_traceback_later(72,exit=True)
+          print("Begin",os.environ["PAIR"],os.environ["ARM"],flush=True)
           old=gc.get_threshold()
           gc.set_threshold(10000,*old[1:])
           from qwenpaw.tauri.entry import _install_desktop_runtime
@@ -110,6 +113,6 @@ jobs:
               export QWENPAW_SECRET_DIR="$RUNNER_TEMP/$scenario/secrets"
               export QWENPAW_DEPENDENCY_STATE_DIR="$RUNNER_TEMP/$scenario/dependency"
               export QWENPAW_BACKUP_DIR="$RUNNER_TEMP/$scenario/backup"
-              python -u attribute.py
+              python -c 'import subprocess,sys; subprocess.run([sys.executable,"-u","attribute.py"],timeout=82,check=True)'
             done
           done
