@@ -1,4 +1,4 @@
-name: Desktop experiment • optional API and hub safeguards
+name: Desktop experiment • stage study and direct installation checks
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -55,24 +55,62 @@ jobs:
                       assert result.json()
               invalid=app_server.api_request("GET","/api/qp-study-unknown",timeout=15)
               assert invalid.status_code==404
+
+          @pytest.mark.integration
+          @pytest.mark.parametrize("target", ["install", "pool"])
+          @pytest.mark.parametrize("failed", [False, True])
+          def test_direct_install_waits_for_sources(monkeypatch, target, failed):
+              import asyncio
+              from fastapi import FastAPI, HTTPException, Request
+              from qwenpaw import _qp_trace
+              from qwenpaw.app.routers import skills
+              from unittest.mock import AsyncMock
+
+              monkeypatch.setattr(_qp_trace, "later", True)
+              # Stop at the first operation following the gate, before any
+              # download, persistent import, or task registration.
+              stopper=AsyncMock(side_effect=HTTPException(status_code=418))
+              monkeypatch.setattr(skills, "_request_workspace_dir", stopper)
+              monkeypatch.setattr(skills, "import_pool_skill_from_hub", stopper)
+              async def check():
+                  app=FastAPI()
+                  app.state.market_ready=asyncio.Event()
+                  app.state.need_hubs=asyncio.Event()
+                  req=Request({"type":"http","app":app})
+                  body=skills.HubInstallRequest(provider_key="custom-probe",bundle_url="https://example.invalid/skill")
+                  start=skills.start_install_from_hub if target=="install" else skills.import_skill_pool_from_hub
+                  task=asyncio.create_task(start(body,req))
+                  try:
+                      await asyncio.wait_for(app.state.need_hubs.wait(),3)
+                      assert not task.done() and stopper.await_count==0
+                      app.state.market_startup_failed=failed
+                      app.state.market_ready.set()
+                      with pytest.raises(HTTPException) as caught:
+                          await asyncio.wait_for(task,3)
+                      assert caught.value.status_code==(503 if failed else 418)
+                      assert stopper.await_count==(0 if failed else 1)
+                  finally:
+                      task.cancel()
+                      await asyncio.gather(task,return_exceptions=True)
+              asyncio.run(check())
           PY
       - name: Test ordinary registration and route availability
         working-directory: q
         env:
           QP_STAGE_MODE: C
           QP_TEST_WINDOW: '1'
-          QP_TRIAL: RT
+          QP_TRIAL: TE
         run: |
           mkdir -p trace
           export QP_TRACE_DIR="$(python -c 'from pathlib import Path;print(Path("trace").absolute())')"
           python -m pytest -q -s --tb=short tests/integration/test_market.py
-      - name: Test first-demand registration with SDK diagnostic
+      - name: Test first-demand registration and delayed route availability
         if: always()
         working-directory: q
         env:
           QP_STAGE_MODE: C
           QP_TEST_WINDOW: '1'
-          QP_TRIAL: RHD
+          QP_TRIAL: RHE
         run: |
           mkdir -p trace
           export QP_TRACE_DIR="$(python -c 'from pathlib import Path;print(Path("trace").absolute())')"
