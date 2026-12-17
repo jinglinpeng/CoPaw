@@ -441,6 +441,10 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                             trust_env=False,timeout=25)
                         assert bad.status_code==400 and "qp-cold-invalid" in bad.text
                         t['routeCheck']=1
+                    t['tailStart']=ms()-start
+                    missing=httpx.get(base()+"/api/qp-probe-not-found",trust_env=False,timeout=35)
+                    t['tailEnd']=ms()-start
+                    t['missStatus']=missing.status_code
                 except Exception as e:
                     print("API_CHECK_ERROR",label,type(e).__name__,str(e)[:130],flush=True)
                     t['routeCheck']=0
@@ -516,6 +520,12 @@ def measure(i,v,kind):
         def ensure(ok,key,value=None):
             if not ok:problem(label,key,value)
         ensure('gcRestore' in p and 'gcRaise' in p and 'poll200' in t,'startup')
+        ensure(('Q' in v)==('prioritized' in p),'order')
+        initial=next((k.split(':',1)[-1] for k in p if k.startswith('initialThreshold:')),None)
+        ensure(initial and 'resumedThreshold:'+initial in p,'resumed',initial)
+        ensure(any(k.startswith('importThreshold:'+('30000:' if 'N' in v else '10000:')) for k in p),'threshold')
+        ensure('restoreAt'+('phaseTwo' if 'B' in v else 'agents' if 'C' in v else 'publish') in p,'at')
+        ensure(t.get('missStatus')==404,'miss',t.get('missStatus'))
         if kind=='typed': ensure(t['filled']-t['input']>=990,'pause')
         ensure(('E' in v)==('early' in t) and ('E' not in v or 'earlyDone' in t),'early')
         ensure(('W' in v)==('parallel' in t),'window')
@@ -637,6 +647,20 @@ def measure(i,v,kind):
         if by_router:print('ROUTECOST',label,json.dumps(by_router,separators=(',',':')),flush=True)
         if kind=='cal':
             print("QUICK",label,json.dumps({k:row[k] for k in ['pubBG','rtTotal','gc_publish','frozen','nMem','memReply','memAfter','channelWork','ckpt','buildTotal','reply']}),flush=True)
+        for name in 'document consoleBegin consoleLoaded early earlyDone ready infoBegin infoDone chatBegin chatLoaded filled hostInput chatLoad poll200'.split():
+            row['ui_'+name]=t.get(name)
+        row['restoredAt']=p.get('gcRestore')
+        row['tail']=diff('tailEnd','tailStart',t)
+        row['missStatus']=t.get('missStatus')
+        row['rtGC']=round(sum(int(k.split(':')[2]) for k,s in p.items() if k.startswith('routeGC:') and s<t['reply'])/1000,2)
+        pauses=[(s,int(k.split(':')[2])/1000,int(k.split(':')[1])) for k,s in p.items() if k.startswith('pause:')]
+        row['gen2']=round(sum(us for s,us,g in pauses if s<t['reply'] and g==2),2)
+        row['maxPause']=round(max((us for s,us,g in pauses if s<t['reply']),default=0),2)
+        for name,a,b in [('imports',0,p['publish']),('pre',p['publish'],t['post']),('model',t['post'],t['model']),('display',t['model'],t['reply']),('after',t['reply'],t['probeEnd'])]:
+            row['pause_'+name]=round(sum(max(0,min(b,s+dt)-max(s,a)) for s,dt,g in pauses),2)
+        row['longs']=len(sample['longtasks'])
+        if kind=='profile':
+            print("IMPORTCOST",json.dumps({k.rsplit(':',2)[0]:list(map(int,k.split(':')[-2:])) for k in p if k.startswith(('profile-','loaderCost:'))}),flush=True)
         if not rows:print('FIELDS',json.dumps(list(row)),flush=True)
         rows.append(row)
         print('COLDROW',json.dumps(list(row.values()),separators=(',',':')),flush=True)
@@ -660,13 +684,13 @@ def design(arms,kind,n):
 def summarize():
     with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
         print('###',PLATFORM,LANE,'paired medians in ms',file=out)
-        print('A registers hubs before workspace startup, T registers them in phase two. Both use the same local mock model and startup settings.',file=out)
+        print('T is the current phase-two baseline. E preloads Chat, Q reorders routers, N raises the import threshold, C/B restore it at agent/market readiness.',file=out)
         print('|kind|arm|n|import|ready|input|create|POST to model|click to reply|launch to reply|paired saving|wins|first market|first optional API|',file=out)
         print('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',file=out)
         for kind in ['now','typed']:
             group=[r for r in rows if r['kind']==kind]
             for v in sorted(set(x['arm'] for x in group)):
-                a=[x for x in group if x['arm']=='A']
+                a=[x for x in group if x['arm']=='T']
                 b=[x for x in group if x['arm']==v]
                 d=[x['reply']-y['reply'] for x,y in zip(a,b)]
                 med=lambda k:statistics.median(r[k] for r in b if r[k]!=None) if any(r[k]!=None for r in b) else "-"
@@ -674,10 +698,20 @@ def summarize():
                     statistics.median(d),sum(z>0 for z in d),med('market'),med('extras'),'',sep='|',file=out)
 
 setup()
-run(0,'A','cal')
 run(0,'T','cal')
-design(['A','T'],'now',12)
-design(['T','A'],'typed',6)
+if LANE=='core':
+    combo='TCQE'
+    run(0,combo,'cal')
+    design(['T','TE','TQ','TQE','TC','TCE','TCQ',combo],'now',8)
+    design(['T','TE','TCQ',combo],'typed',4)
+elif LANE=='follow':
+    combo='TNBQE'
+    run(0,combo,'cal')
+    design(['T','TN','TB','TNB','TQE','TNQE','TBQE',combo],'now',8)
+    design(['T','TE','TBQE',combo],'typed',4)
+    run(0,'T','profile')
+else:
+    raise ValueError(LANE)
 PHASE='skill-check'
 
 summarize()
@@ -751,7 +785,7 @@ if PHASE=='skill-check':
             with (OUT/'skill-check.jsonl').open('a',encoding='utf8') as f:print(json.dumps(out),file=f)
         finally:
             if RUNTIME.exists():stop()
-    group=['A','T']
+    group=['T',combo]
     for i in range(1,3):
         for v in (group if i==1 else reversed(group)):
             try:trial(i,v,0 if i==1 else 30)
@@ -760,7 +794,7 @@ if PHASE=='skill-check':
                 trial(i,v,0 if i==1 else 30)
 PHASE='race'
 PROMPT='Hi DesktopPing'
-for i,v in enumerate(['T','A','A','T']):
+for i,v in enumerate([combo,'T']):
     label=f'race-{i}-{v}'
     restore()
     try:
