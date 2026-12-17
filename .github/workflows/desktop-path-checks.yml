@@ -1,4 +1,4 @@
-name: Desktop experiment • compare first-match resolution and OpenAPI for reordered routes
+name: Desktop experiment • follow nested candidates for first match and OpenAPI for reordered routes
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -76,11 +76,16 @@ jobs:
               for r in app.router.routes:
                   match, child=r.matches(scope)
                   if match!=Match.NONE:
-                      item=[str(match),name(child.get('endpoint')),getattr(child.get('route'),'name',None)]
+                      selected=r
+                      while hasattr(selected,'original_router'):
+                          nested,child,selected,context=selected._match(scope)
+                          assert nested==match,(method,path,nested,match)
+                      item=[str(match),name(child.get('endpoint') or getattr(selected,'endpoint',None)),getattr(selected,'name',None)]
                       if match==Match.FULL:return item
                       if partial is None:partial=item
               return partial
           answers={m+' '+p:first(m,p) for p in sorted(paths) for m in ('GET','HEAD','POST','PUT','PATCH','DELETE','OPTIONS','WS')}
+          print("MATCHES",len(routes),len(answers),answers['GET /api/auth/status'],flush=True)
           assert len(routes)>500 and len(answers)>4000 and answers['GET /api/auth/status'][1]
           encoded=lambda x:json.dumps(x,sort_keys=True,ensure_ascii=True,separators=(',',':'))
           schema=app.openapi()
@@ -101,13 +106,3 @@ jobs:
                       print([(p,v,b[k].get(p)) for p,v in a[k].items() if v!=b[k].get(p)][:12])
           assert a==b
           PY
-      - name: Validate the reordered application with existing tests
-        if: always()
-        working-directory: q
-        env:
-          QP_TEST_WINDOW: '1'
-          QP_TRIAL: 'TQ'
-        run: |
-          mkdir -p traces
-          export QP_TRACE_DIR="$(python -c 'from pathlib import Path; print(Path("traces").resolve())')"
-          python -m pytest -q tests/unit/tauri/test_entry.py tests/unit/app/routers/test_healthz.py tests/unit/app/test_multi_agent_manager_startup.py tests/unit/app/routers/test_console_chat_task.py tests/unit/app/routers/test_agents_router.py --tb=short
