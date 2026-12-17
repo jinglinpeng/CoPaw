@@ -289,3 +289,152 @@ change(backend, '                    usage.finish_host_module_observation(\n    
 change(router,'    _qp_trace.mark("postConsole")','''    import gc as _gc
     _qp_trace.mark("postConsole")
     _qp_trace.mark("threshold:" + ":".join(map(str, _gc.get_threshold())))''')
+
+# Directory experiment. The __file__ check remains live for every module.
+# A speculative directory memo belongs to this capture only, never to the
+# classification pass. Changed ancestor, link or metadata => retry unmodified.
+change(backend, 'def _capture_host_module_facts(code_root, loaded, known):', '''class _ProbeDirectories(dict):
+    def __init__(self, fast):
+        super().__init__()
+        self.fast = fast
+        self.parents = {}
+        self.hits = self.calls = self.parent_ns = self.witness_ns = 0
+
+    def nearest(self, parent):
+        from time import perf_counter_ns
+        start = perf_counter_ns()
+        self.calls += 1
+        if self.fast and parent in self.parents:
+            self.hits += 1
+            result = self.parents[parent]
+        else:
+            result = _bundle_parent_witness(parent, self)
+            if self.fast:
+                self.parents[parent] = result
+        self.parent_ns += perf_counter_ns() - start
+        return result
+
+    def stable(self):
+        for parent, previous in self.parents.items():
+            current = _bundle_parent_witness(parent, self)
+            if current[0] != previous[0] or any(
+                getattr(current[1], name) != getattr(previous[1], name)
+                for name in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+            ):
+                return False
+        return True
+
+
+def _capture_host_module_facts(code_root, loaded, known):
+    from qwenpaw import _qp_trace as trace
+    from time import perf_counter_ns
+    mode = os.getenv("QP_SCAN_MODE", "base")
+    if not hasattr(sys, "_MEIPASS") or mode not in ("fast", "verify"):
+        return _probe_capture(code_root, loaded, known, False)
+    trial = known.copy()
+    result = _probe_capture(code_root, loaded, trial, True)
+    if result is None:
+        trace.mark(f"changed:{len(loaded)}:{perf_counter_ns()}")
+    if result is None or mode == "verify":
+        expected = _probe_capture(code_root, loaded, known, False)
+        trace.mark(f"checked:{int(result == expected and trial == known)}:{len(loaded)}:{len(expected)}:{perf_counter_ns()}")
+        return expected
+    if len(trial) != len(known):
+        known.update(trial)
+    return result
+
+
+def _probe_capture(code_root, loaded, known, fast):
+    from qwenpaw import _qp_trace as trace
+    from time import perf_counter_ns as clock
+    t0 = clock()''')
+change(backend,'''            path, stat = _bundle_parent_witness(
+                os.path.dirname(value),
+                directories,
+            )''','''            parent = os.path.dirname(value)
+            if isinstance(directories, _ProbeDirectories):
+                path, stat = directories.nearest(parent)
+            else:
+                path, stat = _bundle_parent_witness(parent, directories)
+        elif (isinstance(directories, _ProbeDirectories)
+              and directories.fast and value in directories.parents):
+            # Package __path__ exactly equal to an already witnessed parent.
+            path, stat = directories.nearest(value)''')
+change(backend,'    resolved = {\n        origin: Path(resolve(Path(origin)))','    t1 = clock()\n    resolved = {\n        origin: Path(resolve(Path(origin)))')
+change(backend,'    standard = _stdlib_modules(origins, resolved)','    t2 = clock()\n    standard = _stdlib_modules(origins, resolved)\n    t3 = clock()')
+change(backend,'    directories = {} if hasattr(sys, "_MEIPASS") else None','''    probe_dirs = _ProbeDirectories(fast)
+    directories = probe_dirs if hasattr(sys, "_MEIPASS") else None
+    def probe_witness(origin, locations, directories):
+        begin = clock()
+        result = _host_file_witness(origin, locations, directories)
+        probe_dirs.witness_ns += clock() - begin
+        return result''')
+change(backend,'            _host_file_witness(origin, locations, directories),','            probe_witness(origin, locations, directories),')
+change(backend,'    return tuple(facts)\n\n\ndef _stdlib_modules','''    t4 = clock()
+    valid = probe_dirs.stable()
+    t5 = clock()
+    if len(loaded) >= 100:
+        fields = (int(fast), len(loaded), len(origins), len(standard), len(facts),
+                  (t1-t0)//1000, (t2-t1)//1000, (t3-t2)//1000,
+                  (t4-t3-probe_dirs.witness_ns)//1000, probe_dirs.witness_ns//1000,
+                  probe_dirs.parent_ns//1000, (t5-t4)//1000, probe_dirs.calls,
+                  probe_dirs.hits, len(probe_dirs.parents), t0)
+        trace.mark("scan:" + ":".join(map(str, fields)))
+    return tuple(facts) if valid else None
+
+
+def _stdlib_modules''')
+change(backend,'                        usage.record_host_modules(\n                            token,','''                        captured_ns = _clock.perf_counter_ns()
+                        usage.record_host_modules(
+                            token,''')
+change(backend,'                        after = _host_dependency_state()','''                        recorded_ns = _clock.perf_counter_ns()
+                        after = _host_dependency_state()
+                        copied_ns = _clock.perf_counter_ns()''')
+change(backend,'                        _trace.mark(f"batch:', '''                        end_ns = _clock.perf_counter_ns()
+                        _trace.mark(f"compare:{attempt}:{len(pending)}:{(captured_ns-start_ns)//1000}:{(recorded_ns-captured_ns)//1000}:{(copied_ns-recorded_ns)//1000}:{(end_ns-copied_ns)//1000}:{start_ns}")
+                        _trace.mark(f"batch:''')
+
+# One-shot optimistic read for just-created conversations in the test binary.
+sessions = 'console/src/pages/Chat/sessionApi/index.ts'
+chat = 'console/src/pages/Chat/index.tsx'
+change(sessions, 'export interface SessionOwnerToken {','''import { loadSessionModel as probeLoad, readPendingModel as probePending } from "../../../features/session-settings/sessionModel";
+export interface SessionOwnerToken {''')
+change(sessions,'  private creationVisit = 0;', '''  private creationVisit = 0;
+  probeFirstModel?: {
+    owner: SessionOwnerToken; id: string; at: number;
+    request: Promise<Awaited<ReturnType<typeof probeLoad>> | null>;
+  };''')
+change(sessions,'    this.creationVisit++;','    this.creationVisit++;\n    this.probeFirstModel = undefined;')
+change(sessions,'          this.pendingCreatedSessions.add(chat.id);','''          this.pendingCreatedSessions.add(chat.id);
+          if ((window as Window & { __qpParallel?: boolean }).__qpParallel &&
+              !probePending(owner.agentId, "new") && !probePending(owner.agentId, chat.id)) {
+            performance.mark("qp:modelStart");
+            this.probeFirstModel = { owner, id: chat.id, at: performance.now(),
+              request: probeLoad(owner.agentId, { sessionId: chat.id, chatId: chat.id })
+                .then(result => { performance.mark("qp:modelDone"); return result; })
+                .catch(() => null) };
+          }''')
+change(chat,'import { loadSessionModel } from "../../features/session-settings/sessionModel";',
+       'import { loadSessionModel, readPendingModel as probePending } from "../../features/session-settings/sessionModel";')
+change(chat,'''        const activeModels = await loadSessionModel(entrySnapshot.agentId, {
+          sessionId: fallbackLocalChatId || "new",
+          chatId: resolveBackendChatId(fallbackLocalChatId || undefined),
+        }).catch(() => null);''','''        performance.mark("qp:validate");
+        const scope = {
+          sessionId: fallbackLocalChatId || "new",
+          chatId: resolveBackendChatId(fallbackLocalChatId || undefined),
+        };
+        const saved = sessionApi.probeFirstModel;
+        sessionApi.probeFirstModel = undefined;
+        let prefetched = null;
+        if (saved && saved.owner === sessionApi.getActiveOwner() &&
+            saved.owner.agentId === entrySnapshot.agentId &&
+            saved.id === scope.chatId && saved.id === scope.sessionId &&
+            performance.now() - saved.at < 2000 &&
+            !probePending(saved.owner.agentId, "new") &&
+            !probePending(saved.owner.agentId, saved.id)) {
+          prefetched = await saved.request;
+          if (prefetched) performance.mark("qp:used");
+        }
+        const activeModels = prefetched ?? await loadSessionModel(entrySnapshot.agentId, scope).catch(() => null);
+        performance.mark("qp:validated");''')
