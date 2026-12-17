@@ -1,4 +1,4 @@
-name: Desktop source attribution
+name: Desktop router capacity
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -36,8 +36,8 @@ jobs:
           git show HEAD:benchmark/startup-gc.patch | git apply --index -
           git diff --cached --check
           git diff --cached --stat
-          python -m py_compile benchmark/startup_attribution.py
+          python -m py_compile benchmark/router_capacity.py
           uv pip install --system -e '.[dev,test]'
           git ls-files -s src/qwenpaw/plugins/python_backend.py tests/unit/plugins/test_loader_dep_probing.py
-      - name: Compare backup exports and route order on fresh interpreters
-        run: python -u benchmark/startup_attribution.py
+      - name: Estimate headroom of optional routers in isolated Python processes
+        run: python -u benchmark/router_capacity.py
