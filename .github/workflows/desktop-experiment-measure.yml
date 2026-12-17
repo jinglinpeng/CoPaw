@@ -1,4 +1,4 @@
-name: "Desktop experiment • replicate import CPU and time across native runners"
+name: "Desktop experiment • validate import CPU and time across native runners"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
