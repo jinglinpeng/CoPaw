@@ -297,7 +297,8 @@ def capacity(stop_event, peak, start):
         for pid, child in tuple(processes.items()):
             try:
                 mi=child.memory_info()
-                peak.append([ms()-start,round(mi.rss/1048576,2),pid])
+                c=child.cpu_times()
+                peak.append([ms()-start,round(mi.rss/1048576,2),pid,round(c.user*1000,3),round(c.system*1000,3)])
             except (psutil.Error,OSError):
                 processes.pop(pid,None)
 
@@ -306,7 +307,7 @@ def memory_for_host(start,peak):
         if any(line.endswith("\tpublish") for line in read_lines(p)):
             pid=int(p.stem.split("-")[-1])
             samples=[row[:2] for row in peak if row[2]==pid]
-            final={}
+            final={'cpu':[[r[0],r[3],r[4]] for r in peak if r[2]==pid]}
             with suppress(psutil.Error,OSError):
                 mi=psutil.Process(pid).memory_info()
                 final['backendEndMiB']=round(mi.rss/1048576,2)
@@ -707,6 +708,19 @@ def measure(i,v,kind):
             row['codeN']=next(int(k.split(':')[1]) for k in p if k.startswith('loaderCost:'))
         else:
             row['loader']=row['codeN']=None
+        cpu=t['cpu']
+        ensure(len(cpu)>8,'cpu',len(cpu))
+        for stop in ('prefix','entry','apiImports','apiInclude','publish','ready','post','model','reply'):
+            target=row[stop]
+            near=min(cpu,key=lambda z:abs(z[0]-target))
+            row['cpuOffset_'+stop]=near[0]-target
+            row['cpuUser_'+stop]=near[1]
+            row['cpuSys_'+stop]=near[2]
+        sliced=[z for z in cpu if row['prefix']<=z[0]<=row['publish']]
+        row['cpuInterval']=sliced[-1][0]-sliced[0][0]
+        row['cpuUser']=round(sliced[-1][1]-sliced[0][1],3)
+        row['cpuSys']=round(sliced[-1][2]-sliced[0][2],3)
+        row['cpuShare']=round(100*(row['cpuUser']+row['cpuSys'])/row['cpuInterval'],1)
         if not rows:print('FIELDS',json.dumps(list(row)),flush=True)
         rows.append(row)
         print('COLDROW',json.dumps(list(row.values()),separators=(',',':')),flush=True)
@@ -743,114 +757,33 @@ def summarize():
                 print('',kind,v,len(b),*(med(k) for k in ['imports','ready','input','chat','postModel','sendReply','reply']),
                     statistics.median(d),sum(z>0 for z in d),med('market'),med('extras'),'',sep='|',file=out)
 
-assert LANE=='imports'
+import itertools
+print('CALCPU',platform.python_version(),platform.processor(),flush=True)
+try:
+    if PLATFORM=='Windows':
+        name=subprocess.check_output(['powershell.exe','-NoProfile','-Command','(Get-CimInstance Win32_Processor | Select-Object -First 1).Name'],text=True,timeout=20).strip()
+    elif PLATFORM=='Darwin':
+        name=subprocess.check_output(['sysctl','-n','machdep.cpu.brand_string'],text=True,timeout=10).strip()
+    else:name=next(l.split(':',1)[1].strip() for l in Path('/proc/cpuinfo').read_text().splitlines() if l.startswith('model name'))
+    print('PROCESSOR',name[:100])
+except Exception as ex: print('NO_CPU_BRAND',type(ex).__name__)
+def calibrate(tag):
+    # Fixed interpreter work outside the launch. Keep out of benchmark totals.
+    runtimes=[]
+    for i in range(4):
+        before=time.perf_counter_ns()
+        total=sum(((x*17)%509)^x for x in range(1200000))
+        runtimes.append(round((time.perf_counter_ns()-before)/1e6,2))
+    print('INTERPRETER',json.dumps([tag,total,runtimes]),flush=True)
+calibrate('before')
 setup()
 run(0,'TQE','cal')
-for i in range(1,7):
-    for mode in (('now','trace') if i%2 else ('trace','now')):
-        run(i,'TQE',mode)
+perms=list(itertools.permutations(['T','TQ','TQE']))
+if LANE=='cpu2':perms.reverse()
+for i,seq in enumerate(perms,1):
+    for v in seq:run(i,v,'now')
+calibrate('after')
 print('FINAL_ISSUES',json.dumps(errors),flush=True)
 model.shutdown()
 model.server_close()
 assert not errors,errors
-
-from collections import defaultdict
-import zlib,marshal,gc,hashlib,types
-from PyInstaller.archive.readers import CArchiveReader, PKG_ITEM_PYZ
-import PyInstaller
-if PLATFORM=='Windows':
-    backend=APP.parent/'binaries/qwenpaw-backend/qwenpaw-backend.exe'
-elif PLATFORM=='Darwin':
-    backend=APP.parents[1]/'Resources/binaries/qwenpaw-backend/qwenpaw-backend'
-else:
-    listing=subprocess.check_output(['dpkg-query','-L','qwenpaw-desktop'],text=True)
-    backend=next(Path(x) for x in listing.splitlines() if x.endswith('/binaries/qwenpaw-backend/qwenpaw-backend'))
-assert backend.is_file(),backend
-bundle=CArchiveReader(str(backend))
-pyz=bundle.open_embedded_archive(next(k for k,v in bundle.toc.items() if v[-1]==PKG_ITEM_PYZ))
-files=sorted(OUT.glob("trace-*-TQE-imports.tsv"))
-assert len(files)==6
-print('ARCHIVE',json.dumps([PyInstaller.__version__,sys.version,backend.stat().st_size,len(pyz.toc),hashlib.sha256(backend.read_bytes()).hexdigest()]))
-def bucket(name):
-    root=name.split('.')[0]
-    if root=='qwenpaw':
-        for prefix in ('app.routers','app.chats','app.crons','app','providers','agents','config','plugins','backup','security','utils','browser','envs'):
-            if name=='qwenpaw.'+prefix or name.startswith('qwenpaw.'+prefix+'.'):
-                return prefix
-        return 'other-qp'
-    if root in ('mcp','agentscope','openai','apscheduler','starlette','fastapi','httpx','httpcore','pydantic','pydantic_core','reme','uvicorn','typesafe_sdk','requests','cryptography'):
-        return root
-    return 'other'
-def load_table(path):
-    return {k:(int(own),int(total),parent) for k,own,total,parent in (r.split('\t') for r in path.read_text(encoding='utf8').splitlines()[2:])}
-costs=[load_table(path) for path in files]
-all_names=set().union(*costs)
-med=statistics.median
-for i,d in enumerate(costs):
-    groups=defaultdict(lambda:[0,0])
-    for k,v in d.items():
-        groups[bucket(k)][0]+=1
-        groups[bucket(k)][1]+=v[0]
-    print('MODULES',json.dumps([i+1,len(d),sum(x[0] for x in d.values()),groups],separators=(',',':')))
-keep=['qwenpaw.backup._utils.safe_swap','qwenpaw.backup','qwenpaw.app.chats','qwenpaw.app.chats.api','qwenpaw.app.routers','qwenpaw.providers','qwenpaw.providers.provider','agentscope.model','agentscope.tool','openai','mcp','fastapi','pydantic','uvicorn']
-items=[]
-for k in sorted(all_names):
-    obs=[d.get(k,(0,0,None)) for d in costs]
-    own=med([r[0] for r in obs])
-    accum=med([r[1] for r in obs])
-    if own>=2000000 or accum>=20000000 or k in keep:
-        items.append([k,int(own),int(accum),next((r[2] for r in obs if r[2]),''),sum(k in d for d in costs)])
-for j in range(0,len(items),30):print('HOT',json.dumps(items[j:j+30],separators=(',',':')))
-# Replay the packaged modules alone. Do not run their code. File order is
-# sorted by name because the stock timing hook records totals, not order.
-names=sorted(k for k in all_names if k in pyz.toc and pyz.toc[k][0] in (0,1))
-assert len(names)>2200
-entries=[(k,pyz._start_offset+pyz.toc[k][1],pyz.toc[k][2]) for k in names]
-print('COVER',json.dumps([len(entries),sum(x[2] for x in entries),[r['codeN'] for r in rows if r['kind']=='trace']]))
-tick=time.perf_counter_ns
-def replay(mode):
-    gc.collect()
-    gc.disable()
-    fd=None
-    retained=[]
-    times=[0]*5
-    per=defaultdict(lambda:[0]*5)
-    try:
-        start=tick()
-        if mode=='one':fd=open(backend,'rb')
-        for k,offset,length in entries:
-            if mode=='stock':
-                item=pyz.extract(k)
-            else:
-                t0=tick()
-                if fd is None:f=open(backend,'rb')
-                else:f=fd
-                t1=tick()
-                f.seek(offset)
-                data=f.read(length)
-                t2=tick()
-                if fd is None:f.close()
-                t3=tick()
-                raw=zlib.decompress(data)
-                t4=tick()
-                item=marshal.loads(raw)
-                t5=tick()
-                sub=per[bucket(k)]
-                for i,value in enumerate((t1-t0,t2-t1,t3-t2,t4-t3,t5-t4)):
-                    times[i]+=value
-                    sub[i]+=value
-            retained.append(item)
-        if fd is not None:fd.close()
-        duration=tick()-start
-        assert all(isinstance(x,types.CodeType) for x in retained)
-        if mode=='stock':return duration,[],{},[x.co_filename for x in retained]
-        return duration,times,per,[x.co_filename for x in retained]
-    finally:
-        if fd is not None:fd.close()
-        gc.enable()
-_,_,_,expected=replay('stock')
-for i in range(1,9):
-    for mode in (['stock','per','one'] if i%2 else ['one','per','stock']):
-        elapsed,stamps,groups,labels=replay(mode)
-        assert expected==labels
-        print('REPLAY',json.dumps([i,mode,elapsed,stamps,groups],separators=(',',':')),flush=True)
