@@ -1,4 +1,4 @@
-name: "Desktop experiment • first-turn macos 1"
+name: "Desktop experiment • cold path linux 1"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,8 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: macos, os: macos-26-intel, source: 49964126345, lane: immediate}
-          - {id: macos, os: macos-26-intel, source: 49964126345, lane: follow}
+          - {id: linux, os: ubuntu-24.04, source: 49995744331, lane: core}
+          - {id: linux, os: ubuntu-24.04, source: 49995744331, lane: follow}
     env:
       PYTHONUTF8: '1'
       STUDY: ${{ matrix.lane }}
@@ -40,7 +40,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: ${{ matrix.source }}
-          name: snapshot-probe-${{ matrix.id }}
+          name: cold-probe-${{ matrix.id }}
           path: dist
       - name: Verify archive identity
         shell: bash
@@ -131,7 +131,7 @@ jobs:
           }
           Write-Host "Installed at: $tauriExe"
           "PROBE_APP=$tauriExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Measure first visible response, auditing the chosen configuration
+      - name: Measure reply, first market load and API restoration
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
@@ -142,7 +142,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: first-turn-${{ matrix.lane }}-${{ matrix.id }}-${{ github.run_attempt }}
+          name: cold-study-${{ matrix.lane }}-${{ matrix.id }}-${{ github.run_attempt }}
           path: native-results/
           retention-days: 7
           if-no-files-found: warn
