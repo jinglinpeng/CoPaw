@@ -1,4 +1,4 @@
-name: "Desktop experiment • build module observation study"
+name: "Desktop experiment • build parent directory and first-turn study"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -51,6 +51,7 @@ jobs:
           test "$(git hash-object ../src/qwenpaw/plugins/python_backend.py)" = 72ec43caea3b09f652619a580410ae25f7bad894
           python ../benchmark/native_patch.py
           git diff --stat
+          git diff --check
           mkdir -p dist
       - if: runner.os == 'Linux'
         run: |
