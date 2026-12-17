@@ -1,4 +1,4 @@
-name: "Desktop experiment • windows+linux timing from 50082650180 "
+name: "Desktop experiment • macos core+follow+confirm+timing from 50082650180 "
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,8 +15,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50082650180, lane: timing}
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: timing}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: core}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: follow}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: confirm}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: timing}
     env:
       PYTHONUTF8: '1'
       STUDY: ${{ matrix.lane }}
