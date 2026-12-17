@@ -1,4 +1,4 @@
-name: Desktop experiment • follow nested candidates for first match and OpenAPI for reordered routes
+name: Desktop experiment • validate the three production file changes on PR source
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -25,9 +25,9 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          repository: agentscope-ai/QwenPaw
+          repository: jinglinpeng/CoPaw
           path: q
-          ref: f65222a16f2fb5e67b7c99c20ee54d2db9acbe37
+          ref: 60b9b91486d6319481adf348e1bcb2ecd595bc92
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -35,17 +35,16 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           version: '0.13.4'
-      - name: Apply the same instrumented changes used for the packages
+      - name: Apply previous changes without benchmark instrumentation
         working-directory: q
         run: |
-          python -m py_compile ../benchmark/native_runner.py
-          python ../benchmark/native_patch.py
+          git -C .. show HEAD:benchmark/desktop-reference.patch | git apply --index -
+          git -C .. show HEAD:benchmark/market-registration.patch | git apply --index -
           uv pip install --system -e '.[dev,test]'
       - name: Compare route sets, canonical schemas and first match in two fresh interpreters
         working-directory: q
         env:
           QWENPAW_AUTH_ENABLED: 'false'
-          QP_TEST_WINDOW: '1'
           PYTHONHASHSEED: '12'
         run: |
           mkdir traces
@@ -95,6 +94,17 @@ jobs:
           Path(os.environ['QP_TRIAL']+'.json').write_text(encoded(data))
           PY
           QP_TRIAL=T python manifest.py
+          python - <<'PY'
+          import subprocess
+          patch="diff --git a/console/src/tauri/DesktopClient.tsx b/console/src/tauri/DesktopClient.tsx\nindex 5fff397ac76d58fbc15afa675f327886c71a6467..2a0d23ec055a9196e31e82503bc3a53e0027743c 100644\n--- a/console/src/tauri/DesktopClient.tsx\n+++ b/console/src/tauri/DesktopClient.tsx\n@@ -138,6 +138,9 @@ function DesktopContent({\n     const frame = requestAnimationFrame(() => {\n       preload = requestAnimationFrame(() => {\n         void loadConsole().catch(() => undefined);\n+        // Load the initial route while the host starts. ChatRouteGate still\n+        // controls when the page mounts and resolves the selected session.\n+        void import(\"../pages/Chat/index\").catch(() => undefined);\n       });\n     });\n     return () => {\ndiff --git a/src/qwenpaw/app/_app.py b/src/qwenpaw/app/_app.py\n--- a/src/qwenpaw/app/_app.py\n+++ b/src/qwenpaw/app/_app.py\n@@ -1079,6 +1079,11 @@ def get_doctor_runtime():\n app.include_router(runtime_router)\n \n \n+# The chat composer requests these on mount. Match them before FastAPI\n+# prepares the remaining API routers on their first visit.\n+app.include_router(tool_calls_router, prefix=\"/api\")\n+app.include_router(coding_mode_router, prefix=\"/api\")\n+app.include_router(loops_router, prefix=\"/api\")\n app.include_router(api_router, prefix=\"/api\")\n app.include_router(platform_callback_router)\n app.include_router(platform_runtime_router)\n@@ -1103,20 +1108,12 @@ app.include_router(browser_chrome_ws_router, prefix=\"/api\")\n app.include_router(browser_chrome_status_router, prefix=\"/api\")\n register_builtin_control_links()\n \n-app.include_router(tool_calls_router, prefix=\"/api\")\n-\n # Approval router: /api/approval/approve, /api/approval/deny, etc.\n app.include_router(approval_router, prefix=\"/api\")\n \n-# Coding Mode router: /api/coding-mode\n-app.include_router(coding_mode_router, prefix=\"/api\")\n-\n # Advisor Mode router: /api/advisor-mode\n app.include_router(advisor_mode_router, prefix=\"/api\")\n \n-# Loops router: /api/loops\n-app.include_router(loops_router, prefix=\"/api\")\n-\n # Agent-scoped router: /api/agents/{agentId}/chats, etc.\n agent_scoped_router = create_agent_scoped_router()\n app.include_router(agent_scoped_router, prefix=\"/api\")\ndiff --git a/src/qwenpaw/app/routers/__init__.py b/src/qwenpaw/app/routers/__init__.py\nindex 88e4ae6bb6d8d9b009a63d39a4d0fe226d8def2c..38e0e0aecc01a16c05ec6fea8d5f709c6ed6eee1 100644\n--- a/src/qwenpaw/app/routers/__init__.py\n+++ b/src/qwenpaw/app/routers/__init__.py\n@@ -44,46 +44,49 @@ from .terminal import router as terminal_router\n from .remote_access import router as remote_access_router\n \n router = APIRouter()\n+\n+# FastAPI prepares included routers as it reaches them during matching.\n+# Keep the Console's initial requests together, starting with authentication.\n+router.include_router(auth_router)\n+router.include_router(config_router)\n+router.include_router(settings_router)\n+router.include_router(agents_router)\n+router.include_router(console_router)\n+router.include_router(runner_router)\n+router.include_router(avatars_router)\n+router.include_router(remote_access_router)\n+router.include_router(frontend_plugin_router)\n+router.include_router(workspace_router)\n+router.include_router(project_directory_router)\n+router.include_router(skills_router)\n+router.include_router(providers_router)\n+\n router.include_router(community_router)\n router.include_router(community_connection_router)\n router.include_router(community_report_router)\n router.include_router(chatgpt_router)\n-\n-router.include_router(agents_router)\n-router.include_router(config_router)\n-router.include_router(console_router)\n router.include_router(fork_router)\n router.include_router(cron_router)\n router.include_router(mcp_oauth_router)\n router.include_router(mcp_router)\n router.include_router(mcp_plugin_router)\n router.include_router(messages_router)\n-router.include_router(providers_router)\n-router.include_router(runner_router)\n router.include_router(market_router)\n-router.include_router(skills_router)\n router.include_router(skills_stream_router)\n router.include_router(tools_router)\n-router.include_router(workspace_router)\n router.include_router(envs_router)\n router.include_router(token_usage_router)\n-router.include_router(avatars_router)\n router.include_router(agent_stats_router)\n-router.include_router(auth_router)\n router.include_router(files_router)\n-router.include_router(settings_router)\n router.include_router(plugins_router)\n-router.include_router(frontend_plugin_router)\n router.include_router(backup_router)\n router.include_router(git_router)\n-router.include_router(project_directory_router)\n router.include_router(access_control_router)\n router.include_router(mail_access_control_router)\n router.include_router(provider_oauth_router)\n router.include_router(pawapps_router)\n router.include_router(checkpoints_router)\n router.include_router(terminal_router)\n-router.include_router(remote_access_router)\n \n \n def create_agent_scoped_router() -> APIRouter:\n"
+          subprocess.run(['git','apply','--index','-'],input=patch.encode(),check=True)
+          paths=["src/qwenpaw/app/_app.py","src/qwenpaw/app/routers/__init__.py","console/src/tauri/DesktopClient.tsx","src/qwenpaw/plugins/dependency_context.py","src/qwenpaw/plugins/loader.py","src/qwenpaw/plugins/python_backend.py","src/qwenpaw/tauri/entry.py","src/qwenpaw/app/mcp_plugin_upgrade.py","src/qwenpaw/app/routers/market.py","src/qwenpaw/app/routers/skills.py"]
+          for p,expected in zip(paths,["c304e97a317f5e0313b25aa7e7bcd26adf739efb","38e0e0aecc01a16c05ec6fea8d5f709c6ed6eee1","2a0d23ec055a9196e31e82503bc3a53e0027743c","0ead2be578a69c8dc4a7ccbf51e8737b92d0df41","15a5e4373f73e3114316e04a259fbb7b7c5e8bf6","bb36d79044a31d4148e9cf0fba81c8cdb9207c7c","37926338509a003353e04c1c34f8778ea8101df8","781d71d9e2037d6045e80787070eb27fb661d401","3963400f1857122c36c3183d49872ab56487cc4d","cac0ac143eb5ac2adfc6888076be3d35e98a6b77"]):
+              actual=subprocess.check_output(['git','rev-parse',':'+p],text=True).strip()
+              print('SOURCE',p,actual)
+              assert actual==expected,(p,actual,expected)
+          PY
+          git diff --cached --check
           QP_TRIAL=TQ python manifest.py
           python - <<'PY'
           import json
@@ -106,3 +116,26 @@ jobs:
                       print([(p,v,b[k].get(p)) for p,v in a[k].items() if v!=b[k].get(p)][:12])
           assert a==b
           PY
+      - name: Verify desktop startup and HTTP routes
+        working-directory: q
+        run: |
+          python -m pytest -q tests/unit/tauri/test_entry.py tests/unit/app/test_startup_imports.py tests/unit/app/test_console_static_security.py tests/unit/app/routers/test_healthz.py tests/unit/app/test_multi_agent_manager_startup.py tests/unit/app/routers/test_console_chat_task.py tests/unit/app/routers/test_agents_router.py --tb=short
+          python -m pytest -q tests/integration/test_healthz_router.py --tb=short
+      - if: runner.os == 'Linux'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: q/.nvmrc
+          cache: npm
+          cache-dependency-path: q/console/package-lock.json
+      - name: Check formatting, desktop types and chat mounting
+        if: runner.os == 'Linux'
+        working-directory: q
+        run: |
+          python -m black --check src/qwenpaw/app/{_app.py,routers/__init__.py}
+          python -m flake8 src/qwenpaw/app/{_app.py,routers/__init__.py}
+          cd console
+          npm ci --no-audit --no-fund
+          npx prettier --check src/tauri/DesktopClient.tsx
+          npx eslint src/tauri/DesktopClient.tsx
+          npm run test:run -- src/App.runtime.test.tsx src/pages/Chat/ChatRouteGate.test.tsx src/pages/Chat/chatRoutePrefetch.test.ts
+          NODE_OPTIONS=--max-old-space-size=6144 npx tsc -b
