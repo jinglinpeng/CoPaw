@@ -20,8 +20,8 @@ jobs:
           - {id: macos, os: macos-26-intel, source: 49878866774}
     env:
       PYTHONUTF8: '1'
-      PAIRS: '8'
-      ATTEMPT: '27'
+      PAIRS: '6'
+      ATTEMPT: '28'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -133,18 +133,18 @@ jobs:
           }
           Write-Host "Installed at: $tauriExe"
           "PROBE_APP=$tauriExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Keep four Hubs and compare discovery before and after workspace initialization
+      - name: Exercise first-turn skill lookup, filters, and preload across startup orders
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
-            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py hubs
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py skill-check
           else
-            python -u benchmark/native_runner.py hubs
+            python -u benchmark/native_runner.py skill-check
           fi
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: phase-two-${{ matrix.id }}-${{ github.run_attempt }}
+          name: skill-check-${{ matrix.id }}-${{ github.run_attempt }}
           path: native-results/
           retention-days: 7
           if-no-files-found: warn
