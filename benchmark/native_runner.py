@@ -33,6 +33,38 @@ APP = Path(os.environ["PROBE_APP"]).resolve()
 assert APP.is_file(), APP
 JS = Path('benchmark/native_window.js').read_text(encoding='utf-8')
 JS=JS.replace('},45000);','},78000);')
+JS=JS.replace('  const t = {document:',r'''  // CI-only replay of the packaged preload callback. Never load a different
+  // module URL. loadConsole() is memoized, so the second call only kicks Chat.
+  if (cfg.schedule) {
+    window.__qpEarly = false;
+    const frame = window.requestAnimationFrame.bind(window);
+    const mark = performance.mark.bind(performance);
+    let preload, started=false, fired=false;
+    window.requestAnimationFrame = function(cb) {
+      if (!started && String(cb).includes('qp:consoleBegin')) preload = cb;
+      return frame(cb);
+    };
+    const fire = () => {
+      if (fired || !preload) return;
+      fired = true;
+      window.__qpEarly = true;
+      mark("qp:replay");
+      preload(performance.now());
+    };
+    performance.mark = function(label, ...args) {
+      if (label==="qp:consoleBegin" && !started) {
+        started=true;
+        window.requestAnimationFrame=frame;
+        if(cfg.schedule==="L") setTimeout(fire,750);
+      }
+      if (fired && (label==="qp:consoleBegin" || label==="qp:consoleLoaded")) return;
+      const result = mark(label, ...args);
+      if ((label==="qp:consoleLoaded" && cfg.schedule==="J") ||
+          (label==="qp:ready" && cfg.schedule==="Y")) queueMicrotask(fire);
+      return result;
+    };
+  }
+  const t = {document:''')
 FIX = ROOT / 'saved'
 TRACE = ROOT / 'trace'
 TRACE.mkdir(exist_ok=True)
@@ -347,6 +379,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
          'input':'.qwenpaw-sender [role="textbox"][contenteditable="true"], textarea.qwenpaw-sender-input',
          'button':'button.qwenpaw-sender-actions-btn.qwenpaw-btn-primary'}
     cfg['overlap']=ENV.get('QP_OVERLAP')=='1'
+    cfg['schedule']=next((x for x in 'JLY' if x in ENV.get('QP_TRIAL','')),'')
     cfg['pause']=1000 if mode=='pause' else 0
     model.sink='/probe-'+secrets.token_hex(16)
     model.active=label
@@ -658,6 +691,11 @@ def measure(i,v,kind):
         row['maxPause']=round(max((us for s,us,g in pauses if s<t['reply']),default=0),2)
         for name,a,b in [('imports',0,p['publish']),('pre',p['publish'],t['post']),('model',t['post'],t['model']),('display',t['model'],t['reply']),('after',t['reply'],t['probeEnd'])]:
             row['pause_'+name]=round(sum(max(0,min(b,s+dt)-max(s,a)) for s,dt,g in pauses),2)
+        if any(c in v for c in 'JLY'):
+            ensure('replay' in t and abs(t['early']-t['replay'])<100,'replay')
+            anchor='ready' if 'Y' in v else 'consoleLoaded' if 'J' in v else 'consoleBegin'
+            delta=t['early']-t[anchor]
+            ensure((delta>=735 if 'L' in v else abs(delta)<120),'preload time',delta)
         row['longs']=len(sample['longtasks'])
         if kind=='profile':
             print("IMPORTCOST",json.dumps({k.rsplit(':',2)[0]:list(map(int,k.split(':')[-2:])) for k in p if k.startswith(('profile-','loaderCost:'))}),flush=True)
@@ -699,7 +737,17 @@ def summarize():
 
 setup()
 run(0,'T','cal')
-if LANE=='core':
+if LANE=='timing':
+    for arm in ['TQEJ','TQEY','TQEL']:run(0,arm,'cal')
+    design(['T','TQE','TQEJ','TQEL','TQEY','TNQE'],'now',6)
+    design(['T','TQE','TQEJ','TQEL'],'typed',4)
+    summarize()
+    print('FINAL_ISSUES',json.dumps(errors),flush=True)
+    model.shutdown()
+    model.server_close()
+    assert not errors,errors
+    sys.exit(0)
+elif LANE=='core':
     combo='TCQE'
     run(0,combo,'cal')
     design(['T','TE','TQ','TQE','TC','TCE','TCQ',combo],'now',8)
