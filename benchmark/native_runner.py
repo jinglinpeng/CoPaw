@@ -283,6 +283,50 @@ def memory_for_host(start,peak):
             return samples,final
     return [],{}
 
+
+def early_market(key, start):
+    # Only test the explicitly configured local host, with a mismatched
+    # domain so the registered provider refuses the URL before any download.
+    deadline=time.monotonic()+65
+    while time.monotonic()<deadline:
+        try:
+            origin=base()
+            break
+        except (OSError, ValueError, KeyError): time.sleep(.025)
+    else: raise RuntimeError("runtime not published")
+    body=dict(bundle_url='https://example.invalid/skill',provider_key='qwenpaw')
+    method,path,payload={
+        'providers':('GET','/api/market/providers',None),
+        'search':('POST','/api/market/search',dict(query='probe',provider_pages={'qp-cold-invalid':1,'qwenpaw':1})),
+        'install':('POST','/api/agents/default/skills/hub/install/start',body),
+        'pool':('POST','/api/skills/pool/import',body),
+    }[key]
+    with httpx.Client(base_url=origin,trust_env=False,timeout=60) as client:
+        while True:
+            try:
+                sent=ms()-start
+                r=client.request(method,path,json=payload)
+                end=ms()-start
+                break
+            except httpx.ConnectError:
+                if time.monotonic()>=deadline: raise
+                time.sleep(.04)
+        valid=False
+        if key=='providers':
+            valid=r.status_code==200 and sorted(row['key'] for row in r.json())==['aliyun','clawhub','modelscope','qwenpaw']
+        if key=='search':
+            valid=r.status_code==400 and 'qp-cold-invalid' in r.text and 'qwenpaw' not in r.text
+        expected="URL does not belong to Hub 'qwenpaw'"
+        if key=='pool':
+            valid=r.status_code==400 and expected in r.text
+        if key=='install' and r.status_code==200:
+            for _ in range(100):
+                result=client.get('/api/agents/default/skills/hub/install/status/'+r.json()['task_id']).json()
+                if result['status'] not in ('pending','importing'): break
+                time.sleep(.04)
+            valid=result['status']=='failed' and expected in str(result.get('error',''))
+        return dict(key=key,sent=sent,end=end,status=r.status_code,valid=valid)
+
 supervisor = None
 
 def window(label, variant, mode, *, prime=False, profile=False, history=None, double=False, delay=0):
@@ -317,6 +361,10 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
     with (ROOT/'driver.log').open('w',encoding='utf-8') as logfile:
         start=ms()
         proc=subprocess.Popen([str(APP)],cwd=APP.parent,env=env,stdout=logfile,stderr=logfile)
+        if label.startswith("race-"):
+            from concurrent.futures import ThreadPoolExecutor
+            executor=ThreadPoolExecutor(4)
+            probes=[executor.submit(early_market,key,start) for key in ('providers','search','install','pool')]
         if not previous:
             threading.Thread(target=capacity,args=(sampler,peak,start),daemon=True).start()
         try:
@@ -398,6 +446,9 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                     t['routeCheck']=0
                     t.setdefault('probeEnd',ms()-start)
                 t['afterProbes']=ms()-start
+            if label.startswith("race-"):
+                t["race"]=[f.result(timeout=80) for f in probes]
+                executor.shutdown()
             sampler.set()
             peak,post_usage=memory_for_host(start,peak)
             t.update(post_usage)
@@ -574,6 +625,16 @@ def measure(i,v,kind):
         for name in ('published channelBegin channelWorker channelEnd loaderBegin loaderDone preparePlugins warm warmWorker warmEnd warmed zone zoneWorker zoneEnd zoned postConsole workspace leaseDone recorderReady queryRequest life restored migrationRead legacy defaultSetup poolMigrate qaSetup importRecovery providerBegin servicesBegin servicesReady factory backupBegin browserBegin fastEnd contextBegin dispatch dispatched preBuild builder built preExec exec activity inference skillLoad skillPreload buildImports thinking skillsStart skillsInit skillsResolved governor governed modelBuild modelBuilt scroll toolkit sysPrompt middleware agentNew agentDone checkpoint checkpointOpen gate gateDone').split():
             row['at_'+name]=p.get(name)
         row['at_lease']=p.get('lease')
+        for key in ["bfStart","bfTool","bfCmd","bfSpecs","bfHooks","bfTracing","bfPrompt","bfModes","bfEnd","dbLook","dbTarget","dbStage","dbCreate","dbId","dbClose","dbMove","dbCommit","dbOpen","dbRecover","dbActive","sqlCreate","sqlSchema","sqlDone","sqlWal","ckGit","ckFs","ckConfig","ckBegin","ckEnd","ckRepo","ckPolicy","ckService","govLoad","govSave","govProbe","govDone"]:
+            row['at_'+key]=p.get(key)
+        by_router={}
+        for key, stamp in p.items():
+            if key.startswith('routerGroup:') and stamp<t['reply']:
+                _,name,us,ns=key.split(':')
+                group='auth' if stamp<t.get("authHeaders",0) else 'later'
+                by_router.setdefault(group,{}).setdefault(name,0)
+                by_router[group][name]+=int(us)
+        if by_router:print('ROUTECOST',label,json.dumps(by_router,separators=(',',':')),flush=True)
         if kind=='cal':
             print("QUICK",label,json.dumps({k:row[k] for k in ['pubBG','rtTotal','gc_publish','frozen','nMem','memReply','memAfter','channelWork','ckpt','buildTotal','reply']}),flush=True)
         if not rows:print('FIELDS',json.dumps(list(row)),flush=True)
@@ -599,7 +660,7 @@ def design(arms,kind,n):
 def summarize():
     with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
         print('###',PLATFORM,LANE,'paired medians in ms',file=out)
-        print('A baseline, R defer optional routes, T hubs phase two, H hubs on market demand or 20s, E preload Chat, G pause automatic GC to publication, F pause and freeze at publication. All re-enable at publication. Local mock model.',file=out)
+        print('A registers hubs before workspace startup, T registers them in phase two. Both use the same local mock model and startup settings.',file=out)
         print('|kind|arm|n|import|ready|input|create|POST to model|click to reply|launch to reply|paired saving|wins|first market|first optional API|',file=out)
         print('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',file=out)
         for kind in ['now','typed']:
@@ -614,24 +675,11 @@ def summarize():
 
 setup()
 run(0,'A','cal')
-if LANE=='core':
-    run(0,'TE','cal')
-    run(0,'RHE','cal')
-    design(['A','E','T','TE','H','HE','RTE','RHE'],'now',8)
-    design(['A','T','TE','HE'],'typed',4)
-    run(0,'TE','profile')
-elif LANE=='follow':
-    run(0,'TEG','cal')
-    run(0,'RHEF','cal')
-    design(['A','G','F','TE','TEG','TEF','RHE','RHEF'],'now',8)
-    design(['A','E','RHE','RHEF'],'typed',4)
-    run(0,'TEF','verify')
-    PHASE='skill-check'
-elif LANE=='repeat':
-    run(0,'RHEF','cal')
-    design(['A','T','H','TF','HF','RHEF'],'now',6)
-else:
-    raise ValueError(LANE)
+run(0,'T','cal')
+design(['A','T'],'now',12)
+design(['T','A'],'typed',6)
+PHASE='skill-check'
+
 summarize()
 print('ISSUES',json.dumps(errors),flush=True)
 
@@ -703,13 +751,32 @@ if PHASE=='skill-check':
             with (OUT/'skill-check.jsonl').open('a',encoding='utf8') as f:print(json.dumps(out),file=f)
         finally:
             if RUNTIME.exists():stop()
-    group=['A','TE','HE','RHEF']
+    group=['A','T']
     for i in range(1,3):
         for v in (group if i==1 else reversed(group)):
             try:trial(i,v,0 if i==1 else 30)
             except CollidedMark:
                 print('REPEAT_COLLISION',i,v,'skill-check')
                 trial(i,v,0 if i==1 else 30)
+PHASE='race'
+PROMPT='Hi DesktopPing'
+for i,v in enumerate(['T','A','A','T']):
+    label=f'race-{i}-{v}'
+    restore()
+    try:
+        try:
+            t,_=window(label,configure(v),'gate')
+        except CollidedMark:
+            print('REPEAT_COLLISION',label,'race')
+            if RUNTIME.exists():stop()
+            restore()
+            t,_=window(label,configure(v),'gate')
+        p=read_last()['python']
+        print('GATECHECK',json.dumps(dict(label=label,checks=t['race'],ready=p['agentsReady'],market=p['marketReady'],reply=t['reply'])),flush=True)
+        if not all(x['valid'] and x['end']>=p['marketReady']-5 for x in t['race']): problem(label,'race',t['race'])
+    finally:
+        if RUNTIME.exists():stop()
+print('FINAL_ISSUES',json.dumps(errors),flush=True)
 model.shutdown()
 model.server_close()
 assert not errors,errors
