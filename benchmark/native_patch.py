@@ -591,3 +591,194 @@ change(lib,'    startup_diagnostics::record("Create main window", "label=main");
 change(lib,'    startup_diagnostics::record("Initialize installation coordination", "started");','''    if !parallel {
     startup_diagnostics::record("Initialize installation coordination", "started");''')
 change(lib,'    backend::setup(app)?;\n    startup_diagnostics::record("Initialize system tray"', '    backend::setup(app)?;\n    }\n    startup_diagnostics::record("Initialize system tray"')
+
+# Stage study, enabled only by the isolated Actions driver.
+# Buffer fine-grained timing until the post-reply API probe.
+change(probe,'def restore_gc():',r'''
+_samples = {}
+_gc_us = [0, 0, 0]
+_ticks = {}
+_gc_was_on = gc.isenabled()
+def _monitor(phase, info):
+    i = info["generation"]
+    t = time.perf_counter_ns()
+    if phase == "start":
+        _ticks[i] = t
+    elif i in _ticks:
+        _gc_us[i] += (t - _ticks.pop(i)) // 1000
+
+def point(key):
+    if trial and key not in _samples:
+        _samples[key] = time.time_ns() // 1000000
+
+def snap_gc(key):
+    if trial:
+        point("cost:" + key + ":" + ":".join(map(str, _gc_us)))
+        point("frozen:" + key + ":" + str(gc.get_freeze_count()))
+
+if trial:
+    gc.callbacks.append(_monitor)
+    if "G" in trial or "F" in trial:
+        gc.disable()
+        point("disabledGC")
+
+def send_points():
+    if not trial or "reportSent" in _samples:
+        return
+    snap_gc("query")
+    point("reportSent")
+    with open(os.path.join(_root, "python-%d.tsv" % os.getpid()),"a",encoding="utf-8") as out:
+        for key, stamp in list(_samples.items()):
+            out.write(f"{stamp}\t{key}\n")
+
+def watch_routes():
+    if not trial:
+        return
+    import fastapi.routing as fr
+    included = getattr(fr, "_IncludedRouter", None)
+    if not included or not hasattr(included,"effective_candidates"):
+        return
+    previous = included.effective_candidates
+    def measured(router):
+        version = getattr(router, "_effective_candidates_version", None)
+        if version is not None:
+            return previous(router)
+        ns = time.perf_counter_ns()
+        at = time.time_ns() // 1000000
+        result = previous(router)
+        if "reportSent" not in _samples:
+            us = (time.perf_counter_ns()-ns)//1000
+            _samples[f"routing:{us}:{len(result)}:{ns}"] = at
+        return result
+    included.effective_candidates = measured
+    point("routesWatched")
+
+def work(key, fn):
+    point(key + "Worker")
+    try:
+        return fn()
+    finally:
+        point(key + "End")
+def restore_gc():''')
+change(probe,'        gc.set_threshold(*_old)','''        snap_gc("publish")
+        if "F" in trial:
+            gc.freeze()
+        gc.set_threshold(*_old)
+        if _gc_was_on and not gc.isenabled():
+            gc.enable()
+        if gc.isenabled() == _gc_was_on:
+            point("gcStateOK")
+        snap_gc("resumed")''')
+change(entry,'        instance.publish(port)','''        probe.watch_routes()
+        instance.publish(port)
+        probe.point("published")''')
+change(app,'                    resolve_default_channel_runtime,\n                )','''                    _qp.work, "channel", resolve_default_channel_runtime,
+                )''')
+change(app,'await asyncio.to_thread(_warm_descriptor_caches)','await asyncio.to_thread(_qp.work, "warm", _warm_descriptor_caches)')
+change(app,'await asyncio.to_thread(_process_local_tz)','await asyncio.to_thread(_qp.work, "zone", _process_local_tz)')
+change(app,'            from .server_context import dependency_restart','''            _qp.point("loaderDone")
+            from .server_context import dependency_restart''')
+market='src/qwenpaw/app/routers/market.py'
+change(market,'    needed = getattr(request.app.state, "need_hubs", None)','''    from qwenpaw import _qp_trace
+    _qp_trace.point("queryRequest")
+    _qp_trace.snap_gc("beforeQuery")
+    needed = getattr(request.app.state, "need_hubs", None)''')
+change(market,'    if getattr(request.app.state, "market_startup_failed", False):','''    _qp_trace.send_points()
+    if getattr(request.app.state, "market_startup_failed", False):''')
+# Both direct install paths must obey the market gate even if the caller
+# never opened the marketplace. Preserve the original behavior in baseline.
+skills='src/qwenpaw/app/routers/skills.py'
+change(skills,'    workspace_dir = await _request_workspace_dir(request)\n    task = HubInstallTask(','''    from qwenpaw import _qp_trace
+    if _qp_trace.later:
+        from .market import _wait_for_market_ready
+        await _wait_for_market_ready(request)
+    workspace_dir = await _request_workspace_dir(request)
+    task = HubInstallTask(''')
+change(skills,'async def import_skill_pool_from_hub(\n    body: HubInstallRequest,\n) -> dict[str, Any]:\n    try:', '''async def import_skill_pool_from_hub(
+    body: HubInstallRequest,
+    request: Request,
+) -> dict[str, Any]:
+    from qwenpaw import _qp_trace
+    if _qp_trace.later:
+        from .market import _wait_for_market_ready
+        await _wait_for_market_ready(request)
+    try:''')
+change(router,'    _qp_trace.mark("postConsole")','''    _qp_trace.snap_gc("post")
+    _qp_trace.mark("postConsole")''')
+change(workspace,'            await recorder.start()\n            if (','''            await recorder.start()
+            from qwenpaw import _qp_trace as _timer
+            _timer.point("recorderReady")
+            if (''')
+
+# Each pair names a line from the pinned checkout. Only keep the first turn.
+def stamp(path, points):
+    path = Path("src/qwenpaw") / path
+    src = path.read_text(encoding="utf-8")
+    for key, anchor in points:
+        assert src.count(anchor) == 1, (key,anchor,src.count(anchor))
+        base, line, _ = anchor.rsplit("\n",2)
+        spaces = line[:len(line)-len(line.lstrip())]
+        insert = spaces+"from qwenpaw import _qp_trace as _stage_clock\n"+spaces+f'_stage_clock.point("{key}")\n'
+        src = src.replace(anchor,base+"\n"+insert+line+"\n",1)
+    ast.parse(src)
+    path.write_text(src,encoding="utf-8")
+stamp("app/_app.py",[
+    ("life","\n    startup_start_time = time.time()\n"),
+    ("restored","\n    from .mcp_plugin_upgrade import read_startup_migration\n"),
+    ("migrationRead","\n    auto_register_from_env()\n"),
+    ("legacy","\n    migrate_legacy_workspace_to_default_agent()\n"),
+    ("defaultSetup","\n    ensure_default_agent_exists()\n"),
+    ("poolMigrate","\n    migrate_legacy_skills_to_skill_pool()\n"),
+    ("qaSetup","\n    ensure_qa_agent_exists()\n"),
+    ("importRecovery","\n    from ..config.utils import get_agent_dirs\n"),
+    ("providerBegin","\n    provider_manager = await asyncio.to_thread(ProviderManager.get_instance)\n"),
+    ("servicesBegin","\n    app_services = None\n"),
+    ("servicesReady","\n        workspace_registry = WorkspaceRegistry(\n"),
+    ("factory","\n        factory_kwargs = WorkspaceBootstrapFactory.build_bootstrap_kwargs(\n"),
+    ("backupBegin","\n    backup_manager = BackupManager()\n"),
+    ("browserBegin","\n    app.state.startup_ready = asyncio.Event()\n"),
+    ("fastEnd","\n    fast_elapsed = time.time() - startup_start_time\n"),
+])
+stamp("runtime/runtime.py",[
+    ("contextBegin","\n        ctx = self._build_context(request)\n"),
+    ("dispatch","\n            r = await hooks.run(Phase.PRE_DISPATCH, ctx)\n"),
+    ("dispatched","\n                r = await hooks.run(Phase.POST_DISPATCH, ctx)\n"),
+    ("preBuild","\n                r = await hooks.run(Phase.PRE_AGENT_BUILD, ctx)\n"),
+    ("builder","\n                builder = AgentBuilder(\n"),
+    ("built","\n                await self._start_modes(ctx)\n"),
+    ("preExec","\n                r = await hooks.run(Phase.PRE_EXECUTE, ctx)\n"),
+    ("exec","\n                self._apply_context_injections(ctx)\n"),
+    ("activity","\n                await record_agent_activity()\n"),
+    ("inference","\n                exhausted = object()\n"),
+])
+stamp("runtime/builder.py",[
+    ("skillLoad","\n        skills = await run_sync_io(\n"),
+    ("skillPreload","\n        preload_skill_names = await run_sync_io(\n"),
+    ("buildImports","\n        from agentscope.agent import ReActConfig\n"),
+    ("thinking","\n        agent_config = await apply_session_thinking(ctx, agent_config)\n"),
+    ("skillsStart","\n            )\n\n        workspace_dir = getattr(ctx, \"workspace_dir\", None)\n"),
+    ("skillsInit","\n        channel_name = request_context.get(\"channel\", \"console\")\n"),
+    ("skillsResolved","\n        subagent_skills = request_context.get(\"subagent_skills\")\n"),
+    ("governor","\n        governor = await run_sync_io(\n"),
+    ("governed","\n        # wrap tools with PolicyGuardedTool.\n        local_ws = self._get_local_workspace(ctx) if ctx else None\n"),
+    ("modelBuild","\n        model, _formatter = await run_sync_io(\n"),
+    ("modelBuilt","\n        resolved_slot = _resolved_model_slot(model)\n"),
+    ("scroll","\n        scroll = await self._build_scroll_components(\n"),
+    ("toolkit","\n        memory_manager = self._get_memory_manager(ctx)\n"),
+    ("sysPrompt","\n        sys_prompt = await run_sync_io(\n"),
+    ("middleware","\n        middlewares = self._build_middlewares(\n"),
+    ("agentNew","\n        agent = QwenPawAgent(\n"),
+    ("agentDone","\n        return agent\n"),
+])
+stamp("checkpoints/hooks.py",[
+    ("checkpoint","\n                engine = await RUNTIME.get_for_workspace_async(ctx.workspace)\n"),
+    ("checkpointOpen","\n                task = asyncio.current_task()\n"),
+    ("gate","\n                    await engine.query_gate.wait()\n"),
+    ("gateDone","\n            logger.exception(\"Checkpoint query gate failed\")\n        return HookResult()\n"),
+])
+change(app, '            await asyncio.to_thread(_qp.work, "warm", _warm_descriptor_caches)', '''            _qp.point("warm")
+            await asyncio.to_thread(_qp.work, "warm", _warm_descriptor_caches)
+            _qp.point("warmed")''')
+change(app, '        await asyncio.to_thread(_qp.work, "zone", _process_local_tz)', '''        _qp.point("zone")
+        await asyncio.to_thread(_qp.work, "zone", _process_local_tz)
+        _qp.point("zoned")''')
