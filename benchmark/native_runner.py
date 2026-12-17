@@ -627,6 +627,9 @@ elif LANE=='follow':
     design(['A','E','RHE','RHEF'],'typed',4)
     run(0,'TEF','verify')
     PHASE='skill-check'
+elif LANE=='repeat':
+    run(0,'RHEF','cal')
+    design(['A','T','H','TF','HF','RHEF'],'now',6)
 else:
     raise ValueError(LANE)
 summarize()
