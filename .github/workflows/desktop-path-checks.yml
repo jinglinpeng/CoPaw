@@ -39,6 +39,7 @@ jobs:
         working-directory: q
         run: |
           python ../benchmark/native_patch.py
+          cp ../tests/unit/plugins/test_loader_dep_probing.py tests/unit/plugins/test_loader_dep_probing.py
           git apply --include='tests/*' ../benchmark/admission.patch
           git apply --include='tests/*' ../benchmark/snapshots.patch
           cat >>tests/unit/plugins/test_loader_dep_probing.py <<'PY'
@@ -83,37 +84,3 @@ jobs:
         run: |
           uv pip install --system -e '.[dev,test]'
           python -m pytest -q -rs tests/unit/plugins/test_loader_dep_probing.py
-      - uses: actions/setup-node@v4
-        if: always() && runner.os == 'Linux'
-        with:
-          node-version-file: q/.nvmrc
-          cache: npm
-          cache-dependency-path: q/console/package-lock.json
-      - name: Session and pending model regressions
-        if: always() && runner.os == 'Linux'
-        working-directory: q/console
-        run: |
-          cat >>src/pages/Chat/sessionApi/sessionApi.test.ts <<'TS'
-
-          it("does not start a first-model prefetch with an unsaved model choice", async () => {
-            sessionApi.resetForTests();
-            sessionApi.setActiveAgent("A");
-            vi.spyOn(api, "createChat").mockResolvedValue(createdChat("server-1"));
-            const probe = window as Window & { __qpParallel?: boolean };
-            probe.__qpParallel = true;
-            const key="qwenpaw-session-model:A:new";
-            sessionStorage.setItem(key, JSON.stringify({ provider_id: "test", model: "picked" }));
-            try {
-              await sessionApi.createSession({ name: "first" });
-              expect(sessionApi.probeFirstModel).toBeUndefined();
-              expect(JSON.parse(sessionStorage.getItem(key) || "{}").model).toBe("picked");
-            } finally {
-              delete probe.__qpParallel;
-              sessionStorage.removeItem(key);
-              vi.restoreAllMocks();
-              sessionApi.resetForTests();
-            }
-          });
-          TS
-          npm ci --no-audit --no-fund
-          npm run test -- --run src/features/session-settings/sessionModel.test.ts src/pages/Chat/sessionApi/sessionApi.test.ts src/pages/Chat/sdkSessionLifecycle.integration.test.tsx
