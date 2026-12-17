@@ -1,4 +1,4 @@
-name: Desktop experiment • measure optional imports through agent and market readiness
+name: Desktop experiment • verify optional modules through two console replies and first use
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -124,14 +124,39 @@ jobs:
                       await asyncio.wait_for(app.state.market_ready.wait(),60)
                       assert not app.state.market_startup_failed
                       mark('market')
-                      now=time.perf_counter()
-                      import aiohttp
-                      out['aioCost']=round(1000*(time.perf_counter()-now),2)
-                      now=time.perf_counter()
-                      from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy, TypeSafeError
-                      out['sdkCost']=round(1000*(time.perf_counter()-now),2)
-                      mark('after')
-                      print('LAZYTIME',json.dumps(out),flush=True)
+                      import threading
+                      from http.server import ThreadingHTTPServer
+                      from tests.integration.helpers import MockLLMHandler,register_mock_provider
+                      class Requests:
+                          def __init__(self):self.req=[]
+                          def api_request(self,*a,**kw):self.req.append((a,kw))
+                      mock=ThreadingHTTPServer(('127.0.0.1',0),MockLLMHandler)
+                      mock.response_text='verifiedFirstChatResponse32965'
+                      threading.Thread(target=mock.serve_forever,daemon=True).start()
+                      collector=Requests()
+                      register_mock_provider(collector,f'http://127.0.0.1:{mock.server_port}/v1')
+                      for args,opts in collector.req:
+                          res=await client.request(*args,**opts)
+                          assert res.is_success,(args,res.status_code,res.text[:240])
+                      mark('provider')
+                      for n in range(1,3):
+                          body={'channel':'console','user_id':'integ-cost','session_id':'console:integ-cost','input':[{'role':'user','type':'message','content':[{'type':'text','text':'hello'}]}]}
+                          res=await client.post('/api/console/chat',json=body,timeout=30)
+                          mark('reply'+str(n))
+                          out['messages'+str(n)]=getattr(mock,'request_count',0)
+                          assert res.status_code==200 and mock.response_text in res.text,(res.status_code,res.text[-700:])
+                          print('CHATCHECK',os.environ['ARM'],n,res.status_code,out['reply'+str(n)+'Loaded'],flush=True)
+                      await asyncio.to_thread(mock.shutdown)
+                      mock.server_close()
+                      mark('drained')
+                      assert not app.state.channel_ingress._session().closed
+                      mark('session')
+                      from qwenpaw.providers.local_decision_model import LocalDecisionModel
+                      from agentscope.credential import TypeSafeCredential
+                      instance=LocalDecisionModel(credential=TypeSafeCredential(api_key='local-test',base_url='http://127.0.0.1:12345/v1'),model='jev-latest',timeout=3,max_retries=0,provider_headers={})
+                      await instance.client.aclose()
+                      mark('decision')
+                      print('TURNTEST',json.dumps(out),flush=True)
           asyncio.run(main())
           PY
           python - <<'PY'
@@ -139,7 +164,7 @@ jobs:
           import subprocess,itertools,tempfile,os,sys,json
           modes=list(itertools.permutations("ABC"))
           rows=[]
-          for i,order in enumerate([tuple("ABC")]+modes):
+          for i,order in enumerate([('C','B','A')]):
               for mode in order:
                   print('TRIAL',i,mode,flush=True)
                   with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
@@ -151,8 +176,8 @@ jobs:
                           print(r.stderr[-2500:]);print(r.stdout[-800:])
                           r.check_returncode()
                       for line in r.stdout.splitlines():
-                          if line.startswith('LAZYTIME '):
+                          if line.startswith('TURNTEST '):
                               rows.append(json.loads(line.split(' ',1)[1]))
                               print(line,flush=True)
-          assert len(rows)==21
+          assert len(rows)==3
           PY
