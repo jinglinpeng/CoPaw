@@ -1,4 +1,4 @@
-name: "Desktop experiment • cold path linux 1"
+name: "Desktop experiment • cold path windows 1"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,8 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: linux, os: ubuntu-24.04, source: 49995744331, lane: core}
-          - {id: linux, os: ubuntu-24.04, source: 49995744331, lane: follow}
+          - {id: windows, os: windows-latest, source: 49995744331, lane: core}
+          - {id: windows, os: windows-latest, source: 49995744331, lane: follow}
     env:
       PYTHONUTF8: '1'
       STUDY: ${{ matrix.lane }}
