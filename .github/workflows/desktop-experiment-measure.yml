@@ -1,4 +1,4 @@
-name: "Desktop experiment • recheck windows + macos + linux from 50036290304"
+name: "Desktop experiment • linux core+follow from 50082650180 "
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,9 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50036290304, lane: recheck}
-          - {id: macos, os: macos-26-intel, source: 50036290304, lane: recheck}
-          - {id: linux, os: ubuntu-24.04, source: 50036290304, lane: recheck}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: core}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: follow}
     env:
       PYTHONUTF8: '1'
       STUDY: ${{ matrix.lane }}
