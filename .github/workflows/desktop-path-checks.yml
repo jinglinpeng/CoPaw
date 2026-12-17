@@ -1,4 +1,4 @@
-name: Desktop experiment • exercise failure while the market is registering
+name: Desktop experiment • attribute command loading, routing and transcript latency
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04]
+        os: [ubuntu-24.04, windows-latest, macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     env:
@@ -25,9 +25,9 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          repository: jinglinpeng/CoPaw
+          repository: agentscope-ai/QwenPaw
           path: q
-          ref: 60b9b91486d6319481adf348e1bcb2ecd595bc92
+          ref: f65222a16f2fb5e67b7c99c20ee54d2db9acbe37
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -35,82 +35,116 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           version: '0.13.4'
-      - name: Apply only the proposed source change to the PR head
+      - name: Use the same pinned source and desktop startup code as the package
         working-directory: q
         run: |
+          git -C .. show HEAD:benchmark/desktop-reference.patch | git apply --index -
           git -C .. show HEAD:benchmark/market-registration.patch | git apply --index -
           git diff --cached --check
           git diff --cached --stat
           uv pip install --system -e '.[dev,test]'
-      - name: Exercise delayed registration and inject a whole phase failure in separate processes
+      - name: Trace first-use work in four independent server processes
         working-directory: q
         env:
           QWENPAW_AUTH_ENABLED: 'false'
         run: |
-          for scenario in success fail; do
-            export SCENARIO="$scenario"
+          cat > attribute.py <<'PY'
+          import asyncio, gc, importlib._bootstrap as ib, json, os, sys, time
+          from pathlib import Path
+          old = gc.get_threshold()
+          gc.set_threshold(10000,*old[1:])
+          from qwenpaw.tauri.entry import _install_desktop_runtime
+          _install_desktop_runtime()
+          import uvicorn
+          from qwenpaw.app._app import app, lifespan
+          import fastapi, fastapi.routing as fr, httpx
+          gc.set_threshold(*old)
+          uvicorn.Config(app,host='127.0.0.1',port=0).load()
+          clock=time.perf_counter
+          seen={}
+          gc_ms=[0,0,0]
+          def track(phase,info):
+              i=info['generation']
+              if phase=='start': seen[i]=clock()
+              elif i in seen: gc_ms[i]+=(clock()-seen.pop(i))*1000
+          gc.callbacks.append(track)
+          def report(k,*parts): print('ATTR_'+k,json.dumps(parts,separators=(',',':')),flush=True)
+          def wrap(fn,key):
+              def call(*a,**kw):
+                  before=sum(gc_ms)
+                  names=set(sys.modules)
+                  t=clock()
+                  result=fn(*a,**kw)
+                  elapsed=(clock()-t)*1000
+                  report("SPECS",key,round(elapsed,2),round(sum(gc_ms)-before,2),len(set(sys.modules)-names))
+                  return result
+              return call
+          original=ib._find_and_load
+          def imports(name,load):
+              m=clock()
+              t=sum(gc_ms)
+              result=original(name,load)
+              elapsed=(clock()-m)*1000
+              if elapsed>=3: report("IMPORT",name,round(elapsed,2),round(sum(gc_ms)-t,2))
+              return result
+          included=fr._IncludedRouter
+          native=included.effective_candidates
+          timings=[]
+          def traced(router):
+              if getattr(router,'_effective_candidates_version',None) is not None: return native(router)
+              before=sum(gc_ms)
+              t=clock()
+              result=native(router)
+              total=(clock()-t)*1000
+              timings.append([round(total,2),round(sum(gc_ms)-before,2),len(result)])
+              return result
+          included.effective_candidates=traced
+          async def start():
+              async with lifespan(app):
+                  async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://localhost') as client:
+                      for path in ['/api/auth/status','/api/market/categories','/api/envs/catalog']:
+                          timings.clear()
+                          before=sum(gc_ms)
+                          t=clock()
+                          r=await client.get(path)
+                          elapsed=(clock()-t)*1000
+                          report('API',path,r.status_code,round(elapsed,2),round(sum(gc_ms)-before,2),len(timings),round(sum(x[0] for x in timings),2),sorted(timings,reverse=True)[:3])
+                          assert r.status_code==200
+                  await asyncio.wait_for(app.state.market_ready.wait(),60)
+                  assert not app.state.market_startup_failed
+          report('VERSION',sys.version,fastapi.__version__)
+          asyncio.run(start())
+          from qwenpaw.app.chats.transcript_catalog import TranscriptCatalog
+          catalog=TranscriptCatalog(Path(os.environ['QWENPAW_WORKING_DIR'])/'measurement')
+          for i in range(6):
+              marks=[]
+              for r in range(2):
+                  t=clock()
+                  with catalog.recording_lease(session_id=f'test-{i}',user_id='example',channel='console',turn_id=f'turn-{r}'):
+                      marks.append(round((clock()-t)*1000,2))
+              report("LEASE",*marks)
+          catalog.close()
+          PY
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('src/qwenpaw/app/workspace/bootstrap_factory.py')
+          s=p.read_text()
+          before='            kwargs["builtin_command_specs"] = collect_builtin_command_specs()'
+          assert s.count(before)==1
+          p.write_text(s.replace(before, '''            from __main__ import ib,imports,original,wrap
+                      from ...runtime import builtin_commands as cmds
+                      for key in ("_collect_daemon_specs","_collect_control_specs","_collect_conversation_specs"):
+                          setattr(cmds,key,wrap(getattr(cmds,key),key))
+                      ib._find_and_load=imports
+                      try:
+                          kwargs["builtin_command_specs"]=wrap(collect_builtin_command_specs,"total")()
+                      finally:
+                          ib._find_and_load=original'''))
+          PY
+          for scenario in first second third fourth; do
             export QWENPAW_WORKING_DIR="$RUNNER_TEMP/$scenario/.qwenpaw"
             export QWENPAW_SECRET_DIR="$RUNNER_TEMP/$scenario/secrets"
             export QWENPAW_DEPENDENCY_STATE_DIR="$RUNNER_TEMP/$scenario/dependency"
             export QWENPAW_BACKUP_DIR="$RUNNER_TEMP/$scenario/backup"
-            timeout 180 python -u - <<'PY'
-          import asyncio, os
-          import httpx
-          from qwenpaw.app._app import app, lifespan
-          from qwenpaw.app.routers import skills
-          from qwenpaw.plugins.loader import PluginLoader
-          from qwenpaw.market import market_registry
-          fail = os.environ['SCENARIO']=='fail'
-          async def main():
-              entered=asyncio.Event()
-              release=asyncio.Event()
-              original=PluginLoader.load_all_plugins
-              async def intercept(self,*args,**kwargs):
-                  if kwargs.get('types') is None and 'exclude' in kwargs:
-                      entered.set()
-                      await release.wait()
-                      if fail: raise RuntimeError('EXPECTED injected phase-two failure')
-                  return await original(self,*args,**kwargs)
-              PluginLoader.load_all_plugins=intercept
-              async with lifespan(app):
-                  await asyncio.wait_for(entered.wait(),75)
-                  assert not app.state.market_ready.is_set()
-                  assert not market_registry.snapshot()
-                  print('PHASE_WAIT',fail,'agent ready',app.state.startup_ready.is_set())
-                  async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://localhost") as client:
-                      body=dict(provider_key="qwenpaw",bundle_url="https://example.invalid/skill")
-                      waiters=[asyncio.create_task(call) for call in (
-                          client.get('/api/market/providers'),
-                          client.post('/api/market/search',json={'provider_pages':{'qwenpaw':1,'missing':1}}),
-                          client.post('/api/skills/pool/import',json=body),
-                          client.post('/api/skills/hub/install/start',json=body))]
-                      try:
-                          await asyncio.sleep(.12)
-                          local=await asyncio.wait_for(client.get('/api/skills/pool'),8)
-                          print("LOCAL_RESPONSE",local.status_code,"WAITING",[not w.done() for w in waiters])
-                          assert local.status_code==200 and all(not w.done() for w in waiters)
-                          assert not skills._hub_install_tasks
-                      finally:
-                          release.set()
-                      res=await asyncio.wait_for(asyncio.gather(*waiters),45)
-                      print("AFTER_RELEASE",fail,[r.status_code for r in res],[r.text[:160] for r in res])
-                      assert app.state.market_startup_failed == fail
-                      if fail:
-                          assert all(r.status_code==503 and 'Market initialization failed' in r.text for r in res)
-                          assert not skills._hub_install_tasks
-                      else:
-                          assert [r.status_code for r in res]==[200,400,400,200]
-                          assert sorted(r["key"] for r in res[0].json())==['aliyun','clawhub','modelscope','qwenpaw']
-                          assert 'qwenpaw' not in res[1].text and 'missing' in res[1].text
-                          assert 'URL does not belong to Hub' in res[2].text
-                          path='/api/skills/hub/install/status/'+res[3].json()['task_id']
-                          for _ in range(100):
-                              result=(await client.get(path)).json()
-                              if result["status"]=="failed":break
-                              await asyncio.sleep(.05)
-                          assert 'URL does not belong to Hub' in result['error']
-                          print("CHECKED_REGISTERED_PROVIDER",result['error'])
-                  print("LIFESPAN_CHECK_OK",os.environ['SCENARIO'])
-          asyncio.run(main())
-          PY
+            python -u attribute.py
           done
