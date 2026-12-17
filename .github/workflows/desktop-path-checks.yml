@@ -1,4 +1,4 @@
-name: Desktop experiment • recheck ReMe startup with bounded macOS processes
+name: Desktop experiment • compare first-match resolution and OpenAPI for reordered routes
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26-intel]
+        os: [ubuntu-24.04, windows-latest, macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 22
     env:
@@ -35,84 +35,79 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           version: '0.13.4'
-      - name: Use the same pinned source and desktop startup code as the package
+      - name: Apply the same instrumented changes used for the packages
         working-directory: q
         run: |
-          git -C .. show HEAD:benchmark/desktop-reference.patch | git apply --index -
-          git -C .. show HEAD:benchmark/market-registration.patch | git apply --index -
-          git diff --cached --check
-          git diff --cached --stat
+          python -m py_compile ../benchmark/native_runner.py
+          python ../benchmark/native_patch.py
           uv pip install --system -e '.[dev,test]'
-      - name: Compare the command parser import at startup and on demand
+      - name: Compare route sets, canonical schemas and first match in two fresh interpreters
         working-directory: q
         env:
           QWENPAW_AUTH_ENABLED: 'false'
+          QP_TEST_WINDOW: '1'
+          PYTHONHASHSEED: '12'
         run: |
+          mkdir traces
+          export QP_TRACE_DIR="$(python -c 'from pathlib import Path; print(Path("traces").resolve())')"
+          cat > manifest.py <<'PY'
+          from qwenpaw.app._app import app
+          from starlette.routing import Match, compile_path
+          from pathlib import Path
+          import fastapi, json, os, re, hashlib
+          def name(item):
+              if item is None:
+                  return None
+              return getattr(item,'__module__','')+'.'+getattr(item,'__qualname__',type(item).__qualname__)
+          def walk(router, prefix=''):
+              for r in router.routes:
+                  if getattr(r,'original_router',None) is not None:
+                      yield from walk(r.original_router,prefix+r.include_context.prefix)
+                  elif hasattr(r,'path'):
+                      yield prefix+r.path,sorted(getattr(r,'methods',()) or ()),str(getattr(r,'name',None)),name(getattr(r,'endpoint',None))
+          routes=list(walk(app.router))
+          paths={'/api/not-present','/api/auth/status','/api/skills','/api/agents/default/tools','/api/agents/default/chats','/api/console/chat','/api/tool-calls','/api/loops','/api/version','/api/healthz','/api/coding-mode'}
+          for path,_,_,_ in routes:
+              for test in ('42','sample'):
+                  paths.add(re.sub(r'\{([^}]+)\}',lambda m:'0a000000-0000-0000-0000-000000000001' if ':uuid' in m[1] else test,path))
+          def first(method,path):
+              scope={'type':'websocket' if method=='WS' else 'http','path':path,'method':method,'headers':[],'app':app,'root_path':'','query_string':b''}
+              partial=None
+              for r in app.router.routes:
+                  match, child=r.matches(scope)
+                  if match!=Match.NONE:
+                      item=[str(match),name(child.get('endpoint')),getattr(child.get('route'),'name',None)]
+                      if match==Match.FULL:return item
+                      if partial is None:partial=item
+              return partial
+          answers={m+' '+p:first(m,p) for p in sorted(paths) for m in ('GET','HEAD','POST','PUT','PATCH','DELETE','OPTIONS','WS')}
+          assert len(routes)>500 and len(answers)>4000 and answers['GET /api/auth/status'][1]
+          encoded=lambda x:json.dumps(x,sort_keys=True,ensure_ascii=True,separators=(',',':'))
+          schema=app.openapi()
+          print('ROUTES',fastapi.__version__,len(routes),len(paths),len(answers),'OpenAPI',len(schema['paths']),'auth',answers['GET /api/auth/status'],flush=True)
+          data={'matches':answers,'routes':sorted(routes,key=encoded),'openapi':schema}
+          for key,val in data.items():print('HASH',key,hashlib.sha256(encoded(val).encode()).hexdigest())
+          Path(os.environ['QP_TRIAL']+'.json').write_text(encoded(data))
+          PY
+          QP_TRIAL=T python manifest.py
+          QP_TRIAL=TQ python manifest.py
           python - <<'PY'
-          from pathlib import Path
-          p=Path('src/qwenpaw/agents/command_handler.py')
-          code=p.read_text()
-          needle="from reme.config import parse_action, parse_kwargs"
-          assert code.count(needle)==1 and code.count('            action = parse_action(tokens[0])')==1
-          code=code.replace(needle, 'import os\nif os.environ["ARM"]=="A":\n    '+needle)
-          code=code.replace('            action = parse_action(tokens[0])','            '+needle+'\n            action = parse_action(tokens[0])')
-          p.write_text(code)
-          p=Path('src/qwenpaw/app/workspace/bootstrap_factory.py')
-          s=p.read_text()
-          before='            kwargs["builtin_command_specs"] = collect_builtin_command_specs()'
-          assert s.count(before)==1
-          p.write_text(s.replace(before, '''            from __main__ import mark
-                      mark("before")
-                      kwargs["builtin_command_specs"] = collect_builtin_command_specs()
-                      mark("commands")'''))
+          import json
+          a,b=[json.load(open(s+'.json')) for s in ('T','TQ')]
+          for k in a:
+              if a[k]!=b[k]:
+                  print('DIFF',k)
+                  if k=='matches':
+                      print([(p,v,b[k].get(p)) for p,v in a[k].items() if v!=b[k].get(p)][:12])
+          assert a==b
           PY
-          cat > attribute.py <<'PY'
-          import asyncio,gc,json,os,sys,time
-          from pathlib import Path
-          import faulthandler
-          faulthandler.dump_traceback_later(72,exit=True)
-          print("Begin",os.environ["PAIR"],os.environ["ARM"],flush=True)
-          old=gc.get_threshold()
-          gc.set_threshold(10000,*old[1:])
-          from qwenpaw.tauri.entry import _install_desktop_runtime
-          _install_desktop_runtime()
-          import uvicorn
-          from qwenpaw.app._app import app,lifespan
-          import httpx
-          gc.set_threshold(*old)
-          start=time.perf_counter()
-          stamps={}
-          def mark(label):
-              stamps[label]=round(1000*(time.perf_counter()-start),2)
-              stamps[label+"Reme"]=int("reme" in sys.modules)
-          uvicorn.Config(app,host='127.0.0.1',port=0).load()
-          async def main():
-              async with lifespan(app):
-                  mark('server')
-                  async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://localhost') as client:
-                      r=await client.get("/api/auth/status")
-                      mark('auth')
-                      assert r.status_code==200
-                      await asyncio.wait_for(app.state.startup_ready.wait(),90)
-                      mark('agent')
-                      ws=await app.state.get_agent_by_id('default')
-                      stamps["manager"]=type(ws.memory_manager).__name__
-                      await asyncio.wait_for(app.state.market_ready.wait(),90)
-                      mark('market')
-                      assert not app.state.market_startup_failed
-                      print('REME',os.environ['PAIR'],os.environ['ARM'],json.dumps(stamps),flush=True)
-          asyncio.run(main())
-          PY
-          for PAIR in 0 1 2 3 4 5 6; do
-            export PAIR
-            if (( PAIR % 2 )); then set -- A B; else set -- B A; fi
-            for ARM in "$@"; do
-              export ARM
-              scenario="$PAIR-$ARM"
-              export QWENPAW_WORKING_DIR="$RUNNER_TEMP/$scenario/.qwenpaw"
-              export QWENPAW_SECRET_DIR="$RUNNER_TEMP/$scenario/secrets"
-              export QWENPAW_DEPENDENCY_STATE_DIR="$RUNNER_TEMP/$scenario/dependency"
-              export QWENPAW_BACKUP_DIR="$RUNNER_TEMP/$scenario/backup"
-              python -c 'import subprocess,sys; subprocess.run([sys.executable,"-u","attribute.py"],timeout=82,check=True)'
-            done
-          done
+      - name: Validate the reordered application with existing tests
+        if: always()
+        working-directory: q
+        env:
+          QP_TEST_WINDOW: '1'
+          QP_TRIAL: 'TQ'
+        run: |
+          mkdir -p traces
+          export QP_TRACE_DIR="$(python -c 'from pathlib import Path; print(Path("traces").resolve())')"
+          python -m pytest -q tests/unit/tauri/test_entry.py tests/unit/app/routers/test_healthz.py tests/unit/app/test_multi_agent_manager_startup.py tests/unit/app/routers/test_console_chat_task.py tests/unit/app/routers/test_agents_router.py --tb=short
