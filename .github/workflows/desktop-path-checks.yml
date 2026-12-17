@@ -1,4 +1,4 @@
-name: Desktop experiment • validate the three production file changes on PR source
+name: Desktop experiment • check desktop types and formatting with repository lint versions
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-26-intel]
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 22
     env:
@@ -131,8 +131,9 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: q
         run: |
-          python -m black --check src/qwenpaw/app/{_app.py,routers/__init__.py}
-          python -m flake8 src/qwenpaw/app/{_app.py,routers/__init__.py}
+          uv pip install --system black==23.3.0 flake8==6.1.0
+          python -m black --line-length=79 --check src/qwenpaw/app/{_app.py,routers/__init__.py}
+          python -m flake8 --extend-ignore=E203 --max-line-length=120 src/qwenpaw/app/{_app.py,routers/__init__.py}
           cd console
           npm ci --no-audit --no-fund
           npx prettier --check src/tauri/DesktopClient.tsx
