@@ -65,6 +65,129 @@ JS=JS.replace('  const t = {document:',r'''  // CI-only replay of the packaged p
     };
   }
   const t = {document:''')
+JS=JS.replace("  boot();",r"""
+  // Isolated GitHub test WebView only, no instrumented code in the app.
+  if (!cfg.init) {
+    const arm = cfg.lane;
+    const clock = (k) => {if (!t[k]) t[k]=Date.now()};
+    const later=window.setTimeout.bind(window);
+    const base=window.fetch.bind(window);
+    let pending=null, used=false, check="", initHeaders, timeouts=0, attempts=0;
+    const same = (a,b) => {
+      const left=new Headers(a),right=new Headers(b);
+      let ok=true;
+      left.forEach((v,k)=>{if(right.get(k)!==v)ok=false});
+      right.forEach((v,k)=>{if(left.get(k)!==v)ok=false});
+      return ok;
+    };
+    const frame=window.requestAnimationFrame.bind(window);
+    if (arm==="TQE4") {
+      window.requestAnimationFrame=function(cb){
+        if(String(cb).includes("qp:consoleBegin")) {
+          window.requestAnimationFrame=frame;
+          return frame(ts=>{ clock("frameReady");later(()=>{clock("frameDeferred");cb(performance.now())},800) });
+        }
+        return frame(cb);
+      }
+    }
+    // This SDK's sleep hands a Promise resolver to setTimeout. No other timeout
+    // is altered, and only the first matching one after JSON creation is eligible.
+    window.setTimeout=function(cb,ms,...args){
+      if (ms===100 && t.created && !t.finalPost && typeof cb==="function" &&
+          Function.prototype.toString.call(cb).includes("[native code]")) {
+        timeouts++;
+        if(!t.timerSet) {
+          clock("timerSet");
+          const short=arm==="TQE1"||arm==="TQE3";
+          if(short)clock("shortened");
+          return later(function(...values){clock("timerFire");return cb.apply(this,values)},short?0:ms,...args);
+        }
+      }
+      return later(cb,ms,...args);
+    };
+    function interceptJSON(res,fn){
+      if(res.ok) {
+        const json=res.json.bind(res);
+        res.json=()=>json().then(val=>{fn(val);return val});
+      }
+      return res;
+    }
+    window.fetch=function(url,opts){
+      let u;
+      try{u=new URL(typeof url==='string'?url:(url.url||String(url)),location.href)}
+      catch {return base(url,opts)}
+      const method=String(opts?.method||url.method||'GET').toUpperCase();
+      if(method==="POST" && u.pathname.endsWith("/api/chats") && t.send && !t.created) {
+        return base(url,opts).then(res=>interceptJSON(res,chat=>{
+          clock("created");
+          if(!chat?.id)return;
+          check=u.origin+u.pathname+"/"+encodeURIComponent(chat.id)+"/thinking";
+          if(arm==="TQE2"||arm==="TQE3"){
+            initHeaders=new Headers(opts?.headers);
+            initHeaders.delete('content-type');
+            if(!initHeaders.has('X-Agent-Id'))initHeaders.set('X-Agent-Id','default');
+            clock("prefetch");
+            pending=base(check,{method:"GET",headers:initHeaders}).then(r=>{
+              clock("prefetched");return r
+            },()=>null);
+          }
+        }));
+      }
+      if (method==="GET" && !t.finalPost && u.href===check) {
+        attempts++;
+        if(t.timerFire && !t.checked) {
+          clock("checked");
+          let p;
+          if (pending && same(opts?.headers,initHeaders) && !opts?.signal?.aborted) {
+            p=pending.then(r=>{
+              if(!r?.ok || opts?.signal?.aborted)return base(url,opts);
+              used=true;clock("consumed");return r;
+            });
+          } else p=base(url,opts);
+          return p.then(r=>{clock("checkHeaders");return interceptJSON(r,body=>{
+            clock("checkBody");
+            if(body?.provider_id==="integ-mock-llm" && body?.model==="mock-model")clock("correctModel");
+          })});
+        }
+      }
+      if(method==="POST" && u.pathname.endsWith("/api/console/chat")){
+        clock("finalPost");
+        if(timeouts===1)clock("oneTimer");
+        if(attempts===1)clock("oneCheck");
+        if(used)clock("usedCheck");
+      }
+      return base(url,opts);
+    };
+    const original=history.replaceState.bind(history);
+    history.replaceState=function(...args){
+      const z=original(...args);
+      if(t.created && !t.finalPost && /\/chat\/[^/]+/.test(location.pathname))clock("moved");
+      return z;
+    };
+    let last=0,gap=0;
+    function tick() {
+      if(t.finalPost||finished)return;
+      const now=Date.now();
+      if(t.created && last) {
+        const delta=now-Math.max(last,t.created);
+        if(delta>gap) {gap=delta;t.gapStart=Math.max(last,t.created);t.gapEnd=now}
+      }
+      last=now;
+      frame(tick);
+    }
+    frame(tick);
+    try{new PerformanceObserver(list=>{
+      for(const e of list.getEntries()){
+        if(e.name===check && t.created && !t.netEnd){
+          const epoch=performance.timeOrigin || Date.now()-performance.now();
+          t.netBegin=Math.round(epoch+e.startTime);
+          t.netEnd=Math.round(epoch+e.responseEnd);
+        }
+      }
+    }).observe({entryTypes:['resource']})}catch{}
+  }
+  boot();""")
+assert 'clock("oneTimer")' in JS
 FIX = ROOT / 'saved'
 TRACE = ROOT / 'trace'
 TRACE.mkdir(exist_ok=True)
@@ -309,6 +432,7 @@ def memory_for_host(start,peak):
             samples=[row[:2] for row in peak if row[2]==pid]
             final={'cpu':[[r[0],r[3],r[4]] for r in peak if r[2]==pid]}
             with suppress(psutil.Error,OSError):
+                final['pidBorn']=round(psutil.Process(pid).create_time()*1000)-start
                 mi=psutil.Process(pid).memory_info()
                 final['backendEndMiB']=round(mi.rss/1048576,2)
                 high=getattr(mi,'peak_wset',None)
@@ -379,6 +503,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
          'profile':profile,'next':double,'history':bool(history),'path':history['path'] if history else None,
          'input':'.qwenpaw-sender [role="textbox"][contenteditable="true"], textarea.qwenpaw-sender-input',
          'button':'button.qwenpaw-sender-actions-btn.qwenpaw-btn-primary'}
+    cfg['lane']=ENV.get('QP_TRIAL','')
     cfg['overlap']=ENV.get('QP_OVERLAP')=='1'
     cfg['schedule']=next((x for x in 'JLY' if x in ENV.get('QP_TRIAL','')),'')
     cfg['pause']=1000 if mode=='pause' else 0
@@ -395,6 +520,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
     with (ROOT/'driver.log').open('w',encoding='utf-8') as logfile:
         start=ms()
         proc=subprocess.Popen([str(APP)],cwd=APP.parent,env=env,stdout=logfile,stderr=logfile)
+        launched=ms()-start
         if label.startswith("race-"):
             from concurrent.futures import ThreadPoolExecutor
             executor=ThreadPoolExecutor(4)
@@ -425,6 +551,9 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
             assert ('poll50' if fast else 'poll200') in n,n
             t={k:int(v-start) for k,v in record['times'].items()}
             t.update({k:ts-start for k,(_,ts) in n.items()})
+            t['launchReturn']=launched
+            with suppress(psutil.Error, OSError):
+                t['windowBorn']=round(psutil.Process(proc.pid).create_time()*1000)-start
             if not previous:
                 t['published']=RUNTIME.stat().st_mtime_ns//1000000-start
             reqs = [[a,b,c-start]+([end[0]-start,end[1]] if end else []) for a,b,c,*end in record['requests']]
@@ -574,7 +703,7 @@ def measure(i,v,kind):
         def number(key):
             return next((int(k.split(':')[-1]) for k in p if k.startswith(key+':')),0)
         def diff(a,b,source=p):
-            return source[a]-source[b] if a in source and b in source else None
+            return source[a]-source[b] if source.get(a) is not None and source.get(b) is not None else None
         def amount(name,index,until=10**9):
             return round(sum(z[index] for z in marks(name,until))/1000,2)
         admissions=len(marks('admit',pr))
@@ -708,6 +837,18 @@ def measure(i,v,kind):
             row['codeN']=next(int(k.split(':')[1]) for k in p if k.startswith('loaderCost:'))
         else:
             row['loader']=row['codeN']=None
+        for key in ('launchReturn windowBorn desktop buildWindow pidBorn frameReady frameDeferred created moved timerSet timerFire shortened checked checkHeaders checkBody correctModel prefetch prefetched consumed finalPost oneTimer oneCheck usedCheck netBegin netEnd gapStart gapEnd').split():
+            row[key]=t.get(key)
+        for key,hi,lo in [('buildWindowMs','window','buildWindow'),('setupMs','buildWindow','desktop'),('spawnGap','spawn','window'),
+                          ('beforePkg','prefix','spawn'),('createMs','created','made'),('beforeTimer','timerSet','created'),('timerMs','timerFire','timerSet'),
+                          ('resumeMs','checked','timerFire'),('readModel','checkBody','checked'),('finishMs','post','checkBody'),
+                          ('networkMs','netEnd','netBegin'),('preCheck','prefetched','prefetch'),('rafGap','gapEnd','gapStart')]:
+            row[key]=diff(hi,lo,row)
+        selected=[(a,b,c,d[0] if len(d) else None) for a,b,c,*d in net if c>=req and c<=t['post'] and (a.endswith('/thinking') or a.endswith('/chats') or a.endswith('/console/chat'))]
+        row['realChecks']=sum(a.endswith('/thinking') for a,b,c,d in selected)
+        if kind=='cal' or not t.get("correctModel") or (v in ('TQE2','TQE3') and 'usedCheck' not in t):
+            print("DIAG",label,json.dumps([selected,{k:row[k] for k in ('created','timerSet','timerFire','checked','correctModel','prefetch','usedCheck','oneCheck','oneTimer')}]),flush=True)
+        print("TURN_NET",label,json.dumps([r for r in net if req<=r[2]<=t["post"]],separators=(',',':')),flush=True)
         cpu=t['cpu']
         ensure(len(cpu)>8,'cpu',len(cpu))
         for milestone in ('prefix','entry','apiImports','apiInclude','publish','ready','post','model','reply'):
@@ -778,10 +919,12 @@ def calibrate(tag):
 calibrate('before')
 setup()
 run(0,'TQE','cal')
-perms=list(itertools.permutations(['T','TQ','TQE']))
-if LANE=='cpu2':perms.reverse()
-for i,seq in enumerate(perms,1):
-    for v in seq:run(i,v,'now')
+arms=['TQE','TQE1','TQE2','TQE3','TQE4']
+# Cyclic balanced first-order crossover across two runner jobs per OS.
+for i in range(5):
+    order=[arms[(i+k)%5] for k in (0,1,-1,2,-2)]
+    if LANE=='turn2':order.reverse()
+    for v in order:run(i+1,v,"now")
 calibrate('after')
 print('FINAL_ISSUES',json.dumps(errors),flush=True)
 model.shutdown()
