@@ -1,4 +1,4 @@
-name: Desktop experiment • verify market startup on Windows with original patch bytes
+name: Desktop experiment • exercise failure while the market is registering
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     env:
@@ -42,17 +42,75 @@ jobs:
           git diff --cached --check
           git diff --cached --stat
           uv pip install --system -e '.[dev,test]'
-      - name: Test registry and direct installation behavior
+      - name: Exercise delayed registration and inject a whole phase failure in separate processes
         working-directory: q
+        env:
+          QWENPAW_AUTH_ENABLED: 'false'
         run: |
-          python -m pytest -q --tb=short tests/unit/app/routers/test_skills_router.py tests/unit/app/routers/test_skills_router_pool_ops.py tests/unit/plugins/test_loader_helpers.py tests/unit/plugins/test_marketplace_registry.py
-      - name: Verify provider listing and search on a running server
-        if: always()
-        working-directory: q
-        run: python -m pytest -q --tb=short tests/integration/test_market.py
-      - name: Check formatting on changed files
-        if: always() && runner.os == 'Linux'
-        working-directory: q
-        run: |
-          uvx --from black==23.3.0 black --check --diff --line-length=79 src/qwenpaw/app/_app.py src/qwenpaw/app/mcp_plugin_upgrade.py src/qwenpaw/app/routers/market.py src/qwenpaw/app/routers/skills.py tests/unit/app/routers/test_skills_router.py
-          uvx --from flake8==6.1.0 flake8 --extend-ignore=E203 --max-line-length=120 src/qwenpaw/app/_app.py src/qwenpaw/app/mcp_plugin_upgrade.py src/qwenpaw/app/routers/market.py src/qwenpaw/app/routers/skills.py tests/unit/app/routers/test_skills_router.py
+          for scenario in success fail; do
+            export SCENARIO="$scenario"
+            export QWENPAW_WORKING_DIR="$RUNNER_TEMP/$scenario/.qwenpaw"
+            export QWENPAW_SECRET_DIR="$RUNNER_TEMP/$scenario/secrets"
+            export QWENPAW_DEPENDENCY_STATE_DIR="$RUNNER_TEMP/$scenario/dependency"
+            export QWENPAW_BACKUP_DIR="$RUNNER_TEMP/$scenario/backup"
+            timeout 180 python -u - <<'PY'
+          import asyncio, os
+          import httpx
+          from qwenpaw.app._app import app, lifespan
+          from qwenpaw.app.routers import skills
+          from qwenpaw.plugins.loader import PluginLoader
+          from qwenpaw.market import market_registry
+          fail = os.environ['SCENARIO']=='fail'
+          async def main():
+              entered=asyncio.Event()
+              release=asyncio.Event()
+              original=PluginLoader.load_all_plugins
+              async def intercept(self,*args,**kwargs):
+                  if kwargs.get('types') is None and 'exclude' in kwargs:
+                      entered.set()
+                      await release.wait()
+                      if fail: raise RuntimeError('EXPECTED injected phase-two failure')
+                  return await original(self,*args,**kwargs)
+              PluginLoader.load_all_plugins=intercept
+              async with lifespan(app):
+                  await asyncio.wait_for(entered.wait(),75)
+                  assert not app.state.market_ready.is_set()
+                  assert not market_registry.snapshot()
+                  print('PHASE_WAIT',fail,'agent ready',app.state.startup_ready.is_set())
+                  async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://localhost") as client:
+                      body=dict(provider_key="qwenpaw",bundle_url="https://example.invalid/skill")
+                      waiters=[asyncio.create_task(call) for call in (
+                          client.get('/api/market/providers'),
+                          client.post('/api/market/search',json={'provider_pages':{'qwenpaw':1,'missing':1}}),
+                          client.post('/api/skills/pool/import',json=body),
+                          client.post('/api/skills/hub/install/start',json=body))]
+                      try:
+                          await asyncio.sleep(.12)
+                          local=await asyncio.wait_for(client.get('/api/skills/pool'),8)
+                          print("LOCAL_RESPONSE",local.status_code,"WAITING",[not w.done() for w in waiters])
+                          assert local.status_code==200 and all(not w.done() for w in waiters)
+                          assert not skills._hub_install_tasks
+                      finally:
+                          release.set()
+                      res=await asyncio.wait_for(asyncio.gather(*waiters),45)
+                      print("AFTER_RELEASE",fail,[r.status_code for r in res],[r.text[:160] for r in res])
+                      assert app.state.market_startup_failed == fail
+                      if fail:
+                          assert all(r.status_code==503 and 'Market initialization failed' in r.text for r in res)
+                          assert not skills._hub_install_tasks
+                      else:
+                          assert [r.status_code for r in res]==[200,400,400,200]
+                          assert sorted(r["key"] for r in res[0].json())==['aliyun','clawhub','modelscope','qwenpaw']
+                          assert 'qwenpaw' not in res[1].text and 'missing' in res[1].text
+                          assert 'URL does not belong to Hub' in res[2].text
+                          path='/api/skills/hub/install/status/'+res[3].json()['task_id']
+                          for _ in range(100):
+                              result=(await client.get(path)).json()
+                              if result["status"]=="failed":break
+                              await asyncio.sleep(.05)
+                          assert 'URL does not belong to Hub' in result['error']
+                          print("CHECKED_REGISTERED_PROVIDER",result['error'])
+                  print("LIFESPAN_CHECK_OK",os.environ['SCENARIO'])
+          asyncio.run(main())
+          PY
+          done
