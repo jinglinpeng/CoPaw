@@ -1,4 +1,4 @@
-name: Desktop observation safeguards
+name: Desktop experiment • optional API and hub safeguards
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -39,48 +39,45 @@ jobs:
         working-directory: q
         run: |
           python ../benchmark/native_patch.py
-          cp ../tests/unit/plugins/test_loader_dep_probing.py tests/unit/plugins/test_loader_dep_probing.py
-          git apply --include='tests/*' ../benchmark/admission.patch
-          git apply --include='tests/*' ../benchmark/snapshots.patch
-          cat >>tests/unit/plugins/test_loader_dep_probing.py <<'PY'
+          uv pip install --system -e '.[dev,test]'
+          cat >> tests/integration/test_market.py <<'PY'
 
-          @pytest.mark.parametrize('event',['stable','leaf','directory','swap'])
-          def test_probe_revalidates_ancestor(tmp_path,monkeypatch,event):
-              from qwenpaw.plugins import python_backend as backend
-              monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
-              monkeypatch.setenv("QP_SCAN_MODE","fast")
-              package=tmp_path/'inner'/'pkg'
-              if event!='directory':
-                  package.mkdir(parents=True)
-              loaded=[]
-              for name in ('mod_a','mod_b','mod_c'):
-                  f=str(package/(name+'.py'))
-                  loaded.append((name,(SimpleNamespace(__file__=f),(str(package),)),f))
-              expected_fast = backend._ProbeDirectories.stable
-              used=[]
-              def mutate(cache):
-                  if cache.fast:
-                      used.append(cache.hits)
-                      if event=='leaf':(package/'mod_a.py').write_text('x=1')
-                      if event=='directory':package.mkdir(parents=True)
-                      if event=='swap':
-                          package.rename(tmp_path/'old')
-                          package.mkdir()
-                  return expected_fast(cache)
-              monkeypatch.setattr(backend._ProbeDirectories,'stable',mutate)
-              current={}
-              actual=backend._capture_host_module_facts(tmp_path/'plugin',loaded,current)
-              assert len(used)==1 and used[0]>=2 and len(actual)==3
-              monkeypatch.setenv("QP_SCAN_MODE","base")
-              original={}
-              assert actual==backend._capture_host_module_facts(tmp_path/'plugin',loaded,original)
-              assert current==original
+          @pytest.mark.integration
+          def test_cold_probe_routes_return_after_chat(app_server):
+              for p in ("/api/healthz", "/api/market/providers", "/api/envs/catalog",
+                        "/api/tools","/api/agents/default/tools","/api/backups","/api/market/providers"):
+                  result = app_server.api_request("GET",p,timeout=30)
+                  print("GET_CHECK",p,result.status_code)
+                  assert result.status_code == 200, (p,result.status_code)
+                  if p.endswith("/providers"):
+                      assert sorted(x["key"] for x in result.json())==["aliyun","clawhub","modelscope","qwenpaw"]
+                  elif p.endswith("/tools") or p.endswith("/catalog"):
+                      assert result.json()
+              invalid=app_server.api_request("GET","/api/qp-study-unknown",timeout=15)
+              assert invalid.status_code==404
           PY
-      - name: Compare file changes, directory swaps, links and concurrent imports
+      - name: Test ordinary registration and route availability
         working-directory: q
         env:
           QP_STAGE_MODE: C
-          QP_SCAN_MODE: fast
+          QP_TEST_WINDOW: '1'
+          QP_TRIAL: RT
         run: |
-          uv pip install --system -e '.[dev,test]'
-          python -m pytest -q -rs tests/unit/plugins/test_loader_dep_probing.py
+          mkdir -p trace
+          export QP_TRACE_DIR="$(python -c 'from pathlib import Path;print(Path("trace").absolute())')"
+          python -m pytest -q -s --tb=short tests/integration/test_market.py
+      - name: Test first-demand registration with SDK diagnostic
+        if: always()
+        working-directory: q
+        env:
+          QP_STAGE_MODE: C
+          QP_TEST_WINDOW: '1'
+          QP_TRIAL: RHD
+        run: |
+          mkdir -p trace
+          export QP_TRACE_DIR="$(python -c 'from pathlib import Path;print(Path("trace").absolute())')"
+          python -m pytest -q -s --tb=short tests/integration/test_market.py
+      - name: Show trigger and readiness order
+        if: always()
+        working-directory: q
+        run: grep -Eh 'slim|marketReady|marketStart|pluginsReady|agentsReady|extrasBegin|extrasEnd|backgroundDone' trace/*.tsv || true
