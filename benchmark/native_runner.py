@@ -251,19 +251,37 @@ def event_data():
     return items
 
 def capacity(stop_event, peak, start):
-    known={}
-    while not stop_event.wait(.25):
-        rss=0
-        try:
-            active = psutil.Process().children(recursive=True)
-            for p in active:
-                with suppress(psutil.Error,OSError):
-                    cpu=p.cpu_times()
-                    rss += p.memory_info().rss
-                    known[p.pid] = cpu.system+cpu.user
-            peak.append([ms()-start, round(rss/(1024*1024),1), round(sum(known.values()),3),len(active)])
-        except psutil.Error:
-            pass
+    # Only the sidecar process imports the benchmark package, as opposed to
+    # WebView helpers. Match PID to the trace containing "publish" at the end.
+    processes={}
+    cycle=0
+    while not stop_event.wait(.050):
+        cycle+=1
+        if not processes or cycle%10==0:
+            for path in TRACE.glob("python-*.tsv"):
+                with suppress(ValueError, psutil.Error, OSError):
+                    pid=int(path.stem.split("-")[-1])
+                    if pid not in processes:processes[pid]=psutil.Process(pid)
+        for pid, child in tuple(processes.items()):
+            try:
+                mi=child.memory_info()
+                peak.append([ms()-start,round(mi.rss/1048576,2),pid])
+            except (psutil.Error,OSError):
+                processes.pop(pid,None)
+
+def memory_for_host(start,peak):
+    for p in TRACE.glob('python-*.tsv'):
+        if any(line.endswith("\tpublish") for line in read_lines(p)):
+            pid=int(p.stem.split("-")[-1])
+            samples=[row[:2] for row in peak if row[2]==pid]
+            final={}
+            with suppress(psutil.Error,OSError):
+                mi=psutil.Process(pid).memory_info()
+                final['backendEndMiB']=round(mi.rss/1048576,2)
+                high=getattr(mi,'peak_wset',None)
+                if high:final['windowsPeakAfterMiB']=round(high/1048576,2)
+            return samples,final
+    return [],{}
 
 supervisor = None
 
@@ -299,7 +317,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
     with (ROOT/'driver.log').open('w',encoding='utf-8') as logfile:
         start=ms()
         proc=subprocess.Popen([str(APP)],cwd=APP.parent,env=env,stdout=logfile,stderr=logfile)
-        if profile or label.startswith("memory-"):
+        if not previous:
             threading.Thread(target=capacity,args=(sampler,peak,start),daemon=True).start()
         try:
             until=time.monotonic()+95
@@ -312,7 +330,6 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                 time.sleep(.08)
             if not record or record.get('error'):
                 raise RuntimeError(f"window failed: {proc.poll()}, {record and record.get('error')}")
-            sampler.set()
             r=runtime()
             assert r['port']==record['port']
             if previous:
@@ -381,11 +398,14 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                     t['routeCheck']=0
                     t.setdefault('probeEnd',ms()-start)
                 t['afterProbes']=ms()-start
+            sampler.set()
+            peak,post_usage=memory_for_host(start,peak)
+            t.update(post_usage)
             proc.wait(timeout=12)
             if mode=="sample": print("SAMPLE_LOCKS",trace_data(start,label))
             if profile:
                 print('PROFILE',label,'resources',record['resources'],'scripts',record['scripts'],
-                      'peak-process-RSS-MiB',max((p[1] for p in peak),default=0))
+                      'peak-backend-RSS-MiB',max((p[1] for p in peak),default=0))
             sample={'label':label,'platform':PLATFORM,'mode':mode,'variant':variant,'times':t,'network':reqs,
                     'requests':len(model.requests),'longtasks':record['long'],'resources':record['resources'],
                     'scripts':record['scripts'],'tours':record['tourCount'],'usage':peak,
@@ -416,7 +436,6 @@ def setup():
     time.sleep(.5)
     stop()
     shutil.copytree(HOME,FIX,symlinks=True,ignore=shutil.ignore_patterns('Singleton*','*.sock','*.socket','*.lock-wal'))
-
 
 def configure(v, verify=False):
     ENV['QP_TRIAL']=v
@@ -509,6 +528,54 @@ def measure(i,v,kind):
           extraEarly=int(p.get('extrasBegin',10**9)<t['reply']),extraStatus=t['extrasStatus'],
           extraRepeat=diff('repeatApiEnd','firstApiEnd',t),routeCheck=t.get('routeCheck'),
           requests=sample['requests'],tours=sample['tours'])
+        def gc_total(phase):
+            for key in p:
+                if key.startswith('cost:'+phase+':'):
+                    return round(sum(map(int,key.split(':')[2:]))/1000,2)
+        def overlap(lo,hi):
+            if lo is None or hi is None:return None
+            return round(sum(max(0,min(hi,ts+int(k.split(':')[1])/1000)-max(lo,ts)) for k,ts in p.items() if k.startswith('routing:')),2)
+        row['rtDuringChannel']=overlap(p.get("channelBegin"),p.get("loaderBegin"))
+        row['rtDuringWorker']=overlap(p.get("channelWorker"),p.get("channelEnd"))
+        row['rtDuringWake']=overlap(p.get("channelEnd"),p.get("loaderBegin"))
+        row['rtDuringAuth']=overlap(t.get("auth"),t.get("authHeaders"))
+        row['rtAfterAuth']=overlap(t.get("authHeaders"),t["reply"])
+        row['rtPost']=overlap(t["post"],t["model"])
+        row['authStart']=t.get("auth")
+        row['authEnd']=t.get("authHeaders")
+        for phase in ('publish','resumed','post','beforeQuery','query'):
+            row['gc_'+phase]=gc_total(phase)
+        row['frozen']=number('frozen:resumed')
+        row['restored']=int('gcStateOK' in p)
+        ensure(row['restored']==1,'gc-state')
+        ensure(('G' in v or 'F' in v)==('disabledGC' in p),'paused')
+        ensure(('F' in v)==(row['frozen']>0),'permanent-generation',row['frozen'])
+        ensure('reportSent' in p and 'routesWatched' in p,'diagnostics')
+        memory=sample["usage"]
+        def peak_to(until):
+            return max((rss for stamp,rss in memory if stamp<=until),default=None)
+        row.update(memPublish=peak_to(p['publish']),memReply=peak_to(t['reply']),memProbe=peak_to(t['afterProbes']),
+                   memAfter=t.get("backendEndMiB"),winPeak=t.get("windowsPeakAfterMiB"),nMem=len(memory),
+                   pubBG=bg-p['publish'],serverLife=diff('background','life'),pubLife=diff('life','publish'),
+                   rtTotal=amount('routing',0,t['reply']),rtCount=len(marks('routing',t['reply'])),
+                   rtAuth=amount('routing',0,t.get('authHeaders',0)),
+                   rtChannel=round(sum(int(key.split(':')[1]) for key,stamp in p.items()
+                      if key.startswith('routing:') and p.get('channelBegin',0)<=stamp<p.get('loaderBegin',0))/1000,2),
+                   rtSetup=round(sum(int(key.split(':')[1]) for key,stamp in p.items()
+                      if key.startswith('routing:') and p.get('loaderBegin',0)<=stamp<p.get('preparePlugins',0))/1000,2),
+                   channelWork=diff('channelEnd','channelWorker'),channelWake=diff('loaderBegin','channelEnd'),
+                   warmWork=diff('warmEnd','warmWorker'),zoneWork=diff('zoneEnd','zoneWorker'),
+                   loadPlugin=diff('loaderDone','loaderBegin'),dispatchTotal=diff('builder','dispatch'),
+                   ckpt=diff('checkpointOpen','checkpoint'),buildTotal=diff('built','builder'),
+                   govWork=diff('governed','governor'),modelWork=diff('modelBuilt','modelBuild'),
+                   skillWork=diff('skillsResolved','skillsStart'),kitWork=diff('sysPrompt','toolkit'),
+                   promptWork=diff('middleware','sysPrompt'),afterBuilder=t['model']-p['built'] if 'built' in p else None,
+                   postHandler=p['postConsole']-t['post'] if 'postConsole' in p else None)
+        for name in ('published channelBegin channelWorker channelEnd loaderBegin loaderDone preparePlugins warm warmWorker warmEnd warmed zone zoneWorker zoneEnd zoned postConsole workspace leaseDone recorderReady queryRequest life restored migrationRead legacy defaultSetup poolMigrate qaSetup importRecovery providerBegin servicesBegin servicesReady factory backupBegin browserBegin fastEnd contextBegin dispatch dispatched preBuild builder built preExec exec activity inference skillLoad skillPreload buildImports thinking skillsStart skillsInit skillsResolved governor governed modelBuild modelBuilt scroll toolkit sysPrompt middleware agentNew agentDone checkpoint checkpointOpen gate gateDone').split():
+            row['at_'+name]=p.get(name)
+        row['at_lease']=p.get('lease')
+        if kind=='cal':
+            print("QUICK",label,json.dumps({k:row[k] for k in ['pubBG','rtTotal','gc_publish','frozen','nMem','memReply','memAfter','channelWork','ckpt','buildTotal','reply']}),flush=True)
         if not rows:print('FIELDS',json.dumps(list(row)),flush=True)
         rows.append(row)
         print('COLDROW',json.dumps(list(row.values()),separators=(',',':')),flush=True)
@@ -532,7 +599,7 @@ def design(arms,kind,n):
 def summarize():
     with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
         print('###',PLATFORM,LANE,'paired medians in ms',file=out)
-        print('A baseline, R defer optional routes, T hubs phase two, H hubs on market demand or 20s, W overlap window start, E preload Chat, S parent reuse, M overlap model validation, D SDK schema diagnostic. Local mock model.',file=out)
+        print('A baseline, R defer optional routes, T hubs phase two, H hubs on market demand or 20s, E preload Chat, G pause automatic GC to publication, F pause and freeze at publication. All re-enable at publication. Local mock model.',file=out)
         print('|kind|arm|n|import|ready|input|create|POST to model|click to reply|launch to reply|paired saving|wins|first market|first optional API|',file=out)
         print('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',file=out)
         for kind in ['now','typed']:
@@ -548,16 +615,17 @@ def summarize():
 setup()
 run(0,'A','cal')
 if LANE=='core':
-    run(0,'RT','cal')
-    run(0,'RHWE','cal')
-    design(['A','R','T','H','RT','RH','RTWE','RHWE'],'now',8)
-    run(0,'RH','profile')
+    run(0,'TE','cal')
+    run(0,'RHE','cal')
+    design(['A','E','T','TE','H','HE','RTE','RHE'],'now',8)
+    design(['A','T','TE','HE'],'typed',4)
+    run(0,'TE','profile')
 elif LANE=='follow':
-    run(0,'RHWESM','cal')
-    run(0,'RHWDESM','cal')
-    design(['A','D','RH','RHD','RHWE','RHWESM','RTWESM','RHWDESM'],'now',8)
-    design(['A','H','RTWE','RHWE'],'typed',4)
-    run(0,'RHWESM','verify')
+    run(0,'TEG','cal')
+    run(0,'RHEF','cal')
+    design(['A','G','F','TE','TEG','TEF','RHE','RHEF'],'now',8)
+    design(['A','E','RHE','RHEF'],'typed',4)
+    run(0,'TEF','verify')
     PHASE='skill-check'
 else:
     raise ValueError(LANE)
@@ -632,7 +700,7 @@ if PHASE=='skill-check':
             with (OUT/'skill-check.jsonl').open('a',encoding='utf8') as f:print(json.dumps(out),file=f)
         finally:
             if RUNTIME.exists():stop()
-    group=['A','RTWE','RHWE','RHWDESM']
+    group=['A','TE','HE','RHEF']
     for i in range(1,3):
         for v in (group if i==1 else reversed(group)):
             try:trial(i,v,0 if i==1 else 30)
@@ -642,3 +710,4 @@ if PHASE=='skill-check':
 model.shutdown()
 model.server_close()
 assert not errors,errors
+
