@@ -337,6 +337,11 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                     t['chatLoad']=t['chatLoaded']-t['chatBegin']
                 if 'post' in t:t.update(sendPost=t['post']-t['send'],postModel=t['model']-t['post'])
             if history:assert not model.requests
+            if PHASE=='hubs' and not prime:
+                t['probeStart']=ms()-start
+                catalog=Api().api_request("GET","/api/market/providers",timeout=18)
+                t['probeEnd']=ms()-start
+                t['firstCount']=len(catalog.json())
             proc.wait(timeout=12)
             if mode=="sample": print("SAMPLE_LOCKS",trace_data(start,label))
             if profile:
@@ -419,7 +424,7 @@ if PHASE=='hubs':
     setup()
     results=[]
     hubs=['qwenpaw-hub','aliyun-hub','modelscope-hub','clawhub-hub']
-    arms={'A':(4,False),'B':(4,True),'D':(1,False),'E':(1,True),'Z':(0,False),'X':(0,True)}
+    arms={'A':(4,False),'B':(4,True),'G':(4,False),'H':(4,True)}
     def trial(i,v,kind):
         n,early=arms[v]
         label=f'{kind}-{i}-{v}'
@@ -427,9 +432,15 @@ if PHASE=='hubs':
         plugins=WORK/'plugins'
         marker=json.loads((plugins/'.hub-defaults.json').read_text(encoding='utf-8'))
         assert set(hubs)<=set(marker),marker
-        for name in hubs[n:]:
-            assert not (plugins/name).is_symlink()
-            (plugins/name).rename(HOME/('parked-'+name))
+        # Change only the classification used by load_all_plugins in this disposable fixture.
+        # All four original Python plugins and their registration code stay in place.
+        if v in 'GH':
+            for name in hubs:
+                path=plugins/name/'plugin.json'
+                data=json.loads(path.read_text(encoding='utf-8'))
+                assert data['type']=='hub'
+                data['type']='general'
+                path.write_text(json.dumps(data),encoding='utf-8')
         try:
             if kind=='warm':
                 window('prime-'+label,'A','gate',prime=True)
@@ -442,14 +453,20 @@ if PHASE=='hubs':
             if kind=='typed': assert t['filled']-t['input']>=990
             assert 'gcRestore' in p and 'gcRaise' in p
             assert sum((plugins/x/'plugin.json').exists() for x in hubs)==n
-            endpoint=Api().api_request('GET','/api/market/providers',timeout=18)
-            providers=sorted(x['key'] for x in endpoint.json())
-            assert len(providers)==n,(label,providers)
+            deadline=time.monotonic()+20
+            while True:
+                endpoint=Api().api_request('GET','/api/market/providers',timeout=18)
+                providers=sorted(x['key'] for x in endpoint.json())
+                if len(providers)==n:break
+                if time.monotonic()>=deadline:raise AssertionError((label,providers))
+                time.sleep(.15)
+            assert providers==['aliyun','clawhub','modelscope','qwenpaw'],providers
             req,end=t['chatMake'],t['chatMakeHeaders']
             bg,pre,agt=p['background'],p['pluginsReady'],p['agentsReady']
             batch=[list(map(int,k.split(':')[1:5])) for k,when in p.items() if k.startswith('batch:') and when<=pre]
             relevant=[k.split(':') for k,when in p.items() if k.startswith('admit:') and when<=pre]
             assert all(k[1]=='1' for k in relevant)
+            assert (not relevant)==(v in 'GH'),(v,relevant)
             if early:assert 'earlyDone' in t,t
             assert req<=end<=t['post']
             net=sample['network']
@@ -472,29 +489,26 @@ if PHASE=='hubs':
                 modelReply=t['modelReply'],lease=p.get('leaseDone',0)-p.get('lease',0),
                 think=t.get('thinkingHeaders',0)-t.get('thinking',0),hostReply=t['reply']-t['connected'],
                 hostInput=t['input']-t['connected'],sendPost=t['sendPost'],requests=len(nr),
+                probeBegin=t['probeStart']-t['reply'],probeEnd=t['probeEnd']-t['reply'],firstCount=t['firstCount'],
+                lateCalls=sum(k.startswith('admit:') and pre<when<=t['reply'] for k,when in p.items()),
+                lateBatch=sum(k.startswith('batch:') and pre<when<=t['reply'] for k,when in p.items()),
                 marketReq=sum('/market/' in x[0] for x in nr),tours=sample['tours'])
             results.append(row)
             print('HUBROW',json.dumps(row),flush=True)
             with (OUT/'hubs.jsonl').open('a',encoding='utf-8') as f:print(json.dumps(row),file=f)
         finally:
             if RUNTIME.exists():stop()
-    for v in 'ADZX':trial(0,v,'warmup')
-    # Each arm is equally often first/last, each ordered pair equally often adjacent.
+    for v in 'AGHB':trial(0,v,'warmup')
     for i in range(TRIALS):
-        for shift in (0,1,5,2,4,3):
-            trial(i+1,'ADZBEX'[(i+shift)%6],'now')
-    for i in range(8):
-        for v in ('AZXB','ZBAX','BXZA','XABZ')[i%4]:trial(i+1,v,'typed')
-    for i in range(4):
-        for v in ('AB' if i%2==0 else 'BA'):trial(i+1,v,'warm')
+        for v in ('AGHB','GBAH','BHGA','HABG')[i%4]:trial(i+1,v,'now')
     with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
         print('###',PLATFORM,'paired launches, milliseconds',file=out)
-        print('All use the most recent Python improvements. A/B all four hubs, D/E one, Z/X none. B/E/X preload Chat. The reduced fixtures estimate headroom, not a release proposal.',file=out)
+        print('All use the most recent Python improvements. All four stock Hub scripts active. G/H simulate phase 2 discovery via disposable manifest classification. B/H prefetch Chat. Not for distribution.',file=out)
         print('|arms|measure|left|right|paired saving|wins|',file=out)
         print('|---|---|---:|---:|---:|---:|',file=out)
-        for va,vb in (['AD','DZ','AZ','AB','ZX','AX'] if TRIALS else ['AZ','AB','ZX','AX']):
-            a=[r for r in results if r['kind']==('now' if TRIALS else 'typed') and r['arm']==va]
-            b=[r for r in results if r['kind']==('now' if TRIALS else 'typed') and r['arm']==vb]
+        for va,vb in ['AG','AB','BH','GH','AH']:
+            a=[r for r in results if r['kind']=='now' and r['arm']==va]
+            b=[r for r in results if r['kind']=='now' and r['arm']==vb]
             for key in ('host','plugin','capture','ready','input','chat','sendReply','reply'):
                 d=[x[key]-y[key] for x,y in zip(a,b)]
                 print('',va+vb,key,statistics.median([x[key] for x in a]),statistics.median([x[key] for x in b]),statistics.median(d),sum(t>0 for t in d),'',sep='|',file=out)
