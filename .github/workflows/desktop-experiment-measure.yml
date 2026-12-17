@@ -20,8 +20,8 @@ jobs:
           - {id: macos, os: macos-26-intel, source: 49878866774}
     env:
       PYTHONUTF8: '1'
-      PAIRS: '12'
-      ATTEMPT: '25'
+      PAIRS: '0'
+      ATTEMPT: '26'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -133,7 +133,7 @@ jobs:
           }
           Write-Host "Installed at: $tauriExe"
           "PROBE_APP=$tauriExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Isolate Hub startup and Chat loading with a fixed desktop package
+      - name: Measure one-second input and shared backend reopen with tracing
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
@@ -144,7 +144,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: hubs-timings-${{ matrix.id }}-${{ github.run_attempt }}
+          name: hubs-extra-${{ matrix.id }}-${{ github.run_attempt }}
           path: native-results/
           retention-days: 7
           if-no-files-found: warn
