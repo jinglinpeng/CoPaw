@@ -1,4 +1,4 @@
-name: Desktop experiment • verify market startup on the PR head
+name: Desktop experiment • verify market startup on Windows with original patch bytes
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-26-intel]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     env:
@@ -38,7 +38,7 @@ jobs:
       - name: Apply only the proposed source change to the PR head
         working-directory: q
         run: |
-          git apply --index ../benchmark/market-registration.patch
+          git -C .. show HEAD:benchmark/market-registration.patch | git apply --index -
           git diff --cached --check
           git diff --cached --stat
           uv pip install --system -e '.[dev,test]'
