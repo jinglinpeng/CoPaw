@@ -1,4 +1,4 @@
-name: "Desktop experiment • profile frozen Python bootstrap hooks using the installed module archive"
+name: "Desktop experiment • trace full collections through application import and two backend turns"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,9 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50082650180, lane: hooks}
-          - {id: macos, os: macos-26-intel, source: 50082650180, lane: hooks}
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: hooks}
+          - {id: windows, os: windows-latest, source: 50082650180, lane: gcpath}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: gcpath}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: gcpath}
     env:
       PYTHONUTF8: '1'
       STUDY: ${{ matrix.lane }}
@@ -136,6 +136,27 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then exe=env/Scripts/python.exe; else exe=env/bin/python; fi
           uv pip install --python "$exe" pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.11 'setuptools<82'
           cat > check_app.py <<'PY'
+          import gc,sys,time
+          _started={}
+          _gc_calls=[]
+          _n=[0,0,0]
+          def _profile_gc(phase,info):
+              g=info['generation']
+              if phase=='start':
+                  chain=[]
+                  if g==2:
+                      frame=sys._getframe(1)
+                      while frame is not None and len(chain)<19:
+                          chain.append(str(frame.f_globals.get('__name__','?'))+'.'+frame.f_code.co_name+'@'+str(frame.f_lineno))
+                          frame=frame.f_back
+                  _started[g]=[time.time_ns(),gc.get_count(),gc.get_threshold(),_n[:],chain]
+              elif g in _started:
+                  _n[g]+=1
+                  t,c,th,counts,chain=_started.pop(g)
+                  elapsed=round((time.time_ns()-t)/1e6,3)
+                  if g==2 or elapsed>=20:
+                      _gc_calls.append([t,g,elapsed,info.get("collected"),c,th,counts,chain])
+          gc.callbacks.append(_profile_gc)
           import gc,logging,multiprocessing as mp,os,socket,sys
           mp.freeze_support()
           import click
@@ -170,6 +191,9 @@ jobs:
                       r=await client.get("/api/auth/status")
                       assert r.status_code==200
                       mark('auth')
+                      for endpoint in ('/api/config/theme','/api/settings/upload-limit','/api/agents','/api/chats','/api/chats/thinking-default','/api/frontend_plugin','/api/skills'):
+                          await client.get(endpoint)
+                      mark('firstAPI')
                       await asyncio.wait_for(app.state.startup_ready.wait(),60)
                       mark('ready')
                       ws=await app.state.get_agent_by_id('default')
@@ -216,6 +240,8 @@ jobs:
               out['resourceProvider']=type(pkg_resources.get_provider('qwenpaw')).__name__
               out['data']=pkg_resources.resource_exists('qwenpaw','providers/data')
               mark('probe')
+              gc.callbacks.remove(_profile_gc)
+              out['collections']=_gc_calls
               report('compat')
           PY
           cat > boot.spec <<'PY'
@@ -291,6 +317,7 @@ jobs:
                   env=dict(os.environ,BOOT_ARM=arm,PROBE_FULL=str(int(full)),PROBE_SUPPORT=str(Path("tests/integration").resolve()),QWENPAW_AUTH_ENABLED='false',QWENPAW_TELEMETRY_DISABLED='true',QWENPAW_DESKTOP_APP='1',NO_PROXY='localhost,127.0.0.1',HOME=d)
                   for k,key in enumerate(('WORKING_DIR','SECRET_DIR','DEPENDENCY_STATE_DIR','BACKUP_DIR')):
                       env['QWENPAW_'+key]=str(Path(d)/str(k))
+                  env.update(QP_TEST_WINDOW='1',QP_TRACE_DIR=d,QP_TRIAL='TQE')
                   start=time.time_ns()
                   p=subprocess.run([str(exe)],cwd=exe.parent,env=env,capture_output=True,text=True,encoding='utf8',errors='replace',timeout=120)
                   entries={a.split(' ',2)[1]:json.loads(a.split(' ',2)[2]) for a in p.stdout.splitlines() if a.startswith("BOOT_PROBE ")}
@@ -298,15 +325,14 @@ jobs:
                   if entries:
                       last=list(entries.values())[-1]
                       events=last.pop('events')
+                      for item in last.get('collections',[]):item[0]=round((item[0]-start)/1e6,3)
                       print('HOOKS',json.dumps(dict(i=i,arm=arm,full=full,ok=ok,stages=list(entries),ms={k:round((v-start)/1e6,3) for k,v,*_ in events},cpu={k:round(c/1e6,3) for k,_,c,*_ in events},loaded={k:z for k,_,_,*z in events},info=last),separators=(',',':')),flush=True)
                   if not ok:
                       fail.append((i,arm,full))
                       print('INCOMPLETE',fail[-1],p.returncode,sorted(entries),flush=True)
                       if len(fail)<=4:print(p.stderr[-2200:],p.stdout[-320:],flush=True)
                       if not entries and len(fail)>=3:raise RuntimeError(fail)
-          for i,order in enumerate(['ABCD']+orders+orders[::-1]):
-              for arm in order:measure(i,arm,False)
-          for arm in 'ADBC':measure(9,arm,True)
+          for i in range(1,4):measure(i,'A',True)
           print('INCOMPLETE_LIST',fail,flush=True)
           assert not fail,fail
           PY
