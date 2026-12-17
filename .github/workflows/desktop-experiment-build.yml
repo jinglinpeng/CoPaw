@@ -1,4 +1,4 @@
-name: "Desktop experiment • build stages and GC 1"
+name: "Desktop experiment • build phase-two market registration 1"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -32,7 +32,6 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             benchmark
-            src/qwenpaw/plugins
       - uses: actions/checkout@v4
         with:
           path: q
@@ -48,9 +47,9 @@ jobs:
           test "$(git rev-parse HEAD)" = "f65222a16f2fb5e67b7c99c20ee54d2db9acbe37"
           git log -1 --format='%H %s'
           test "$(git hash-object src/qwenpaw/plugins/python_backend.py)" = 0ed9eccf372f756db9b12bc5bafe0b6448e388c4
-          test "$(git hash-object ../src/qwenpaw/plugins/python_backend.py)" = 72ec43caea3b09f652619a580410ae25f7bad894
           python ../benchmark/native_patch.py
           git diff --stat
+          python -m compileall -q src/qwenpaw/_qp_trace.py
           git diff --check
           mkdir -p dist
       - if: runner.os == 'Linux'
