@@ -32,7 +32,7 @@ PROMPT = 'Hi DesktopPing'
 APP = Path(os.environ["PROBE_APP"]).resolve()
 assert APP.is_file(), APP
 JS = Path('benchmark/native_window.js').read_text(encoding='utf-8')
-if sys.argv[1] in ('hubs','skill-check','immediate','follow'):JS=JS.replace('},45000);','},78000);')
+JS=JS.replace('},45000);','},78000);')
 FIX = ROOT / 'saved'
 TRACE = ROOT / 'trace'
 TRACE.mkdir(exist_ok=True)
@@ -292,8 +292,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
     (ROOT/'window.js').write_text(JS.replace('__QP_CONFIG__',json.dumps(cfg)).replace('window.__qpEarly = cfg.early;', 'window.__qpEarly = cfg.early; window.__qpParallel = cfg.overlap;'),encoding='utf-8')
     fast = variant in ('C','D')
     env={**ENV,'QP_TEST_FAST':'1' if fast else '0','QP_DETAILS':'1' if profile else '0'}
-    if profile or PHASE in ('paths','snapshots','hubs','immediate','follow') or mode in ('sample','gate','probe','warmup'):
-        env['QP_TRACE_DIR']=str(TRACE)
+    env['QP_TRACE_DIR']=str(TRACE)
     sampler=threading.Event()
     peak=[]
     record=None
@@ -350,11 +349,38 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                     t['chatLoad']=t['chatLoaded']-t['chatBegin']
                 if 'post' in t:t.update(sendPost=t['post']-t['send'],postModel=t['model']-t['post'])
             if history:assert not model.requests
-            if PHASE in ('hubs','immediate','follow') and not prime:
+            if not prime and not history:
                 t['probeStart']=ms()-start
-                catalog=Api().api_request("GET","/api/market/providers",timeout=18)
-                t['probeEnd']=ms()-start
-                t['firstCount']=len(catalog.json())
+                t['firstCount']=0
+                t['extrasStatus']=t['marketCode']=0
+                try:
+                    api=Api()
+                    catalog=api.api_request("GET","/api/market/providers",timeout=42)
+                    t['probeEnd']=ms()-start
+                    keys=sorted(k["key"] for k in catalog.json())
+                    t['firstCount']=len(keys)
+                    t['marketCode']=int(keys==["aliyun","clawhub","modelscope","qwenpaw"])
+                    # Measure the cost moved out of launch into first API use.
+                    t['firstApiStart']=ms()-start
+                    extra=api.api_request("GET","/api/envs/catalog",timeout=35)
+                    t['firstApiEnd']=ms()-start
+                    t['extrasStatus']=extra.status_code if len(extra.json()) else 0
+                    if label.startswith(('cal-', 'skills-', 'profile-')):
+                        again=api.api_request("GET","/api/envs/catalog",timeout=35)
+                        t['repeatApiEnd']=ms()-start
+                        assert again.status_code==200 and len(again.json())==len(extra.json())
+                        for path in ("/api/tools","/api/agents/default/tools","/api/backups"):
+                            assert api.api_request("GET",path,timeout=30).status_code==200
+                        bad=httpx.post(base()+"/api/market/search",
+                            json={"query":"probe","provider_pages":{"qp-cold-invalid":1}},
+                            trust_env=False,timeout=25)
+                        assert bad.status_code==400 and "qp-cold-invalid" in bad.text
+                        t['routeCheck']=1
+                except Exception as e:
+                    print("API_CHECK_ERROR",label,type(e).__name__,str(e)[:130],flush=True)
+                    t['routeCheck']=0
+                    t.setdefault('probeEnd',ms()-start)
+                t['afterProbes']=ms()-start
             proc.wait(timeout=12)
             if mode=="sample": print("SAMPLE_LOCKS",trace_data(start,label))
             if profile:
@@ -363,10 +389,10 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
             sample={'label':label,'platform':PLATFORM,'mode':mode,'variant':variant,'times':t,'network':reqs,
                     'requests':len(model.requests),'longtasks':record['long'],'resources':record['resources'],
                     'scripts':record['scripts'],'tours':record['tourCount'],'usage':peak,
-                    'python':trace_data(start,label) if profile or PHASE in ('paths','snapshots','hubs','immediate','follow') or mode in ('sample','gate','probe','warmup') else {},'delay':delay}
+                    'python':trace_data(start,label),'delay':delay}
             if profile: print('PYTHON',label,sample['python'])
             save(sample)
-            if not prime and PHASE not in ('immediate','follow'):
+            if not prime and PHASE=='skill-check':
                 print('SAMPLE',json.dumps([label,variant,mode,t]),flush=True)
             elif label=='setup':
                 print('FIRST_SETUP',t,event_data()[0])
@@ -391,171 +417,152 @@ def setup():
     stop()
     shutil.copytree(HOME,FIX,symlinks=True,ignore=shutil.ignore_patterns('Singleton*','*.sock','*.socket','*.lock-wal'))
 
-def run_one(i,variant,mode):
-    label=f'{mode}-{i}-{variant}'
-    restore()
-    if mode=='warm':
-        window('prime-'+label,variant,'prime',prime=True)
-        ensure_ready()
-        time.sleep(.75)
-    try:
-        t,_=window(label,variant,mode)
-        return t
-    finally:
-        if RUNTIME.exists():
-            stop()
 
-def details():
-    for v in 'AD':
-        restore()
-        try:
-            one,history=window('trace-'+v,v,'trace',profile=True)
-            if not history.get('path'):
-                chats=Api().api_request('GET','/api/chats').json()
-                history['path']='/chat/'+chats[0]['id']
-            ensure_ready()
-            time.sleep(.7)
-            window('history-'+v,v,'history',history=history)
-        finally:
-            if RUNTIME.exists():stop()
+def configure(v, verify=False):
+    ENV['QP_TRIAL']=v
+    ENV['QP_SCAN_MODE']='verify' if verify else 'fast' if 'S' in v else 'base'
+    ENV['QP_OVERLAP']='1' if 'M' in v else '0'
+    return 'B' if 'E' in v else 'A'
+
+LANE=PHASE
+ENV['QP_STAGE_MODE']='C'
+rows=[]
+errors=[]
+def problem(label,key,detail):
+    errors.append([label,key,detail])
+    print('PROBLEM',json.dumps(errors[-1]),flush=True)
+
+def read_last():
+    return json.loads(read_lines(OUT/'samples.jsonl')[-1])
+
+def measure(i,v,kind):
+    label=f'{kind}-{i}-{v}'
     restore()
+    variant=configure(v,kind=='verify')
     try:
-        window('turns-A','A','turns',double=True)
+        t,_=window(label,variant,'pause' if kind=='typed' else 'gate',profile=kind=='profile')
+        sample=read_last()
+        p=sample['python']
+        def ensure(ok,key,value=None):
+            if not ok:problem(label,key,value)
+        ensure('gcRestore' in p and 'gcRaise' in p and 'poll200' in t,'startup')
+        if kind=='typed': ensure(t['filled']-t['input']>=990,'pause')
+        ensure(('E' in v)==('early' in t) and ('E' not in v or 'earlyDone' in t),'early')
+        ensure(('W' in v)==('parallel' in t),'window')
+        ensure(('R' in v)==('slim' in p),'routes')
+        ensure(('M' in v)==('used' in t),'model')
+        ensure(t['marketCode']==1,'providers',t['firstCount'])
+        ensure(t['extrasStatus']==200 and t.get('routeCheck',1)==1,'extra',t['extrasStatus'])
+        bg,pr,ready=p['background'],p['pluginsReady'],p['agentsReady']
+        def marks(key,cutoff=10**9):
+            return [list(map(int,k.split(':')[1:-1])) for k,ts in p.items()
+                    if k.startswith(key+':') and ts<=cutoff]
+        def number(key):
+            return next((int(k.split(':')[-1]) for k in p if k.startswith(key+':')),0)
+        def diff(a,b,source=p):
+            return source[a]-source[b] if a in source and b in source else None
+        def amount(name,index,until=10**9):
+            return round(sum(z[index] for z in marks(name,until))/1000,2)
+        admissions=len(marks('admit',pr))
+        ensure(admissions==(0 if 'H' in v or 'T' in v else 4),'before',admissions)
+        ensure(len(marks('admit'))>=4,'after',len(marks('admit')))
+        ensure('marketReady' in p,'market-startup')
+        if 'H' in v:ensure('marketStart' in p,'demand')
+        if 'D' in v:ensure(number('deferred')>0,'schema')
+        if 'R' in v:ensure('extrasEnd' in p,'extra-trigger')
+        ensure(not marks('changed'),'changed')
+        if kind=='verify':
+            checks=marks('checked')
+            ensure(len(checks)>=4 and all(row[0] for row in checks),'equivalence',checks)
+            print("COMPARE",label,json.dumps(checks),flush=True)
+        req,end=t['chatMake'],t['chatMakeHeaders']
+        assert req<=end<=t['post']
+        net=sample['network']
+        early_errors=[(r[0],r[4]) for r in net if len(r)==5 and r[4]>=400 and r[2]<=t['reply']]
+        if early_errors:print("EARLY_HTTP",label,json.dumps(early_errors),flush=True)
+        if kind=='cal':
+            print("TIMING",label,json.dumps(p),flush=True)
+            print("NETWORK",label,json.dumps(net),flush=True)
+        batches=marks('batch')
+        first=marks('scan')
+        row=dict(kind=kind,i=i,arm=v,
+          spawn=t['spawnBackend'],window=t['windowBuilt'],prefix=p['packageStart'],
+          compat=diff('compatEnd','compatBegin'),envLoad=diff('envDone','envLoaded'),pkg=diff('entry','packageStart'),
+          routes=diff('apiInclude','apiImports'),app=diff('appImported','appImport'),imports=diff('publish','packageStart'),
+          modules=number('size:publish'),schemas=number('deferred'),postModules=number('size:post'),publish=p['publish'],
+          bg=bg,host=t['connected'],pre=pr,ready=ready,plugin=pr-bg,agent=ready-pr,
+          seed=diff('channelBegin','background'),channel=diff('loaderBegin','channelBegin'),
+          setup=diff('preparePlugins','loaderBegin'),prepare=diff('pluginsReady','preparePlugins'),
+          earlyAdmit=admissions,admit=len(marks('admit')),ctx=amount('admit',1,pr),observe=amount('observe',0,pr),
+          firstBatch=round(batches[0][3]/1000,2) if batches else None,firstMods=first[0][1] if first else 0,
+          preScan=amount('batch',3,pr),replyScan=amount('batch',3,t['reply']),allScan=amount('batch',3),
+          input=t['input'],send=t['send'],make=req,made=end,chat=end-req,
+          wait=max(0,min(ready,end)-max(req,bg)),post=t['post'],toPost=t['post']-end,model=t['model'],
+          reply=t['reply'],sendReply=t['sendReply'],postModel=t['postModel'],modelReply=t['modelReply'],
+          lease=diff('leaseDone','lease'),auth=diff('authHeaders','auth',t),
+          sendPost=t['sendPost'],validate=diff('validated','validate',t),used=int('used' in t),
+          apiCalls=len([r for r in net if r[2]<=t['reply']]),httpErrors=len(early_errors),
+          phaseTwo=p.get('phaseTwo'),backgroundDone=p.get('backgroundDone'),marketStart=p.get('marketStart'),
+          marketReady=p.get('marketReady'),market=t['probeEnd']-t['probeStart'],queryAt=t['probeStart'],
+          firstCount=t['firstCount'],four=t['marketCode'],extras=diff('firstApiEnd','firstApiStart',t),
+          extraStart=p.get('extrasBegin'),extraImports=diff('extrasEnd','extrasBegin'),
+          extraEarly=int(p.get('extrasBegin',10**9)<t['reply']),extraStatus=t['extrasStatus'],
+          extraRepeat=diff('repeatApiEnd','firstApiEnd',t),routeCheck=t.get('routeCheck'),
+          requests=sample['requests'],tours=sample['tours'])
+        if not rows:print('FIELDS',json.dumps(list(row)),flush=True)
+        rows.append(row)
+        print('COLDROW',json.dumps(list(row.values()),separators=(',',':')),flush=True)
+        with (OUT/'cold.jsonl').open('a',encoding='utf-8') as f:print(json.dumps(row),file=f)
     finally:
         if RUNTIME.exists():stop()
-    restore()
-    try:
-        t,_=window('delay-A','A','delay',delay=1)
-        assert t['modelReply']>=980, t
-    finally:
-        if RUNTIME.exists():stop()
 
-# Bits 1=one-capture parent reuse, 2=early Chat, 4=overlap model validation.
-codes='ASBEMPQX'
-def configure(v, check=False):
-    bits=codes.index(v)
-    ENV['QP_SCAN_MODE']='verify' if check else 'fast' if bits&1 else 'base'
-    ENV['QP_OVERLAP']='1' if bits&4 else '0'
-    return 'B' if bits&2 else 'A'
+def run(i,v,kind):
+    try:measure(i,v,kind)
+    except CollidedMark:
+        print('COLLISION',kind,i,v,flush=True)
+        measure(i,v,kind)
 
-if PHASE in ('immediate','follow'):
-    ENV['QP_STAGE_MODE']='C'
-    setup()
-    rows=[]
-    issues=[]
-    def trial(i,v,kind):
-        label=f'{kind}-{i}-{v}'
-        restore()
-        flags=codes.index(v)
-        variant=configure(v,kind=='verify')
-        try:
-            if kind=='warm':
-                window('prime-'+label,'A','gate',prime=True)
-                ensure_ready()
-                time.sleep(1)
-            t,_=window(label,variant,'pause' if kind=='typed' else 'gate')
-            sample=json.loads(read_lines(OUT/'samples.jsonl')[-1])
-            p=sample['python']
-            assert 'gcRestore' in p and 'gcRaise' in p and 'poll200' in t
-            if kind=='typed': assert t['filled']-t['input']>=990
-            if flags&2: assert 'earlyDone' in t
-            assert bool(flags&2)==('early' in t)
-            bg,pr,ready=p['background'],p['pluginsReady'],p['agentsReady']
-            def marks(name):
-                return [list(map(int,key.split(':')[1:-1])) for key,ts in p.items()
-                        if key.startswith(name+':') and ts<=pr]
-            scans=marks('scan')
-            batches=marks('batch')
-            comp=marks('compare')
-            checked=marks('checked')
-            admits=marks('admit')
-            assert len(admits)==4 and all(k[0]==1 for k in admits),admits
-            assert len(batches)>=4 and len(batches)==len(comp),(batches,comp)
-            fast=bool(flags&1)
-            if kind=='verify':
-                print('MATCH17',json.dumps([label,checked,scans]),flush=True)
-                if len(checked)<4 or not all(k[0] for k in checked):issues.append(('check',label,checked))
-            if marks('changed'):issues.append(('change',label))
-            if not scans or scans[0][0]!=int(fast):issues.append(('mode',label,scans[:1]))
-            if bool(flags&4)!=('used' in t):issues.append(('reuse',label))
-            if t['firstCount']!=4:issues.append(('market',label,t['firstCount']))
-            catalog=Api().api_request('GET','/api/market/providers',timeout=18)
-            assert sorted(x['key'] for x in catalog.json())==['aliyun','clawhub','modelscope','qwenpaw']
-            sel=[x for x in scans if x[0]==int(fast)]
-            first=sel[0] if sel else [0]*15
-            def us(collection,index):
-                return round(sum(a[index] for a in collection)/1000,2)
-            net=sample['network']
-            req,end=t['chatMake'],t['chatMakeHeaders']
-            assert req<=end<=t['post']
-            estimates=[r for r in net if r[0].rstrip('/').endswith('/thinking') and end<=r[2]<=t['post']]
-            if i==0:
-                print('MARKS17',label,json.dumps(p),flush=True)
-                print('NETWORK17',label,json.dumps(net),flush=True)
-            row=dict(kind=kind,i=i,arm=v,host=t['connected'],bg=bg,pre=pr,ready=ready,
-                prefix=p['packageStart'],importMs=p['publish']-p['packageStart'],
-                plugin=pr-bg,other=ready-pr,ctx=us(admits,1),capture=us(batches,3),
-                first=round(batches[0][3]/1000,2),mods=first[1],origins=first[2],stdlib=first[3],facts=first[4],
-                known=us(sel,5),resolve=us(sel,6),classify=us(sel,7),construct=us(sel,8),witness=us(sel,9),
-                parent=us(sel,10),recheck=us(sel,11),calls=first[12],hits=first[13],dirs=first[14],
-                worker=us(comp,2),record=us(comp,3),copy=us(comp,4),diff=us(comp,5),
-                firstKnown=round(first[5]/1000,2),firstResolve=round(first[6]/1000,2),
-                firstClassify=round(first[7]/1000,2),firstConstruct=round(first[8]/1000,2),
-                firstWitness=round(first[9]/1000,2),firstParent=round(first[10]/1000,2),
-                input=t['input'],send=t['send'],make=req,made=end,chat=end-req,
-                overlap=max(0,min(ready,end)-max(req,bg)),post=t['post'],toPost=t['post']-end,
-                reply=t['reply'],sendReply=t['sendReply'],model=t['model'],postModel=t['postModel'],
-                modelReply=t['modelReply'],lease=p.get('leaseDone',0)-p.get('lease',0),
-                hostInput=t['input']-t['connected'],sendPost=t['sendPost'],firstCount=t['firstCount'],
-                prefetch=t.get('modelStart'),prefetchDone=t.get('modelDone'),used=int('used' in t),
-                validate=t['validate'],checked=t['validated'],validation=t['validated']-t['validate'],
-                beforeCheck=t['validate']-end,afterCheck=t['post']-t['validated'],think=len(estimates),
-                tours=sample['tours'],visits=sample['requests'],batches=len(batches))
-            if not rows:print('COLS17',json.dumps(list(row)),flush=True)
-            rows.append(row)
-            print('ROW17',json.dumps(list(row.values()),separators=(',',':')),flush=True)
-            with (OUT/'study.jsonl').open('a',encoding='utf-8') as f:print(json.dumps(row),file=f)
-        finally:
-            if RUNTIME.exists():stop()
-    def run(i,v,kind):
-        for attempt in range(2):
-            try:
-                trial(i,v,kind)
-                return
-            except CollidedMark:
-                if attempt:raise
-                print('REPEAT_COLLISION',i,v,kind)
-    def design(arms,kind,n):
-        # Williams design balances position and first-order carryover.
-        seq=[0]
-        for j in range(1,len(arms)//2):seq.extend([j,-j])
-        seq.append(len(arms)//2)
-        for i in range(n):
-            for j in seq:
-                run(i+1,arms[(i+j)%len(arms)],kind)
-    run(0,'A','prime')
-    run(0,'X','verify')
-    if PHASE=='immediate':
-        design(codes,'now',8)
-    else:
-        design('ASBX','typed',8)
-        design('ABMQ','warm',4)
-    run(1,'X','verify')
-    print('ISSUES17',json.dumps(issues),flush=True)
+def design(arms,kind,n):
+    order=[0]
+    for j in range(1,len(arms)//2):order.extend([j,-j])
+    order.append(len(arms)//2)
+    for i in range(n):
+        for j in order:run(i+1,arms[(j+i)%len(arms)],kind)
+
+def summarize():
     with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
-        print('###',PLATFORM,PHASE,'paired medians in milliseconds',file=out)
-        print('A baseline, S parent reuse, B preload Chat, M overlap validation, E S+B, P S+M, Q B+M, X S+B+M. All four hub plugins load normally. Mock stream.',file=out)
-        print('|scenario|arm|n|plugin|ready|input|chat|validate|click to reply|reply|paired saving|wins|',file=out)
-        print('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',file=out)
-        for kind in ('now','typed','warm'):
-            for v in codes:
-                a=[r for r in rows if r['arm']=='A' and r['kind']==kind]
-                b=[r for r in rows if r['arm']==v and r['kind']==kind]
-                if not b:continue
-                d=[u['reply']-w['reply'] for u,w in zip(a,b)]
-                print('',kind,v,len(b),*(statistics.median(r[k] for r in b) for k in ('plugin','ready','input','chat','validation','sendReply','reply')),
-                      statistics.median(d),sum(t>0 for t in d),'',sep='|',file=out)
-    PHASE='skill-check' if PHASE=='follow' else 'done'
+        print('###',PLATFORM,LANE,'paired medians in ms',file=out)
+        print('A baseline, R defer optional routes, T hubs phase two, H hubs on market demand or 20s, W overlap window start, E preload Chat, S parent reuse, M overlap model validation, D SDK schema diagnostic. Local mock model.',file=out)
+        print('|kind|arm|n|import|ready|input|create|POST to model|click to reply|launch to reply|paired saving|wins|first market|first optional API|',file=out)
+        print('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',file=out)
+        for kind in ['now','typed']:
+            group=[r for r in rows if r['kind']==kind]
+            for v in sorted(set(x['arm'] for x in group)):
+                a=[x for x in group if x['arm']=='A']
+                b=[x for x in group if x['arm']==v]
+                d=[x['reply']-y['reply'] for x,y in zip(a,b)]
+                med=lambda k:statistics.median(r[k] for r in b if r[k]!=None) if any(r[k]!=None for r in b) else "-"
+                print('',kind,v,len(b),*(med(k) for k in ['imports','ready','input','chat','postModel','sendReply','reply']),
+                    statistics.median(d),sum(z>0 for z in d),med('market'),med('extras'),'',sep='|',file=out)
+
+setup()
+run(0,'A','cal')
+if LANE=='core':
+    run(0,'RT','cal')
+    run(0,'RHWE','cal')
+    design(['A','R','T','H','RT','RH','RTWE','RHWE'],'now',8)
+    run(0,'RH','profile')
+elif LANE=='follow':
+    run(0,'RHWESM','cal')
+    run(0,'RHWDESM','cal')
+    design(['A','D','RH','RHD','RHWE','RHWESM','RTWESM','RHWDESM'],'now',8)
+    design(['A','H','RTWE','RHWE'],'typed',4)
+    run(0,'RHWESM','verify')
+    PHASE='skill-check'
+else:
+    raise ValueError(LANE)
+summarize()
+print('ISSUES',json.dumps(errors),flush=True)
 
 if PHASE=='skill-check':
     # All test skills exist only under the runner's disposable profile.
@@ -598,10 +605,11 @@ if PHASE=='skill-check':
             t,_=window(label,configure(v),'gate')
             sample=json.loads(read_lines(OUT/'samples.jsonl')[-1])
             p=sample['python']
-            assert 'gcRestore' in p and ('early' in t)==(v=='X')
-            assert ('used' in t)==(v=='X') and not any(k.startswith('changed:') for k in p)
+            assert 'gcRestore' in p and ('early' in t)==('E' in v)
+            assert t['marketCode']==1 and t.get('routeCheck')==1 and t['extrasStatus']==200
+            assert ('used' in t)==('M' in v) and not any(k.startswith('changed:') for k in p)
             count=sum(k.startswith('admit:') and ts<=p['pluginsReady'] for k,ts in p.items())
-            assert count==4,count
+            assert count==(4 if v=='A' else 0),count
             assert len(model.flags)==2,model.flags
             first,second=model.flags
             assert all(first[c] for c in ('viewerTool','listed','preloaded','filtered')),first
@@ -615,7 +623,7 @@ if PHASE=='skill-check':
                 if providers==['aliyun','clawhub','modelscope','qwenpaw']:break
                 if time.monotonic()>=deadline:raise AssertionError(providers)
                 time.sleep(.2)
-            out=dict(label=label,i=i,v=v,extra=extra,pre=count,providers=providers,flags=model.flags,
+            out=dict(label=label,i=i,v=v,extra=extra,pre=count,market=t['probeEnd']-t['probeStart'],providers=providers,flags=model.flags,
                      input=t['input'],host=t['connected'],ready=p['agentsReady'],send=t['send'],reply=t['reply'],
                      make=t['chatMakeHeaders']-t['chatMake'],beforePost=t['post']-t['chatMakeHeaders'],postModel=t['postModel'],
                      sendReply=t['sendReply'],toolRound=model.requests[1]-model.requests[0],lastReply=t['reply']-t['model']-(model.requests[1]-model.requests[0]),
@@ -624,13 +632,13 @@ if PHASE=='skill-check':
             with (OUT/'skill-check.jsonl').open('a',encoding='utf8') as f:print(json.dumps(out),file=f)
         finally:
             if RUNTIME.exists():stop()
-    for i in range(1,5):
-        for v in ('AX' if i%2 else 'XA'):
-            try:trial(i,v,0 if i<=2 else 30)
+    group=['A','RTWE','RHWE','RHWDESM']
+    for i in range(1,3):
+        for v in (group if i==1 else reversed(group)):
+            try:trial(i,v,0 if i==1 else 30)
             except CollidedMark:
                 print('REPEAT_COLLISION',i,v,'skill-check')
-                trial(i,v,0 if i<=2 else 30)
-if sys.argv[1] in ('immediate','follow'):
-    assert not issues,issues
+                trial(i,v,0 if i==1 else 30)
 model.shutdown()
 model.server_close()
+assert not errors,errors
