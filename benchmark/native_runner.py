@@ -498,7 +498,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                     'requests':len(model.requests),'longtasks':record['long'],'resources':record['resources'],
                     'scripts':record['scripts'],'tours':record['tourCount'],'usage':peak,
                     'python':trace_data(start,label),'delay':delay}
-            if profile: print('PYTHON',label,sample['python'])
+            if profile and not prime: print('PYTHONCOUNT',label,len(sample['python']))
             save(sample)
             if not prime and PHASE=='skill-check':
                 print('SAMPLE',json.dumps([label,variant,mode,t]),flush=True)
@@ -547,7 +547,7 @@ def measure(i,v,kind):
     restore()
     variant=configure(v,kind=='verify')
     try:
-        t,_=window(label,variant,'pause' if kind=='typed' else 'gate',profile=kind=='profile')
+        t,_=window(label,variant,'pause' if kind=='typed' else 'gate',profile=kind=='trace')
         sample=read_last()
         p=sample['python']
         def ensure(ok,key,value=None):
@@ -699,6 +699,14 @@ def measure(i,v,kind):
         row['longs']=len(sample['longtasks'])
         if kind=='profile':
             print("IMPORTCOST",json.dumps({k.rsplit(':',2)[0]:list(map(int,k.split(':')[-2:])) for k in p if k.startswith(('profile-','loaderCost:'))}),flush=True)
+        for k in ('entry','compatBegin','compatEnd','envBegin','envLoaded','envDone','uvicorn','appImport','fastapiBegin','fastapiEnd','routersBegin','apiImports','apiInclude','routersEnd','fastapi','appImported'):
+            row[k]=p.get(k)
+        if kind=='trace':
+            assert number('loaderCost') and len(list(OUT.glob(label+'-imports.tsv')))==1
+            row['loader']=number('loaderCost')/1000
+            row['codeN']=next(int(k.split(':')[1]) for k in p if k.startswith('loaderCost:'))
+        else:
+            row['loader']=row['codeN']=None
         if not rows:print('FIELDS',json.dumps(list(row)),flush=True)
         rows.append(row)
         print('COLDROW',json.dumps(list(row.values()),separators=(',',':')),flush=True)
@@ -735,169 +743,114 @@ def summarize():
                 print('',kind,v,len(b),*(med(k) for k in ['imports','ready','input','chat','postModel','sendReply','reply']),
                     statistics.median(d),sum(z>0 for z in d),med('market'),med('extras'),'',sep='|',file=out)
 
+assert LANE=='imports'
 setup()
-run(0,'T','cal')
-if LANE=='timing':
-    for arm in ['TQEJ','TQEY','TQEL']:run(0,arm,'cal')
-    design(['T','TQE','TQEJ','TQEL','TQEY','TNQE'],'now',6)
-    design(['T','TQE','TQEJ','TQEL'],'typed',4)
-    summarize()
-    print('FINAL_ISSUES',json.dumps(errors),flush=True)
-    model.shutdown()
-    model.server_close()
-    assert not errors,errors
-    sys.exit(0)
-elif LANE=='core':
-    combo='TCQE'
-    run(0,combo,'cal')
-    design(['T','TE','TQ','TQE','TC','TCE','TCQ',combo],'now',8)
-    design(['T','TE','TCQ',combo],'typed',4)
-elif LANE=='confirm':
-    combo='TQE'
-    run(0,combo,'cal')
-    design(['T','TE','TQ',combo],'now',4)
-    design(['T','TE','TQ',combo],'typed',4)
-    summarize()
-    print('ISSUES',json.dumps(errors),flush=True)
-    # Save a single conversation and replay its deep link with a fresh host
-    # on each launch. No model request may be sent when reading history.
-    restore()
-    try:
-        _,saved=window('seed',configure('T'),'gate')
-        if not saved.get('path'):
-            chats=Api().api_request('GET','/api/chats',timeout=30).json()
-            assert len(chats)==1
-            saved['path']='/chat/'+chats[0]['id']
-        assert saved['path'].startswith('/chat/') and saved['path']!='/chat/new'
-    finally:
-        if RUNTIME.exists():stop()
-    FIX=ROOT/'saved-conversation'
-    shutil.copytree(HOME,FIX,symlinks=True,ignore=shutil.ignore_patterns('Singleton*','*.sock','*.socket','*.lock-wal'))
-    for i in range(1,5):
-        for v in (['T',combo] if i%2 else [combo,'T']):
-            restore()
-            try:
-                t,_=window(f'history-{i}-{v}',configure(v),'history',history=saved)
-                sample=read_last()
-                errors_http=[(x[0],x[4]) for x in sample['network'] if len(x)==5 and x[4]>=400]
-                print('HISTORY',json.dumps(dict(i=i,arm=v,reply=t['reply'],connected=t['connected'],earlyDone=t.get('earlyDone'),chat=t.get('chatBegin'),loaded=t.get('chatLoaded'),requests=sample['requests'],http=errors_http)),flush=True)
-                assert sample['requests']==0 and ('E' in v)==('earlyDone' in t)
-                assert ('Q' in v)==('prioritized' in sample['python'])
-            finally:
-                if RUNTIME.exists():stop()
-    print('FINAL_ISSUES',json.dumps(errors),flush=True)
-    model.shutdown()
-    model.server_close()
-    assert not errors,errors
-    sys.exit(0)
-elif LANE=='follow':
-    combo='TNBQE'
-    run(0,combo,'cal')
-    design(['T','TN','TB','TNB','TQE','TNQE','TBQE',combo],'now',8)
-    design(['T','TE','TBQE',combo],'typed',4)
-    run(0,'T','profile')
-else:
-    raise ValueError(LANE)
-PHASE='skill-check'
-
-summarize()
-print('ISSUES',json.dumps(errors),flush=True)
-
-if PHASE=='skill-check':
-    # All test skills exist only under the runner's disposable profile.
-    ENV['QP_STAGE_MODE']='C'
-    if not FIX.exists():setup()
-    stock=['qwenpaw-hub','aliyun-hub','modelscope-hub','clawhub-hub']
-    PROMPT='DesktopPing Read the local qpviewprobe skill to get its reference.'
-    model.tool_call_name='Skill'
-    model.tool_call_arguments=json.dumps({'skill':'qpviewprobe'})
-    def trial(i,v,extra):
-        label=f'skills-{i}-{v}-{extra}'
-        restore()
-        plugins=WORK/'plugins'
-        seeded=json.loads((plugins/'.hub-defaults.json').read_text(encoding='utf-8'))
-        assert set(stock)<=set(seeded)
-        for name in stock:
-            root=plugins/name
-            assert not root.is_symlink()
-            assert json.loads((root/'plugin.json').read_text(encoding='utf-8'))['type']=='hub'
-        ws=WORK/'workspaces/default'
-        path=ws/'skill.json'
-        record=json.loads(path.read_text(encoding='utf-8')) if path.exists() else dict(schema_version='workspace-skill-manifest.v1',version=0,skills={})
-        model.preload_marker='Preload'+secrets.token_hex(8)
-        model.viewer_marker='Viewer'+secrets.token_hex(8)
-        model.flags=[]
-        def add(name,body,enabled=True,channel='console',preload=False,req=''):
-            dest=ws/'skills'/name
-            dest.mkdir(parents=True,exist_ok=False)
-            (dest/'SKILL.md').write_text(f'---\nname: {name}\ndescription: Local reference for {name}\n{req}---\nLocal reference {body}\n',encoding='utf-8')
-            record['skills'][name]=dict(enabled=enabled,channels=[channel],source='customized',preload=preload)
-        add('qpviewprobe',model.viewer_marker)
-        add('qppreloadprobe',model.preload_marker,preload=True)
-        add('qpdisabledprobe','DisabledQpMarker',enabled=False)
-        add('qpchannelprobe','OtherChannelQpMarker',channel='telegram',preload=True)
-        add('qpmissingprobe','MissingQpMarker',req='requires:\n  env: [QP_TEST_NEVER_SET_SKILL_REQUIREMENT]\n')
-        for ix in range(extra):
-            add('qpfixture%02d'%ix, 'Optional reference')
-        path.write_text(json.dumps(record),encoding='utf-8')
-        try:
-            t,_=window(label,configure(v),'gate')
-            sample=json.loads(read_lines(OUT/'samples.jsonl')[-1])
-            p=sample['python']
-            assert 'gcRestore' in p and ('early' in t)==('E' in v)
-            assert t['marketCode']==1 and t.get('routeCheck')==1 and t['extrasStatus']==200
-            assert ('used' in t)==('M' in v) and not any(k.startswith('changed:') for k in p)
-            count=sum(k.startswith('admit:') and ts<=p['pluginsReady'] for k,ts in p.items())
-            assert count==(4 if v=='A' else 0),count
-            assert len(model.flags)==2,model.flags
-            first,second=model.flags
-            assert all(first[c] for c in ('viewerTool','listed','preloaded','filtered')),first
-            assert not first['bodyInRequest'] and not first['fromTool'],first
-            assert second['fromTool'] and second['filtered'],second
-            assert first['extras']==extra,first
-            deadline=time.monotonic()+25
-            while True:
-                catalog=Api().api_request('GET','/api/market/providers',timeout=18).json()
-                providers=sorted(k['key'] for k in catalog)
-                if providers==['aliyun','clawhub','modelscope','qwenpaw']:break
-                if time.monotonic()>=deadline:raise AssertionError(providers)
-                time.sleep(.2)
-            out=dict(label=label,i=i,v=v,extra=extra,pre=count,market=t['probeEnd']-t['probeStart'],providers=providers,flags=model.flags,
-                     input=t['input'],host=t['connected'],ready=p['agentsReady'],send=t['send'],reply=t['reply'],
-                     make=t['chatMakeHeaders']-t['chatMake'],beforePost=t['post']-t['chatMakeHeaders'],postModel=t['postModel'],
-                     sendReply=t['sendReply'],toolRound=model.requests[1]-model.requests[0],lastReply=t['reply']-t['model']-(model.requests[1]-model.requests[0]),
-                     skills=[z[3]-z[2] for z in sample['network'] if z[0].rstrip('/').endswith('/skills') and len(z)==5])
-            print('SKILLCHECK',json.dumps(out),flush=True)
-            with (OUT/'skill-check.jsonl').open('a',encoding='utf8') as f:print(json.dumps(out),file=f)
-        finally:
-            if RUNTIME.exists():stop()
-    group=['T',combo]
-    for i in range(1,3):
-        for v in (group if i==1 else reversed(group)):
-            try:trial(i,v,0 if i==1 else 30)
-            except CollidedMark:
-                print('REPEAT_COLLISION',i,v,'skill-check')
-                trial(i,v,0 if i==1 else 30)
-PHASE='race'
-PROMPT='Hi DesktopPing'
-for i,v in enumerate([combo,'T']):
-    label=f'race-{i}-{v}'
-    restore()
-    try:
-        try:
-            t,_=window(label,configure(v),'gate')
-        except CollidedMark:
-            print('REPEAT_COLLISION',label,'race')
-            if RUNTIME.exists():stop()
-            restore()
-            t,_=window(label,configure(v),'gate')
-        p=read_last()['python']
-        print('GATECHECK',json.dumps(dict(label=label,checks=t['race'],ready=p['agentsReady'],market=p['marketReady'],reply=t['reply'])),flush=True)
-        if not all(x['valid'] and x['end']>=p['marketReady']-5 for x in t['race']): problem(label,'race',t['race'])
-    finally:
-        if RUNTIME.exists():stop()
+run(0,'TQE','cal')
+for i in range(1,7):
+    for mode in (('now','trace') if i%2 else ('trace','now')):
+        run(i,'TQE',mode)
 print('FINAL_ISSUES',json.dumps(errors),flush=True)
 model.shutdown()
 model.server_close()
 assert not errors,errors
 
+from collections import defaultdict
+import zlib,marshal,gc,hashlib,types
+from PyInstaller.archive.readers import CArchiveReader, PKG_ITEM_PYZ
+import PyInstaller
+if PLATFORM=='Windows':
+    backend=APP.parent/'binaries/qwenpaw-backend/qwenpaw-backend.exe'
+elif PLATFORM=='Darwin':
+    backend=APP.parents[1]/'Resources/binaries/qwenpaw-backend/qwenpaw-backend'
+else:
+    listing=subprocess.check_output(['dpkg-query','-L','qwenpaw-desktop'],text=True)
+    backend=next(Path(x) for x in listing.splitlines() if x.endswith('/binaries/qwenpaw-backend/qwenpaw-backend'))
+assert backend.is_file(),backend
+bundle=CArchiveReader(str(backend))
+pyz=bundle.open_embedded_archive(next(k for k,v in bundle.toc.items() if v[-1]==PKG_ITEM_PYZ))
+files=sorted(OUT.glob("trace-*-TQE-imports.tsv"))
+assert len(files)==6
+print('ARCHIVE',json.dumps([PyInstaller.__version__,sys.version,backend.stat().st_size,len(pyz.toc),hashlib.sha256(backend.read_bytes()).hexdigest()]))
+def bucket(name):
+    root=name.split('.')[0]
+    if root=='qwenpaw':
+        for prefix in ('app.routers','app.chats','app.crons','app','providers','agents','config','plugins','backup','security','utils','browser','envs'):
+            if name=='qwenpaw.'+prefix or name.startswith('qwenpaw.'+prefix+'.'):
+                return prefix
+        return 'other-qp'
+    if root in ('mcp','agentscope','openai','apscheduler','starlette','fastapi','httpx','httpcore','pydantic','pydantic_core','reme','uvicorn','typesafe_sdk','requests','cryptography'):
+        return root
+    return 'other'
+def load_table(path):
+    return {k:(int(own),int(total),parent) for k,own,total,parent in (r.split('\t') for r in path.read_text(encoding='utf8').splitlines()[2:])}
+costs=[load_table(path) for path in files]
+all_names=set().union(*costs)
+med=statistics.median
+for i,d in enumerate(costs):
+    groups=defaultdict(lambda:[0,0])
+    for k,v in d.items():
+        groups[bucket(k)][0]+=1
+        groups[bucket(k)][1]+=v[0]
+    print('MODULES',json.dumps([i+1,len(d),sum(x[0] for x in d.values()),groups],separators=(',',':')))
+keep=['qwenpaw.backup._utils.safe_swap','qwenpaw.backup','qwenpaw.app.chats','qwenpaw.app.chats.api','qwenpaw.app.routers','qwenpaw.providers','qwenpaw.providers.provider','agentscope.model','agentscope.tool','openai','mcp','fastapi','pydantic','uvicorn']
+items=[]
+for k in sorted(all_names):
+    obs=[d.get(k,(0,0,None)) for d in costs]
+    own=med([r[0] for r in obs])
+    accum=med([r[1] for r in obs])
+    if own>=2000000 or accum>=20000000 or k in keep:
+        items.append([k,int(own),int(accum),next((r[2] for r in obs if r[2]),''),sum(k in d for d in costs)])
+for j in range(0,len(items),30):print('HOT',json.dumps(items[j:j+30],separators=(',',':')))
+# Replay the packaged modules alone. Do not run their code. File order is
+# sorted by name because the stock timing hook records totals, not order.
+names=sorted(k for k in all_names if k in pyz.toc and pyz.toc[k][0] in (0,1))
+assert len(names)>2200
+entries=[(k,pyz._start_offset+pyz.toc[k][1],pyz.toc[k][2]) for k in names]
+print('COVER',json.dumps([len(entries),sum(x[2] for x in entries),[r['codeN'] for r in rows if r['kind']=='trace']]))
+tick=time.perf_counter_ns
+def replay(mode):
+    gc.collect()
+    gc.disable()
+    fd=None
+    retained=[]
+    times=[0]*5
+    per=defaultdict(lambda:[0]*5)
+    try:
+        start=tick()
+        if mode=='one':fd=open(backend,'rb')
+        for k,offset,length in entries:
+            if mode=='stock':
+                item=pyz.extract(k)
+            else:
+                t0=tick()
+                if fd is None:f=open(backend,'rb')
+                else:f=fd
+                t1=tick()
+                f.seek(offset)
+                data=f.read(length)
+                t2=tick()
+                if fd is None:f.close()
+                t3=tick()
+                raw=zlib.decompress(data)
+                t4=tick()
+                item=marshal.loads(raw)
+                t5=tick()
+                sub=per[bucket(k)]
+                for i,value in enumerate((t1-t0,t2-t1,t3-t2,t4-t3,t5-t4)):
+                    times[i]+=value
+                    sub[i]+=value
+            retained.append(item)
+        if fd is not None:fd.close()
+        duration=tick()-start
+        assert all(isinstance(x,types.CodeType) for x in retained)
+        if mode=='stock':return duration,[],{},[x.co_filename for x in retained]
+        return duration,times,per,[x.co_filename for x in retained]
+    finally:
+        if fd is not None:fd.close()
+        gc.enable()
+_,_,_,expected=replay('stock')
+for i in range(1,9):
+    for mode in (['stock','per','one'] if i%2 else ['one','per','stock']):
+        elapsed,stamps,groups,labels=replay(mode)
+        assert expected==labels
+        print('REPLAY',json.dumps([i,mode,elapsed,stamps,groups],separators=(',',':')),flush=True)
