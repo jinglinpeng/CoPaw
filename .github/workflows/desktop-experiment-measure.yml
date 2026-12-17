@@ -1,4 +1,4 @@
-name: "Desktop experiment • native import breakdown and archive replay"
+name: "Desktop experiment • replicate import CPU and time across native runners"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,9 +15,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50082650180, lane: imports}
-          - {id: macos, os: macos-26-intel, source: 50082650180, lane: imports}
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: imports}
+          - {id: windows, os: windows-latest, source: 50082650180, lane: cpu1}
+          - {id: windows, os: windows-latest, source: 50082650180, lane: cpu2}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: cpu1}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: cpu2}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: cpu1}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: cpu2}
     env:
       PYTHONUTF8: '1'
       STUDY: ${{ matrix.lane }}
@@ -34,7 +37,7 @@ jobs:
       - name: Prepare runner-side driver
         shell: bash
         run: |
-          python -m pip install httpx psutil pyinstaller==6.22.3
+          python -m pip install httpx psutil
           python -m py_compile benchmark/native_runner.py
           node --check benchmark/native_window.js
       - uses: actions/download-artifact@v4
@@ -132,7 +135,7 @@ jobs:
           }
           Write-Host "Installed at: $tauriExe"
           "PROBE_APP=$tauriExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Measure imports with paired controls, then time read, inflate and marshal in isolation
+      - name: Measure cold reply, memory, stages and marketplace readiness
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
