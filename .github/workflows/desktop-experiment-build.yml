@@ -1,4 +1,4 @@
-name: "Desktop experiment • build cold path combinations"
+name: "Desktop experiment • build stages and GC 1"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -130,7 +130,7 @@ jobs:
         run: python -c "import sys,hashlib; print(hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest(),sys.argv[1])" dist/QwenPaw-Tauri-*-${{ matrix.suffix }}
       - uses: actions/upload-artifact@v4
         with:
-          name: cold-probe-${{ matrix.id }}
+          name: stage-probe-${{ matrix.id }}
           path: q/dist/QwenPaw-Tauri-*-${{ matrix.suffix }}
           compression-level: 0
           retention-days: 7
