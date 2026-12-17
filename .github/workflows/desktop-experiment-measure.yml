@@ -1,4 +1,4 @@
-name: "Desktop experiment • market linux from 50036290304"
+name: "Desktop experiment • market windows from 50036290304"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: linux, os: ubuntu-24.04, source: 50036290304, lane: market}
+          - {id: windows, os: windows-latest, source: 50036290304, lane: market}
     env:
       PYTHONUTF8: '1'
       STUDY: ${{ matrix.lane }}
