@@ -32,7 +32,7 @@ PROMPT = 'Hi DesktopPing'
 APP = Path(os.environ["PROBE_APP"]).resolve()
 assert APP.is_file(), APP
 JS = Path('benchmark/native_window.js').read_text(encoding='utf-8')
-if sys.argv[1] in ('hubs','skill-check'):JS=JS.replace('},45000);','},78000);')
+if sys.argv[1] in ('hubs','skill-check','immediate','follow'):JS=JS.replace('},45000);','},78000);')
 FIX = ROOT / 'saved'
 TRACE = ROOT / 'trace'
 TRACE.mkdir(exist_ok=True)
@@ -284,14 +284,15 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
          'profile':profile,'next':double,'history':bool(history),'path':history['path'] if history else None,
          'input':'.qwenpaw-sender [role="textbox"][contenteditable="true"], textarea.qwenpaw-sender-input',
          'button':'button.qwenpaw-sender-actions-btn.qwenpaw-btn-primary'}
+    cfg['overlap']=ENV.get('QP_OVERLAP')=='1'
     cfg['pause']=1000 if mode=='pause' else 0
     model.sink='/probe-'+secrets.token_hex(16)
     model.active=label
     cfg['sink']=f'http://127.0.0.1:{model.server_port}'+model.sink
-    (ROOT/'window.js').write_text(JS.replace('__QP_CONFIG__',json.dumps(cfg)),encoding='utf-8')
+    (ROOT/'window.js').write_text(JS.replace('__QP_CONFIG__',json.dumps(cfg)).replace('window.__qpEarly = cfg.early;', 'window.__qpEarly = cfg.early; window.__qpParallel = cfg.overlap;'),encoding='utf-8')
     fast = variant in ('C','D')
     env={**ENV,'QP_TEST_FAST':'1' if fast else '0','QP_DETAILS':'1' if profile else '0'}
-    if profile or PHASE in ('paths','snapshots','hubs') or mode in ('sample','gate','probe','warmup'):
+    if profile or PHASE in ('paths','snapshots','hubs','immediate','follow') or mode in ('sample','gate','probe','warmup'):
         env['QP_TRACE_DIR']=str(TRACE)
     sampler=threading.Event()
     peak=[]
@@ -349,7 +350,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                     t['chatLoad']=t['chatLoaded']-t['chatBegin']
                 if 'post' in t:t.update(sendPost=t['post']-t['send'],postModel=t['model']-t['post'])
             if history:assert not model.requests
-            if PHASE=='hubs' and not prime:
+            if PHASE in ('hubs','immediate','follow') and not prime:
                 t['probeStart']=ms()-start
                 catalog=Api().api_request("GET","/api/market/providers",timeout=18)
                 t['probeEnd']=ms()-start
@@ -362,10 +363,10 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
             sample={'label':label,'platform':PLATFORM,'mode':mode,'variant':variant,'times':t,'network':reqs,
                     'requests':len(model.requests),'longtasks':record['long'],'resources':record['resources'],
                     'scripts':record['scripts'],'tours':record['tourCount'],'usage':peak,
-                    'python':trace_data(start,label) if profile or PHASE in ('paths','snapshots','hubs') or mode in ('sample','gate','probe','warmup') else {},'delay':delay}
+                    'python':trace_data(start,label) if profile or PHASE in ('paths','snapshots','hubs','immediate','follow') or mode in ('sample','gate','probe','warmup') else {},'delay':delay}
             if profile: print('PYTHON',label,sample['python'])
             save(sample)
-            if not prime:
+            if not prime and PHASE not in ('immediate','follow'):
                 print('SAMPLE',json.dumps([label,variant,mode,t]),flush=True)
             elif label=='setup':
                 print('FIRST_SETUP',t,event_data()[0])
@@ -429,10 +430,137 @@ def details():
     finally:
         if RUNTIME.exists():stop()
 
+# Bits 1=one-capture parent reuse, 2=early Chat, 4=overlap model validation.
+codes='ASBEMPQX'
+def configure(v, check=False):
+    bits=codes.index(v)
+    ENV['QP_SCAN_MODE']='verify' if check else 'fast' if bits&1 else 'base'
+    ENV['QP_OVERLAP']='1' if bits&4 else '0'
+    return 'B' if bits&2 else 'A'
+
+if PHASE in ('immediate','follow'):
+    ENV['QP_STAGE_MODE']='C'
+    setup()
+    rows=[]
+    issues=[]
+    def trial(i,v,kind):
+        label=f'{kind}-{i}-{v}'
+        restore()
+        flags=codes.index(v)
+        variant=configure(v,kind=='verify')
+        try:
+            if kind=='warm':
+                window('prime-'+label,'A','gate',prime=True)
+                ensure_ready()
+                time.sleep(1)
+            t,_=window(label,variant,'pause' if kind=='typed' else 'gate')
+            sample=json.loads(read_lines(OUT/'samples.jsonl')[-1])
+            p=sample['python']
+            assert 'gcRestore' in p and 'gcRaise' in p and 'poll200' in t
+            if kind=='typed': assert t['filled']-t['input']>=990
+            if flags&2: assert 'earlyDone' in t
+            assert bool(flags&2)==('early' in t)
+            bg,pr,ready=p['background'],p['pluginsReady'],p['agentsReady']
+            def marks(name):
+                return [list(map(int,key.split(':')[1:-1])) for key,ts in p.items()
+                        if key.startswith(name+':') and ts<=pr]
+            scans=marks('scan')
+            batches=marks('batch')
+            comp=marks('compare')
+            checked=marks('checked')
+            admits=marks('admit')
+            assert len(admits)==4 and all(k[0]==1 for k in admits),admits
+            assert len(batches)>=4 and len(batches)==len(comp),(batches,comp)
+            fast=bool(flags&1)
+            if kind=='verify':
+                print('MATCH17',json.dumps([label,checked,scans]),flush=True)
+                if len(checked)<4 or not all(k[0] for k in checked):issues.append(('check',label,checked))
+            if marks('changed'):issues.append(('change',label))
+            if not scans or scans[0][0]!=int(fast):issues.append(('mode',label,scans[:1]))
+            if bool(flags&4)!=('used' in t):issues.append(('reuse',label))
+            if t['firstCount']!=4:issues.append(('market',label,t['firstCount']))
+            catalog=Api().api_request('GET','/api/market/providers',timeout=18)
+            assert sorted(x['key'] for x in catalog.json())==['aliyun','clawhub','modelscope','qwenpaw']
+            sel=[x for x in scans if x[0]==int(fast)]
+            first=sel[0] if sel else [0]*15
+            def us(collection,index):
+                return round(sum(a[index] for a in collection)/1000,2)
+            net=sample['network']
+            req,end=t['chatMake'],t['chatMakeHeaders']
+            assert req<=end<=t['post']
+            estimates=[r for r in net if r[0].rstrip('/').endswith('/thinking') and end<=r[2]<=t['post']]
+            if i==0:
+                print('MARKS17',label,json.dumps(p),flush=True)
+                print('NETWORK17',label,json.dumps(net),flush=True)
+            row=dict(kind=kind,i=i,arm=v,host=t['connected'],bg=bg,pre=pr,ready=ready,
+                prefix=p['packageStart'],importMs=p['publish']-p['packageStart'],
+                plugin=pr-bg,other=ready-pr,ctx=us(admits,1),capture=us(batches,3),
+                first=round(batches[0][3]/1000,2),mods=first[1],origins=first[2],stdlib=first[3],facts=first[4],
+                known=us(sel,5),resolve=us(sel,6),classify=us(sel,7),construct=us(sel,8),witness=us(sel,9),
+                parent=us(sel,10),recheck=us(sel,11),calls=first[12],hits=first[13],dirs=first[14],
+                worker=us(comp,2),record=us(comp,3),copy=us(comp,4),diff=us(comp,5),
+                firstKnown=round(first[5]/1000,2),firstResolve=round(first[6]/1000,2),
+                firstClassify=round(first[7]/1000,2),firstConstruct=round(first[8]/1000,2),
+                firstWitness=round(first[9]/1000,2),firstParent=round(first[10]/1000,2),
+                input=t['input'],send=t['send'],make=req,made=end,chat=end-req,
+                overlap=max(0,min(ready,end)-max(req,bg)),post=t['post'],toPost=t['post']-end,
+                reply=t['reply'],sendReply=t['sendReply'],model=t['model'],postModel=t['postModel'],
+                modelReply=t['modelReply'],lease=p.get('leaseDone',0)-p.get('lease',0),
+                hostInput=t['input']-t['connected'],sendPost=t['sendPost'],firstCount=t['firstCount'],
+                prefetch=t.get('modelStart'),prefetchDone=t.get('modelDone'),used=int('used' in t),
+                validate=t['validate'],checked=t['validated'],validation=t['validated']-t['validate'],
+                beforeCheck=t['validate']-end,afterCheck=t['post']-t['validated'],think=len(estimates),
+                tours=sample['tours'],visits=sample['requests'],batches=len(batches))
+            if not rows:print('COLS17',json.dumps(list(row)),flush=True)
+            rows.append(row)
+            print('ROW17',json.dumps(list(row.values()),separators=(',',':')),flush=True)
+            with (OUT/'study.jsonl').open('a',encoding='utf-8') as f:print(json.dumps(row),file=f)
+        finally:
+            if RUNTIME.exists():stop()
+    def run(i,v,kind):
+        for attempt in range(2):
+            try:
+                trial(i,v,kind)
+                return
+            except CollidedMark:
+                if attempt:raise
+                print('REPEAT_COLLISION',i,v,kind)
+    def design(arms,kind,n):
+        # Williams design balances position and first-order carryover.
+        seq=[0]
+        for j in range(1,len(arms)//2):seq.extend([j,-j])
+        seq.append(len(arms)//2)
+        for i in range(n):
+            for j in seq:
+                run(i+1,arms[(i+j)%len(arms)],kind)
+    run(0,'A','prime')
+    run(0,'X','verify')
+    if PHASE=='immediate':
+        design(codes,'now',8)
+    else:
+        design('ASBX','typed',8)
+        design('ABMQ','warm',4)
+    run(1,'X','verify')
+    print('ISSUES17',json.dumps(issues),flush=True)
+    with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
+        print('###',PLATFORM,PHASE,'paired medians in milliseconds',file=out)
+        print('A baseline, S parent reuse, B preload Chat, M overlap validation, E S+B, P S+M, Q B+M, X S+B+M. All four hub plugins load normally. Mock stream.',file=out)
+        print('|scenario|arm|n|plugin|ready|input|chat|validate|click to reply|reply|paired saving|wins|',file=out)
+        print('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',file=out)
+        for kind in ('now','typed','warm'):
+            for v in codes:
+                a=[r for r in rows if r['arm']=='A' and r['kind']==kind]
+                b=[r for r in rows if r['arm']==v and r['kind']==kind]
+                if not b:continue
+                d=[u['reply']-w['reply'] for u,w in zip(a,b)]
+                print('',kind,v,len(b),*(statistics.median(r[k] for r in b) for k in ('plugin','ready','input','chat','validation','sendReply','reply')),
+                      statistics.median(d),sum(t>0 for t in d),'',sep='|',file=out)
+    PHASE='skill-check' if PHASE=='follow' else 'done'
+
 if PHASE=='skill-check':
     # All test skills exist only under the runner's disposable profile.
     ENV['QP_STAGE_MODE']='C'
-    setup()
+    if not FIX.exists():setup()
     stock=['qwenpaw-hub','aliyun-hub','modelscope-hub','clawhub-hub']
     PROMPT='DesktopPing Read the local qpviewprobe skill to get its reference.'
     model.tool_call_name='Skill'
@@ -446,14 +574,7 @@ if PHASE=='skill-check':
         for name in stock:
             root=plugins/name
             assert not root.is_symlink()
-            if v=='Z':
-                root.rename(HOME/('parked-'+name))
-            elif v in 'GH':
-                path=root/'plugin.json'
-                data=json.loads(path.read_text(encoding='utf-8'))
-                assert data['type']=='hub'
-                data['type']='general'
-                path.write_text(json.dumps(data),encoding='utf-8')
+            assert json.loads((root/'plugin.json').read_text(encoding='utf-8'))['type']=='hub'
         ws=WORK/'workspaces/default'
         path=ws/'skill.json'
         record=json.loads(path.read_text(encoding='utf-8')) if path.exists() else dict(schema_version='workspace-skill-manifest.v1',version=0,skills={})
@@ -474,12 +595,13 @@ if PHASE=='skill-check':
             add('qpfixture%02d'%ix, 'Optional reference')
         path.write_text(json.dumps(record),encoding='utf-8')
         try:
-            t,_=window(label,'B' if v=='H' else 'A','gate')
+            t,_=window(label,configure(v),'gate')
             sample=json.loads(read_lines(OUT/'samples.jsonl')[-1])
             p=sample['python']
-            assert 'gcRestore' in p and ('early' in t)==(v=='H')
+            assert 'gcRestore' in p and ('early' in t)==(v=='X')
+            assert ('used' in t)==(v=='X') and not any(k.startswith('changed:') for k in p)
             count=sum(k.startswith('admit:') and ts<=p['pluginsReady'] for k,ts in p.items())
-            assert count==(4 if v=='A' else 0),count
+            assert count==4,count
             assert len(model.flags)==2,model.flags
             first,second=model.flags
             assert all(first[c] for c in ('viewerTool','listed','preloaded','filtered')),first
@@ -490,7 +612,7 @@ if PHASE=='skill-check':
             while True:
                 catalog=Api().api_request('GET','/api/market/providers',timeout=18).json()
                 providers=sorted(k['key'] for k in catalog)
-                if providers==([] if v=='Z' else ['aliyun','clawhub','modelscope','qwenpaw']):break
+                if providers==['aliyun','clawhub','modelscope','qwenpaw']:break
                 if time.monotonic()>=deadline:raise AssertionError(providers)
                 time.sleep(.2)
             out=dict(label=label,i=i,v=v,extra=extra,pre=count,providers=providers,flags=model.flags,
@@ -502,664 +624,13 @@ if PHASE=='skill-check':
             with (OUT/'skill-check.jsonl').open('a',encoding='utf8') as f:print(json.dumps(out),file=f)
         finally:
             if RUNTIME.exists():stop()
-    for v in 'AGZH':trial(0,v,0)
-    for i in range(1,TRIALS+1):
-        for extra in ([0,30] if i%2 else [30,0]):trial(i,'H',extra)
-elif PHASE=='hubs':
-    # Only in the ephemeral runner HOME. Each process starts with identical settings
-    # from FIX. Keep the "already seeded" flag that also preserves user uninstalls.
-    ENV['QP_STAGE_MODE']='C'
-    setup()
-    results=[]
-    hubs=['qwenpaw-hub','aliyun-hub','modelscope-hub','clawhub-hub']
-    arms={'A':(4,False),'B':(4,True),'G':(4,False),'H':(4,True)}
-    def trial(i,v,kind):
-        n,early=arms[v]
-        label=f'{kind}-{i}-{v}'
-        restore()
-        plugins=WORK/'plugins'
-        marker=json.loads((plugins/'.hub-defaults.json').read_text(encoding='utf-8'))
-        assert set(hubs)<=set(marker),marker
-        # Change only the classification used by load_all_plugins in this disposable fixture.
-        # All four original Python plugins and their registration code stay in place.
-        if v in 'GH':
-            for name in hubs:
-                path=plugins/name/'plugin.json'
-                data=json.loads(path.read_text(encoding='utf-8'))
-                assert data['type']=='hub'
-                data['type']='general'
-                path.write_text(json.dumps(data),encoding='utf-8')
-        try:
-            if kind=='warm':
-                window('prime-'+label,'A','gate',prime=True)
-                ensure_ready()
-                time.sleep(1)
-            t,_=window(label,'B' if early else 'A','pause' if kind=='typed' else 'gate')
-            sample=json.loads(read_lines(OUT/'samples.jsonl')[-1])
-            p=sample['python']
-            assert ('early' in t)==early and 'poll200' in t
-            if kind=='typed': assert t['filled']-t['input']>=990
-            assert 'gcRestore' in p and 'gcRaise' in p
-            assert sum((plugins/x/'plugin.json').exists() for x in hubs)==n
-            deadline=time.monotonic()+20
-            while True:
-                endpoint=Api().api_request('GET','/api/market/providers',timeout=18)
-                providers=sorted(x['key'] for x in endpoint.json())
-                if len(providers)==n:break
-                if time.monotonic()>=deadline:raise AssertionError((label,providers))
-                time.sleep(.15)
-            assert providers==['aliyun','clawhub','modelscope','qwenpaw'],providers
-            req,end=t['chatMake'],t['chatMakeHeaders']
-            bg,pre,agt=p['background'],p['pluginsReady'],p['agentsReady']
-            batch=[list(map(int,k.split(':')[1:5])) for k,when in p.items() if k.startswith('batch:') and when<=pre]
-            relevant=[k.split(':') for k,when in p.items() if k.startswith('admit:') and when<=pre]
-            assert all(k[1]=='1' for k in relevant)
-            assert (not relevant)==(v in 'GH'),(v,relevant)
-            if early:assert 'earlyDone' in t,t
-            assert req<=end<=t['post']
-            net=sample['network']
-            nr=[(q[0],q[1],q[2],q[3]-q[2] if len(q)>3 else None,q[4] if len(q)>4 else None) for q in net if q[2]<=t['model']]
-            if i==1 or kind=='warmup':
-                print("NETWORK",label,json.dumps(nr),flush=True)
-                print("MARKS",label,json.dumps(p),flush=True)
-            row=dict(kind=kind,i=i,arm=v,hubs=n,providers=providers,early=early,host=t['connected'],
-                bg=bg,pre=pre,ready=agt,plugin=pre-bg,other=agt-pre,calls=len(relevant),
-                ctx=round(sum(int(k[2]) for k in relevant)/1000,1),capture=round(sum(x[3] for x in batch)/1000,1),
-                firstCapture=round(batch[0][3]/1000,1) if batch else 0,mods=batch[0][1] if batch else 0,
-                importMs=p['publish']-p['packageStart'],package=p['entry']-p['packageStart'],
-                envLoad=p['envDone']-p['envLoaded'],routes=p['apiInclude']-p['apiImports'],
-                initApp=p['appImported']-p['appImport'],lifespan=p['lifespanReady']-p['publish'],
-                auth=t.get('authHeaders',0)-t.get('auth',0),info=t.get('infoDone',0)-t.get('infoBegin',0),
-                input=t['input'],send=t['send'],chatReady=t.get('chatLoaded'),chatLoad=t.get('chatLoad'),
-                make=req,made=end,chat=end-req,overlap=max(0,min(pre,end)-max(req,bg)),
-                agentOverlap=max(0,min(agt,end)-max(req,bg)),post=t['post'],toPost=t['post']-end,
-                reply=t['reply'],sendReply=t['sendReply'],model=t['model'],postModel=t['postModel'],
-                modelReply=t['modelReply'],lease=p.get('leaseDone',0)-p.get('lease',0),
-                think=t.get('thinkingHeaders',0)-t.get('thinking',0),hostReply=t['reply']-t['connected'],
-                hostInput=t['input']-t['connected'],sendPost=t['sendPost'],requests=len(nr),
-                probeBegin=t['probeStart']-t['reply'],probeEnd=t['probeEnd']-t['reply'],firstCount=t['firstCount'],
-                lateCalls=sum(k.startswith('admit:') and pre<when<=t['reply'] for k,when in p.items()),
-                lateBatch=sum(k.startswith('batch:') and pre<when<=t['reply'] for k,when in p.items()),
-                marketReq=sum('/market/' in x[0] for x in nr),tours=sample['tours'])
-            results.append(row)
-            print('HUBROW',json.dumps(row),flush=True)
-            with (OUT/'hubs.jsonl').open('a',encoding='utf-8') as f:print(json.dumps(row),file=f)
-        finally:
-            if RUNTIME.exists():stop()
-    for v in 'AGHB':trial(0,v,'warmup')
-    for i in range(TRIALS):
-        for v in ('AGHB','GBAH','BHGA','HABG')[i%4]:trial(i+1,v,'now')
-    with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
-        print('###',PLATFORM,'paired launches, milliseconds',file=out)
-        print('All use the most recent Python improvements. All four stock Hub scripts active. G/H simulate phase 2 discovery via disposable manifest classification. B/H prefetch Chat. Not for distribution.',file=out)
-        print('|arms|measure|left|right|paired saving|wins|',file=out)
-        print('|---|---|---:|---:|---:|---:|',file=out)
-        for va,vb in ['AG','AB','BH','GH','AH']:
-            a=[r for r in results if r['kind']=='now' and r['arm']==va]
-            b=[r for r in results if r['kind']=='now' and r['arm']==vb]
-            for key in ('host','plugin','capture','ready','input','chat','sendReply','reply'):
-                d=[x[key]-y[key] for x,y in zip(a,b)]
-                print('',va+vb,key,statistics.median([x[key] for x in a]),statistics.median([x[key] for x in b]),statistics.median(d),sum(t>0 for t in d),'',sep='|',file=out)
-elif PHASE=='smoke':
-    setup()
-    for variant in 'ABCD':
-        run_one(0,variant,'smoke')
-elif PHASE=='typing':
-    setup()
-    for variant in 'AB':
-        run_one(0,variant,'warmup')
-    elapsed = {x:[] for x in 'ABEF'}
-    for i in range(TRIALS):
-        for case in ['ABFE','BEAF','EFBA','FAEB'][i%4]:
-            variant = {'E':'A','F':'B'}.get(case,case)
-            mode = 'pause' if case in 'EF' else 'now'
-            t=run_one(i+1,variant,mode)
-            if mode=='pause':assert t['filled']-t['input']>=990, t
-            elapsed[case].append(t['reply'])
-    with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
-        print('###', PLATFORM,'· ordinary vs preloaded chat, 8 matched blocks (ms)',file=out)
-        print('|entry|ordinary|preloaded|median paired saving|wins|',file=out)
-        print('|---|---:|---:|---:|---:|',file=out)
-        for title,default,early in [('immediate','A','B'),('wait 1 s before fill','E','F')]:
-            a,b=elapsed[default],elapsed[early]
-            d=[x-y for x,y in zip(a,b)]
-            print(title,statistics.median(a),statistics.median(b),statistics.median(d),sum(v>0 for v in d),sep='|',file=out)
-elif PHASE=='sample':
-    # Sample only the packaged backend launched under this isolated CI profile.
-    from collections import Counter
-    setup()
-    def sample_backend(index, result):
-        start=time.monotonic()
-        while time.monotonic()-start<40:
-            if RUNTIME.exists() and 'spawnBackend' in native():
-                break
-            time.sleep(.02)
-        else: return
-        pid=native()['spawnBackend'][0]
-        child=next(c for c in psutil.Process(pid).children() if c.name().lower().startswith('qwenpaw-backend'))
-        assert Path(child.exe()).resolve().is_relative_to(APP.parent)
-        raw=OUT/f'stacks-{index}.txt'
-        cmd=['py-spy','record','--pid',str(child.pid),'--duration','7','--rate','50',
-             '--format','raw','--output',str(raw)]
-        if index!=2:cmd.append('--idle')
-        print('Sampling isolated packaged host',child.name(),'after publish, ms',ms()-RUNTIME.stat().st_mtime_ns//1000000)
-        r=subprocess.run(cmd,timeout=30)
-        if r.returncode or not raw.exists():return
-        groups,leaves=Counter(),Counter()
-        for line in read_lines(raw):
-            if ' ' not in line:continue
-            stack,n=line.rsplit(' ',1)
-            if not n.isdigit(): continue
-            frames=[e for e in stack.split(';') if 'qwenpaw' in e.lower() or 'plugin' in e.lower()]
-            if not frames:continue
-            groups.update({f:int(n) for f in set(frames)})
-            leaves[(frames[-1],stack.split(';')[-1])]+=int(n)
-        print('TOP_QWEN_FUNCS',index,groups.most_common(20))
-        print('TOP_QWEN_LEAVES',index,leaves.most_common(14))
-        result.append(len(groups))
-    results=[]
-    for i in [1,2,3]:
-        t=threading.Thread(target=sample_backend,args=(i,results),daemon=True)
-        t.start()
-        run_one(i,'A','sample')
-        t.join(32)
-    if not any(results):raise RuntimeError('no application frames obtained')
-elif PHASE=='paths':
-    ENV['QP_STAGE_MODE']='A'
-    setup()
-    records=[]
-    def show_imports(label):
-        lines=read_lines(OUT/(label+'-imports.tsv'))
-        own={}; parents={}; sub={}
-        for line in lines[2:]:
-            name,n,total,parent=line.split('\t')
-            own[name]=int(n)/1e6
-            sub[name]=int(total)/1e6
-            parents[name]=parent
-        def top(values,limit=28):
-            return [(n,round(v,1)) for n,v in sorted(values.items(),key=lambda kv:-kv[1])[:limit]]
-        for depth in [1,2,3]:
-            groups={}
-            for name,n in own.items():
-                key='.'.join(name.split('.')[:depth])
-                groups[key]=groups.get(key,0)+n
-            print('GROUPS',label,depth,json.dumps(top(groups,35)))
-        print('CUMULATIVE',label,json.dumps([(n,v,parents[n]) for n,v in top(sub,55)]))
-        print('SELF',label,json.dumps(top(own,28)))
-        print('ROUTES',label,json.dumps(top({k:v for k,v in sub.items() if k.startswith('qwenpaw.app.routers.')},16)))
-        print('GC',label,lines[:2])
-    def trial(index,v,scenario):
-        for _ in range(3):
-            try:return _trial(index,v,scenario)
-            except CollidedMark as exc:
-                print("RETRY_MARK",str(exc),flush=True)
-        raise RuntimeError("unrecoverable interleaved marks")
-    def _trial(index,v,scenario):
-        label=f'{scenario}-{index}-{v}'
-        ENV['QP_STAGE_MODE']=v
-        restore()
-        try:
-            t,history=window(label,'A','pause' if scenario=='typed' else 'gate',profile=scenario=='trace')
-            sample=json.loads(read_lines(OUT/'samples.jsonl')[-1])
-            p=sample['python']
-            assert ('parallel' in t)==(v in 'WBC'),t
-            assert ('gcRaise' in p)==('gcRestore' in p)==(v in 'CG'),p
-            assert 'early' not in t and 'poll200' in t,t
-            assert t['chatMake']<=t['chatMakeHeaders']<=t['post'],t
-            if scenario=='typed':assert t['filled']-t['input']>=990,t
-            req,end=t['chatMake'],t['chatMakeHeaders']
-            bg,e,ready=p['background'],p['pluginsReady'],p['agentsReady']
-            def costs(key):
-                return [tuple(map(int,tag.split(':')[1:3])) for tag,at in p.items() if tag.startswith(key+':') and at<=e]
-            adm=costs('admit'); fp=costs('fingerprint')
-            assert all(a==int(v in 'FBC') for a,n in adm),p
-            row=dict(scenario=scenario,index=index,version=v,host=t['connected'],
-                window=t['windowBuilt']-t['buildWindow'],spawn=t['spawnBackend'],
-                beforeImport=p['packageStart'],package=p['entry']-p['packageStart'],
-                app=p['appImported']-p['appImport'],phase=e-bg,background=bg,
-                calls=len(adm),admission=round(sum(n for a,n in adm)/1000,1),
-                fps=len(fp),fp=round(sum(n for a,n in fp)/1000,1),files=sum(a for a,n in fp),
-                input=t['input'],send=t['send'],req=req,chat=end-req,
-                end=end,plugins=e,agent=ready,remaining=ready-e,
-                overlap=max(0,min(e,end)-max(req,bg)),
-                afterAgent=end-ready,post=t['post'],model=t['model'],reply=t['reply'],
-                sendReply=t['sendReply'],postModel=t['postModel'],modelReply=t['modelReply'],
-                hostReply=t['reply']-t['connected'])
-            for key,left,right in [
-                ('custody','packageStart','compatBegin'),('compat','compatBegin','compatEnd'),
-                ('envs','envBegin','envDone'),('envImport','envBegin','envLoaded'),
-                ('envLoad','envLoaded','envDone'),('entryGap','entry','appImport'),
-                ('fastApi','fastapiBegin','fastapiEnd'),('preRouter','fastapiEnd','routersBegin'),
-                ('routing','apiImports','apiInclude'),('include','apiInclude','apiIncluded'),
-                ('setupApp','fastapi','appImported'),('lifespan','appImported','lifespanReady'),
-                ('init','packageStart','publish'),('lease','lease','leaseDone')]:
-                if left in p and right in p: row[key]=p[right]-p[left]
-            with (OUT/'stage-results.jsonl').open('a',encoding='utf-8') as f:
-                print(json.dumps(row),file=f)
-            records.append(row)
-            print('RESULT',json.dumps(row),flush=True)
-            if scenario=='trace':show_imports(label)
-            if scenario=='history':
-                if not history.get('path'):
-                    chats=Api().api_request('GET','/api/chats').json()
-                    history['path']='/chat/'+chats[0]['id']
-                ensure_ready()
-                time.sleep(.8)
-                th,_=window('reopen-'+label,'A','history',history=history)
-                print('HISTORY_OK',v,th['reply'])
-        finally:
-            if RUNTIME.exists():stop()
-    for v in 'AC':trial(0,v,'warmup')
-    # Williams design: rotate a balanced six-arm block; no tracing in timed arms.
-    arms='AFWBGC'
-    for i in range(TRIALS):
-        for off in (0,1,5,2,4,3):
-            trial(i+1,arms[(i+off)%6],'now')
-    for i in range(4):
-        for v in ('AC' if i%2==0 else 'CA'):
-            trial(i+1,v,'typed')
-    with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
-        for va,vb in ['AF','WB','AW','FB','AG','BC','AC']:
-            a=[r for r in records if r['scenario']=='now' and r['version']==va]
-            b=[r for r in records if r['scenario']=='now' and r['version']==vb]
-            print('###',PLATFORM,va,vb,len(a),'paired cold processes, ms',file=f)
-            print('|phase|baseline|candidate|paired saving|wins|',file=f)
-            print('|---|---:|---:|---:|---:|',file=f)
-            for key in ('spawn','host','input','phase','admission','fp','plugins','agent','chat','overlap','end','sendReply','reply'):
-                d=[x[key]-y[key] for x,y in zip(a,b)]
-                print('',key,statistics.median([x[key] for x in a]),statistics.median([x[key] for x in b]),
-                      statistics.median(d),sum(t>0 for t in d),'',sep='|',file=f)
-    for v in 'AG':trial(0,v,'trace')
-    for v in 'FC':trial(0,v,'history')
-    ENV['QP_STAGE_MODE']='C'
-    restore()
-    try:
-        t,_=window('follow-up-C','A','gate',double=True)
-        print('SECOND_OK',t['reply2']-t['nextSend'])
-    finally:
-        if RUNTIME.exists():stop()
-
-    # Cold failure and update handoff probes, after all timing trials. Only
-    # this job's isolated desktop process and profile are touched.
-    def boundary_checks():
-        global supervisor
-        loc=(Path(ENV["LOCALAPPDATA"]) if PLATFORM=="Windows" else HOME/"Library/Application Support" if PLATFORM=="Darwin" else Path(ENV['XDG_DATA_HOME']))/'io.agentscope.qwenpaw.desktop'
-        locks=list(loc.glob('installations/*/admission.lock'))
-        env={**ENV, "QP_STAGE_MODE":"W","QP_TEST_FAST":"0","QP_DETAILS":"0"}
-        def launch():
-            NATIVE.unlink(missing_ok=True)
-            EVENTS.unlink(missing_ok=True)
-            return subprocess.Popen([str(APP)],cwd=APP.parent,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        def diagnosis(proc):
-            return '\n'.join('\n'.join(read_lines(log)) for log in (loc/'logs/startup').glob('startup-*-'+str(proc.pid)+'-*.log'))
-        def exit_child(proc):
-            if proc.poll() is None:proc.kill()
-            proc.wait(timeout=10)
-        if len(locks)==1:
-            with locks[0].open('r+b') as fp:
-                if PLATFORM=='Windows':
-                    import msvcrt
-                    msvcrt.locking(fp.fileno(),msvcrt.LK_NBLCK,1)
-                else:
-                    import fcntl
-                    fcntl.flock(fp,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                proc=launch()
-                try:
-                    for _ in range(150):
-                        if 'Update deferred' in diagnosis(proc) or proc.poll() is not None: break
-                        time.sleep(.05)
-                    n=native()
-                    print("UPDATE_LOCK",json.dumps(dict(deferred='Update deferred' in diagnosis(proc),markers=list(n),runtime=RUNTIME.exists())),flush=True)
-                    assert 'spawnBackend' not in n and 'buildWindow' not in n and not RUNTIME.exists()
-                finally:exit_child(proc)
-        else:print('UPDATE_LOCK skipped, ambiguous install count',len(locks))
-        for v in 'AW':
-            restore()
-            env["QP_STAGE_MODE"]=v
-            if PLATFORM=='Windows':
-                # Unusable WebView2 profile forces WebView initialization to fail.
-                invalid=ROOT/'invalid-user-data-folder'
-                invalid.write_text("file")
-                env['WEBVIEW2_USER_DATA_FOLDER']=str(invalid)
-            proc=launch()
-            try:
-                until=time.monotonic()+10
-                while time.monotonic()<until:
-                    if proc.poll() is not None:break
-                    with suppress(ValueError,PermissionError):
-                        keys=native()
-                        if PLATFORM=='Windows':
-                            if 'FATAL:' in diagnosis(proc) or 'windowBuilt' in keys:break
-                        elif 'buildWindow' in keys and (v=='A' or 'spawnBackend' in keys or 'windowBuilt' in keys):break
-                    time.sleep(.002 if PLATFORM!='Windows' else .04)
-            finally:exit_child(proc)
-            time.sleep(.6)
-            n=native()
-            supervisor=n.get('spawnBackend',(None,))[0]
-            healthy=False
-            if supervisor or RUNTIME.exists():
-                try:
-                    ensure_ready()
-                    healthy=True
-                except RuntimeError:pass
-            print('FAILED_WINDOW',v,json.dumps(dict(fatal='FATAL:' in diagnosis(proc),markers=list(n),healthyAfterExit=healthy)),flush=True)
-            if healthy:stop()
-    boundary_checks()
-elif PHASE=='snapshots':
-    ENV['QP_STAGE_MODE']='A'
-    setup()
-    records=[]
-    def show_imports(label):
-        lines=read_lines(OUT/(label+'-imports.tsv'))
-        own={}; parents={}; sub={}
-        for line in lines[2:]:
-            name,n,total,parent=line.split('\t')
-            own[name]=int(n)/1e6
-            sub[name]=int(total)/1e6
-            parents[name]=parent
-        def top(values,limit=28):
-            return [(n,round(v,1)) for n,v in sorted(values.items(),key=lambda kv:-kv[1])[:limit]]
-        for depth in [1,2,3]:
-            groups={}
-            for name,n in own.items():
-                key='.'.join(name.split('.')[:depth])
-                groups[key]=groups.get(key,0)+n
-            print('GROUPS',label,depth,json.dumps(top(groups,35)))
-        print('CUMULATIVE',label,json.dumps([(n,v,parents[n]) for n,v in top(sub,55)]))
-        print('SELF',label,json.dumps(top(own,28)))
-        print('ROUTES',label,json.dumps(top({k:v for k,v in sub.items() if k.startswith('qwenpaw.app.routers.')},16)))
-        print('GC',label,lines[:2])
-    def trial(index,v,scenario):
-        for _ in range(3):
-            try:return _trial(index,v,scenario)
-            except CollidedMark as exc:
-                print("RETRY_MARK",str(exc),flush=True)
-        raise RuntimeError("unrecoverable interleaved marks")
-    def _trial(index,v,scenario):
-        label=f'{scenario}-{index}-{v}'
-        ENV['QP_STAGE_MODE']=v
-        restore()
-        try:
-            t,history=window(label,'A','pause' if scenario=='typed' else 'gate',profile=scenario=='trace')
-            sample=json.loads(read_lines(OUT/'samples.jsonl')[-1])
-            p=sample['python']
-            assert 'parallel' not in t,t
-            assert ('gcRaise' in p)==('gcRestore' in p)==(v in 'CGHR'),p
-            assert 'early' not in t and 'poll200' in t,t
-            assert t['chatMake']<=t['chatMakeHeaders']<=t['post'],t
-            if scenario=='typed':assert t['filled']-t['input']>=990,t
-            req,end=t['chatMake'],t['chatMakeHeaders']
-            bg,e,ready=p['background'],p['pluginsReady'],p['agentsReady']
-            def costs(key):
-                return [tuple(map(int,tag.split(':')[1:3])) for tag,at in p.items() if tag.startswith(key+':') and at<=e]
-            adm=costs('admit'); fp=costs('fingerprint')
-            assert all(a==int(v in 'FPCH') for a,n in adm),p
-            row=dict(scenario=scenario,index=index,version=v,host=t['connected'],
-                window=t['windowBuilt']-t['buildWindow'],spawn=t['spawnBackend'],
-                beforeImport=p['packageStart'],package=p['entry']-p['packageStart'],
-                app=p['appImported']-p['appImport'],phase=e-bg,background=bg,
-                calls=len(adm),admission=round(sum(n for a,n in adm)/1000,1),
-                fps=len(fp),fp=round(sum(n for a,n in fp)/1000,1),files=sum(a for a,n in fp),
-                input=t['input'],send=t['send'],req=req,chat=end-req,
-                end=end,plugins=e,agent=ready,remaining=ready-e,
-                overlap=max(0,min(e,end)-max(req,bg)),
-                afterAgent=end-ready,post=t['post'],model=t['model'],reply=t['reply'],
-                sendReply=t['sendReply'],postModel=t['postModel'],modelReply=t['modelReply'],
-                hostReply=t['reply']-t['connected'])
-            for key,left,right in [
-                ('custody','packageStart','compatBegin'),('compat','compatBegin','compatEnd'),
-                ('envs','envBegin','envDone'),('envImport','envBegin','envLoaded'),
-                ('envLoad','envLoaded','envDone'),('entryGap','entry','appImport'),
-                ('fastApi','fastapiBegin','fastapiEnd'),('preRouter','fastapiEnd','routersBegin'),
-                ('routing','apiImports','apiInclude'),('include','apiInclude','apiIncluded'),
-                ('setupApp','fastapi','appImported'),('lifespan','appImported','lifespanReady'),
-                ('init','packageStart','publish'),('lease','lease','leaseDone')]:
-                if left in p and right in p: row[key]=p[right]-p[left]
-            batches=[tuple(map(int,k.split(':')[1:5])) for k,at in p.items() if k.startswith('batch:') and at<=e]
-            settle=costs('settle')
-            thresholds=[k for k in p if k.startswith('threshold:')]
-            assert batches and thresholds and not any(k.startswith('threshold:10000:') for k in thresholds),p
-            row.update(checked=sum(x[1] for x in batches),late=sum(x[2] for x in batches if x[0]),
-                       settleCount=sum(x[0] for x in settle),settle=round(sum(x[1] for x in settle)/1000,1),
-                       batches=len(batches),capture=round(sum(x[3] for x in batches)/1000,1),
-                       memory=max((x[1] for x in sample['usage']),default=0))
-            print('BATCH',label,batches,settle,thresholds,flush=True)
-            with (OUT/'snapshot-results.jsonl').open('a',encoding='utf-8') as f:
-                print(json.dumps(row),file=f)
-            records.append(row)
-            print('RESULT',json.dumps(row),flush=True)
-            if scenario=='trace':show_imports(label)
-            if scenario=='history':
-                if not history.get('path'):
-                    chats=Api().api_request('GET','/api/chats').json()
-                    history['path']='/chat/'+chats[0]['id']
-                ensure_ready()
-                time.sleep(.8)
-                th,_=window('reopen-'+label,'A','history',history=history)
-                print('HISTORY_OK',v,th['reply'])
-        finally:
-            if RUNTIME.exists():stop()
-    for v in 'AC':trial(0,v,'warmup')
-    # Williams design: rotate a balanced eight-arm block; no tracing in timed arms.
-    arms='AFTPGRHC'
-    for i in range(TRIALS):
-        for off in (0,1,7,2,6,3,5,4):
-            trial(i+1,arms[(i+off)%8],'now')
-    for i in range(4):
-        for v in ('AC' if i%2==0 else 'CA'):
-            trial(i+1,v,'typed')
-    with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
-        for va,vb in ['AF','AT','FP','TP','GR','RC','HC','PC','AG','AC']:
-            a=[r for r in records if r['scenario']=='now' and r['version']==va]
-            b=[r for r in records if r['scenario']=='now' and r['version']==vb]
-            print('###',PLATFORM,va,vb,len(a),'paired cold processes, ms',file=f)
-            print('|phase|baseline|candidate|paired saving|wins|',file=f)
-            print('|---|---:|---:|---:|---:|',file=f)
-            for key in ('spawn','host','input','phase','admission','fp','late','settle','plugins','agent','chat','overlap','end','sendReply','reply'):
-                d=[x[key]-y[key] for x,y in zip(a,b)]
-                print('',key,statistics.median([x[key] for x in a]),statistics.median([x[key] for x in b]),
-                      statistics.median(d),sum(t>0 for t in d),'',sep='|',file=f)
-    for v in 'AC':trial(0,v,'trace')
-    for i in range(3):
-        for v in ('GA' if i%2 else 'AG'):
-            trial(i+1,v,'memory')
-    for v in 'PCG':trial(0,v,'history')
-    ENV['QP_STAGE_MODE']='C'
-    restore()
-    try:
-        t,_=window('follow-up-C','A','gate',double=True)
-        print('SECOND_OK',t['reply2']-t['nextSend'])
-    finally:
-        if RUNTIME.exists():stop()
-elif PHASE=='admission-study':
-    from collections import Counter
-    ENV['QP_STAGE_MODE']='A'
-    setup()
-    length=4
-    def inspect_host(i,stats):
-        start=time.monotonic()
-        while time.monotonic()-start<55:
-            if RUNTIME.exists() and 'spawnBackend' in native():break
-            time.sleep(.01)
-        else: return
-        supervisor_pid=native()['spawnBackend'][0]
-        host=next(c for c in psutil.Process(supervisor_pid).children() if c.name().lower().startswith('qwenpaw-backend'))
-        exe=Path(host.exe()).resolve()
-        allowed={'Darwin':APP.parents[1]/'Resources','Linux':Path('/usr/lib/QwenPaw Desktop'),'Windows':APP.parent}[PLATFORM]
-        assert exe.is_relative_to(allowed.resolve()) and exe.name.lower() in ('qwenpaw-backend','qwenpaw-backend.exe'),exe
-        raw=OUT/f'plugin-stacks-{i}.txt'
-        cmd=[shutil.which('py-spy'),'record','--pid',str(host.pid),'--duration',str(length),
-             '--rate','100','--format','raw','--output',str(raw)]
-        if i<=4:cmd.append('--idle')
-        if PLATFORM!='Windows':cmd=['sudo','-n',*cmd]
-        print('PROFILER',i,'after publish ms',ms()-RUNTIME.stat().st_mtime_ns//1000000,'duration',length,flush=True)
-        result=subprocess.run(cmd,timeout=length+25)
-        if not raw.exists():return
-        weights=Counter()
-        groups=Counter()
-        sites=Counter()
-        callers=Counter()
-        names=['_plain_metadata','_bundle_parent_witness','_missing_bundle_source','_shared_observation','_inventory_sites','_is_within','_capture_host_module_facts','_host_file_witness','_PathResolver','_stdlib_modules','_host_dependency_state',
-               'record_host_modules','dependency_metadata_identity','_bundle_dependency_fingerprint',
-               'read_dependency_inventory','resolve_default_channel_runtime','seed_builtin_hub_plugins','PluginManager.discover',
-               'prepare_startup_plugins','_is_within','Path.stat','Path.resolve','realpath','_find_and_load',
-               'plugin_install_lock','_dependency_environment','_recover_startup_transactions','_getfinalpathname_nonstrict']
-        for line in read_lines(raw):
-            if ' ' not in line: continue
-            stack,n=line.rsplit(' ',1)
-            if not n.isdigit():continue
-            frames=stack.split(';')
-            n=int(n)
-            for name in names:
-                if name in stack:weights[name]+=n
-            for fn in set(frames):
-                if ' (' in fn and not fn.startswith(('Thread.', '_worker ', '_WorkItem.', 'run (','_run_once','_run (','_bootstrap','_bootstrap_inner','_wait','wait (','select (','_poll','recv','_read','poll (','thread_body','run_forever','run_until_complete','_Proactor','Queue.get','_wait_for_tstate_lock')):
-                    groups[fn]+=n
-            for k in ('_capture_host_module_facts','dependency_metadata_identity'):
-                if k in stack:
-                    if k=='_capture_host_module_facts':
-                        key='witness' if '_host_file_witness' in stack else 'resolve' if '_PathResolver' in stack else 'stdlib' if '_stdlib_modules' in stack else 'other'
-                        sites[key]+=n
-                    callers[' > '.join(x.split(' (')[0] for x in frames[-6:])]+=n
-        print('HITS',i,json.dumps(weights))
-        print('FACTS',i,dict(sites))
-        print('WORK',i,groups.most_common(24))
-        print('STACKS',i,callers.most_common(7))
-        stats.append(len(groups))
-    stats=[]
-    for i,v in enumerate('AFFAFAAFG',1):
-        ENV['QP_STAGE_MODE']=v
-        restore()
-        NATIVE.unlink(missing_ok=True)
-        t=threading.Thread(target=inspect_host,args=(i,stats),daemon=True)
-        t.start()
-        try:
-            marks,_=window(f'prof-{i}-{v}','A','probe')
-            p=json.loads(read_lines(OUT/'samples.jsonl')[-1])['python']
-            print('PROBE',i,v,json.dumps(dict(p=p,reply=marks['reply'],req=marks['chatMake'],input=marks['input'],chatEnd=marks['chatMakeHeaders'])),flush=True)
-        finally:
-            t.join(30)
-            if RUNTIME.exists(): stop()
-    for i,v in enumerate('AFFA',1):
-        ENV['QP_STAGE_MODE']=v
-        restore()
-        try:
-            window(f'quiet-{i}-{v}','A','probe',prime=True)
-            ensure_ready()
-            for j in range(300):
-                p=trace_data(0,'detached')
-                if 'agentsReady' in p:break
-                time.sleep(.05)
-            print('QUIET',i,v,json.dumps({k:at-p['background'] for k,at in p.items() if at>=p['background']}),flush=True)
-        finally:
-            if RUNTIME.exists():stop()
-    assert len(stats)>=2
-elif PHASE=='plugin-study':
-    # Same native artifact for normal trials and for sampling. Expensive
-    # import tracing is disabled in all trials after the fixture is prepared.
-    from collections import Counter
-    setup()
-    def trial(i,variant,mode):
-        label=f'{mode}-{i}-{variant}'
-        restore()
-        try:
-            t,_=window(label,variant,mode)
-            # Use the same launch origin as WebView/host marks (see saved data).
-            data=json.loads(read_lines(OUT/'samples.jsonl')[-1])
-            p=data['python']
-            b,e,agent=p['background'],p['pluginsReady'],p['agentsReady']
-            req,end=t['chatMake'],t['chatMakeHeaders']
-            row=dict(label=label,phase=e-b,after=agent-e,host=t['connected'],input=t['input'],
-                     req=req,end=end,bg=b,plugins=e,agent=agent,chat=end-req,
-                     overlap=max(0,min(end,e)-max(req,b)),
-                     afterAgent=end-agent,reply=t['reply'],model=t['model'],post=t.get('post'))
-            print('TIMELINE',json.dumps(row))
-            return row
-        finally:
-            if RUNTIME.exists():stop()
-
-    trial(0,'A','warmup')
-    base_trials=[]
     for i in range(1,5):
-        for variant in ('AB' if i%2 else 'BA'):
-            row=trial(i,variant,'gate')
-            if variant=='A':base_trials.append(row)
-    length=max(1,round(statistics.median([r['plugins']-r['host'] for r in base_trials])/1000))
-    def inspect_host(i,stats):
-        start=time.monotonic()
-        while time.monotonic()-start<55:
-            if RUNTIME.exists() and 'spawnBackend' in native():break
-            time.sleep(.01)
-        else: return
-        supervisor_pid=native()['spawnBackend'][0]
-        host=next(c for c in psutil.Process(supervisor_pid).children() if c.name().lower().startswith('qwenpaw-backend'))
-        exe=Path(host.exe()).resolve()
-        allowed={'Darwin':APP.parents[1]/'Resources','Linux':Path('/usr/lib/QwenPaw Desktop'),'Windows':APP.parent}[PLATFORM]
-        assert exe.is_relative_to(allowed.resolve()) and exe.name.lower() in ('qwenpaw-backend','qwenpaw-backend.exe'),exe
-        raw=OUT/f'plugin-stacks-{i}.txt'
-        cmd=[shutil.which('py-spy'),'record','--pid',str(host.pid),'--duration',str(length),
-             '--rate','100','--format','raw','--output',str(raw)]
-        if i!=2:cmd.append('--idle')
-        if PLATFORM!='Windows':cmd=['sudo','-n',*cmd]
-        print('PROFILER',i,'after publish ms',ms()-RUNTIME.stat().st_mtime_ns//1000000,'duration',length,flush=True)
-        result=subprocess.run(cmd,timeout=length+25)
-        if not raw.exists():return
-        weights=Counter()
-        groups=Counter()
-        sites=Counter()
-        callers=Counter()
-        names=['_capture_host_module_facts','_host_file_witness','_PathResolver','_stdlib_modules','_host_dependency_state',
-               'record_host_modules','dependency_metadata_identity','_bundle_dependency_fingerprint',
-               'read_dependency_inventory','resolve_default_channel_runtime','seed_builtin_hub_plugins','PluginManager.discover',
-               'prepare_startup_plugins','_is_within','Path.stat','Path.resolve','realpath','_find_and_load',
-               'plugin_install_lock','_dependency_environment','_recover_startup_transactions','_getfinalpathname_nonstrict']
-        for line in read_lines(raw):
-            if ' ' not in line: continue
-            stack,n=line.rsplit(' ',1)
-            if not n.isdigit():continue
-            frames=stack.split(';')
-            n=int(n)
-            for name in names:
-                if name in stack:weights[name]+=n
-            for fn in set(frames):
-                if ' (' in fn and not fn.startswith(('Thread.', '_worker ', '_WorkItem.', 'run (','_run_once','_run (','_bootstrap','_bootstrap_inner','_wait','wait (','select (','_poll','recv','_read','poll (','thread_body','run_forever','run_until_complete','_Proactor','Queue.get','_wait_for_tstate_lock')):
-                    groups[fn]+=n
-            for k in ('_capture_host_module_facts','dependency_metadata_identity'):
-                if k in stack:
-                    if k=='_capture_host_module_facts':
-                        key='witness' if '_host_file_witness' in stack else 'resolve' if '_PathResolver' in stack else 'stdlib' if '_stdlib_modules' in stack else 'other'
-                        sites[key]+=n
-                    callers[' > '.join(x.split(' (')[0] for x in frames[-6:])]+=n
-        print('HITS',i,json.dumps(weights))
-        print('FACTS',i,dict(sites))
-        print('WORK',i,groups.most_common(24))
-        print('STACKS',i,callers.most_common(7))
-        stats.append(len(groups))
-    stats=[]
-    for i in [1,2,3]:
-        t=threading.Thread(target=inspect_host,args=(i,stats),daemon=True)
-        t.start()
-        trial(i,'A','probe')
-        t.join(length+30)
-    if not any(stats):raise RuntimeError('No profiles collected. See samples.jsonl for all timing runs.')
-elif PHASE=='diagnose':
-    details()
-else:
-    assert PHASE in ('cold','warm') and FIX.exists()
-    values={k:[] for k in 'ABCD'}
-    for i in range(TRIALS):
-        order=['ABDC','BCAD','CDBA','DACB'][i%4]
-        if PHASE=='warm':order=order[::-1]
-        for v in order:
-            values[v].append(run_one(i+1,v,PHASE))
-    with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
-        print('###',PLATFORM,PHASE,'· medians in ms (8 matched blocks)',file=out)
-        print('|phase|A default|B preload|C poll 50 ms|D both|',file=out)
-        print('|---|---:|---:|---:|---:|',file=out)
-        for field in ['published','connected','infoDone','chatLoad','input','send','sendPost','postModel','model','modelReply','reply']:
-            def value(k):
-                ns=[x[field] for x in values[k] if field in x]
-                return statistics.median(ns) if ns else '–'
-            print('|'+field+'|'+'|'.join(str(value(k)) for k in 'ABCD')+'|',file=out)
+        for v in ('AX' if i%2 else 'XA'):
+            try:trial(i,v,0 if i<=2 else 30)
+            except CollidedMark:
+                print('REPEAT_COLLISION',i,v,'skill-check')
+                trial(i,v,0 if i<=2 else 30)
+if sys.argv[1] in ('immediate','follow'):
+    assert not issues,issues
 model.shutdown()
 model.server_close()
