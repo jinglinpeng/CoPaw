@@ -1,4 +1,4 @@
-name: "Desktop experiment • build phase-two market registration 1"
+name: "Desktop experiment • build first screen and import trials 1"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -9,7 +9,7 @@ jobs:
   build:
     name: Package ${{ matrix.id }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 110
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
