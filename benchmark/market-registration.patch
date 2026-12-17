@@ -1,0 +1,170 @@
+diff --git a/src/qwenpaw/app/_app.py b/src/qwenpaw/app/_app.py
+index 843073fb6f05abd98f4d18f24ed63eaa59b488fb..d1a21cc7c6de67e1dd009faa3b9089ed12e057a3 100644
+--- a/src/qwenpaw/app/_app.py
++++ b/src/qwenpaw/app/_app.py
+@@ -558,7 +558,7 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+     async def _background_startup():  # pylint: disable=too-many-statements
+         try:
+             # ---- Plugin System (phase 1: startup-critical plugins) ----
+-            # Channels, memory backends and Hubs register before readiness.
++            # Workspaces need channels, memory backends and drivers at startup.
+             logger.debug("Initializing plugin system...")
+ 
+             from ..config.utils import get_plugins_dir
+@@ -676,7 +676,6 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+             logger.debug(
+                 "Phase 1: workspace plugins registered and providers activated",
+             )
+-            app.state.market_ready.set()
+ 
+             def _mark_core_agents_ready(_results: dict[str, bool]) -> None:
+                 """Publish readiness after the core agent phase."""
+@@ -710,14 +709,15 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+                 name="qwenpaw-provider-catalog-sync",
+             )
+ 
+-            # Phase 2: load remaining plugins (channel plugins already
+-            # loaded — load_plugin skips them automatically)
++            # Phase 2 registers Hub providers alongside the remaining plugins.
++            # Only market consumers need to wait for the full provider list.
+             plugin_configs = load_config(get_config_path()).plugins
+             loaded_plugins = await plugin_loader.load_all_plugins(
+                 configs=plugin_configs,
+                 activate=False,
+                 exclude=deferred_providers,
+             )
++            app.state.market_ready.set()
+             app.state.pawapp_scan_pending = False
+             logger.debug(
+                 f"Loaded {len(loaded_plugins)} plugin(s) with "
+diff --git a/src/qwenpaw/app/mcp_plugin_upgrade.py b/src/qwenpaw/app/mcp_plugin_upgrade.py
+index 9208e7f9e6cca08a37031af14e73f6258ddd39b4..781d71d9e2037d6045e80787070eb27fb661d401 100644
+--- a/src/qwenpaw/app/mcp_plugin_upgrade.py
++++ b/src/qwenpaw/app/mcp_plugin_upgrade.py
+@@ -1170,7 +1170,7 @@ async def prepare_startup_plugins(
+         return result
+     await loader.load_all_plugins(
+         configs=_root_plugins(root),
+-        types=["channel", "memory", "hub"],
++        types=["channel", "memory"],
+         capabilities=["drivers"],
+         activate=False,
+     )
+diff --git a/src/qwenpaw/app/routers/market.py b/src/qwenpaw/app/routers/market.py
+index ba8c1c31f67c21c89da9108d754395eb6709fe3b..3963400f1857122c36c3183d49872ab56487cc4d 100644
+--- a/src/qwenpaw/app/routers/market.py
++++ b/src/qwenpaw/app/routers/market.py
+@@ -23,7 +23,7 @@ from ...utils.request_cancellation import (
+ router = APIRouter(prefix="/market", tags=["market"])
+ 
+ 
+-async def _wait_for_market_ready(request: Request) -> None:
++async def wait_for_market_ready(request: Request) -> None:
+     ready = getattr(request.app.state, "market_ready", None)
+     if ready is not None:
+         await ready.wait()
+@@ -92,7 +92,7 @@ class MarketSearchResponse(BaseModel):
+ 
+ @router.get("/providers", response_model=list[ProviderInfoSpec])
+ async def get_market_providers(request: Request) -> list[ProviderInfoSpec]:
+-    await _wait_for_market_ready(request)
++    await wait_for_market_ready(request)
+     return [_provider_info_to_spec(p) for p in list_providers()]
+ 
+ 
+@@ -106,7 +106,7 @@ async def market_search(
+     body: MarketSearchRequest,
+     request: Request,
+ ) -> MarketSearchResponse:
+-    await _wait_for_market_ready(request)
++    await wait_for_market_ready(request)
+     providers = market_registry.snapshot()
+     unknown = [k for k in body.provider_pages if k not in providers]
+     if unknown:
+diff --git a/src/qwenpaw/app/routers/skills.py b/src/qwenpaw/app/routers/skills.py
+index 7e69e0078f55a1012be43d811144311360a108e6..cac0ac143eb5ac2adfc6888076be3d35e98a6b77 100644
+--- a/src/qwenpaw/app/routers/skills.py
++++ b/src/qwenpaw/app/routers/skills.py
+@@ -76,6 +76,7 @@ from ...security.skill_scanner import SkillScanError
+ from ...utils.io_utils import rename_or_copy_directory
+ from ..inbox_store import append_event as append_inbox_event
+ from ..utils import check_upload_size, schedule_agent_reload
++from .market import wait_for_market_ready
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -1379,6 +1380,7 @@ async def start_install_from_hub(
+     request_body: HubInstallRequest,
+     request: Request,
+ ) -> HubInstallTask:
++    await wait_for_market_ready(request)
+     workspace_dir = await _request_workspace_dir(request)
+     task = HubInstallTask(
+         bundle_url=request_body.bundle_url,
+@@ -1650,7 +1652,9 @@ async def upload_skill_pool_zip(
+ @router.post("/pool/import")
+ async def import_skill_pool_from_hub(
+     body: HubInstallRequest,
++    request: Request,
+ ) -> dict[str, Any]:
++    await wait_for_market_ready(request)
+     try:
+         result = await import_pool_skill_from_hub(
+             bundle_url=body.bundle_url,
+diff --git a/tests/unit/app/routers/test_skills_router.py b/tests/unit/app/routers/test_skills_router.py
+index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..8e6b7daae92a01bbc83e1a4215da939ff04b24b6 100644
+--- a/tests/unit/app/routers/test_skills_router.py
++++ b/tests/unit/app/routers/test_skills_router.py
+@@ -21,7 +21,7 @@ from pathlib import Path
+ from unittest.mock import AsyncMock, MagicMock, patch
+ 
+ import pytest
+-from fastapi import FastAPI
++from fastapi import FastAPI, HTTPException, Request
+ from fastapi.testclient import TestClient
+ 
+ from qwenpaw.app.routers import skills as skills_module
+@@ -90,8 +90,6 @@ def test_list_skills_returns_workspace_specs(client, patch_get_agent):
+ 
+ 
+ def test_list_skills_404_when_agent_lookup_fails(client):
+-    from fastapi import HTTPException
+-
+     with patch(
+         "qwenpaw.app.agent_context.get_agent_for_request",
+         new=AsyncMock(
+@@ -155,6 +153,34 @@ def test_list_pool_skills_returns_pool_specs(client):
+ # ---------------------------------------------------------------------------
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "handler",
++    [
++        skills_module.start_install_from_hub,
++        skills_module.import_skill_pool_from_hub,
++    ],
++)
++async def test_direct_install_waits_for_market_failure(app, handler):
++    app.state.market_ready = asyncio.Event()
++    request = Request({"type": "http", "app": app})
++    body = skills_module.HubInstallRequest(
++        bundle_url="https://example.invalid/skill",
++        provider_key="custom-hub",
++    )
++    with patch.object(skills_module, "import_pool_skill_from_hub") as fetch:
++        task = asyncio.create_task(handler(body, request))
++        await asyncio.sleep(0)
++        assert not task.done()
++        app.state.market_startup_failed = True
++        app.state.market_ready.set()
++        with pytest.raises(HTTPException) as exc:
++            await asyncio.wait_for(task, timeout=5)
++        assert exc.value.status_code == 503
++        fetch.assert_not_awaited()
++        assert not skills_module._hub_install_tasks
++
++
+ def test_start_install_registers_task_and_returns_id(
+     client,
+     patch_get_agent,
