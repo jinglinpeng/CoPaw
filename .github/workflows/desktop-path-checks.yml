@@ -1,4 +1,4 @@
-name: Desktop router capacity
+name: Desktop observation safeguards
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -23,21 +23,97 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: agentscope-ai/QwenPaw
+          path: q
+          ref: f65222a16f2fb5e67b7c99c20ee54d2db9acbe37
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - uses: astral-sh/setup-uv@v5
         with:
           version: '0.13.4'
-      - name: Test dependencies
+      - name: Patch exactly the temporary package sources and test revisions
+        working-directory: q
         run: |
-          git show HEAD:benchmark/admission.patch | git apply --index -
-          git show HEAD:benchmark/snapshots.patch | git apply --index -
-          git show HEAD:benchmark/startup-gc.patch | git apply --index -
-          git diff --cached --check
-          git diff --cached --stat
-          python -m py_compile benchmark/router_capacity.py
+          python ../benchmark/native_patch.py
+          git apply --include='tests/*' ../benchmark/admission.patch
+          git apply --include='tests/*' ../benchmark/snapshots.patch
+          cat >>tests/unit/plugins/test_loader_dep_probing.py <<'PY'
+
+          @pytest.mark.parametrize('event',['stable','leaf','directory','swap'])
+          def test_probe_revalidates_ancestor(tmp_path,monkeypatch,event):
+              from qwenpaw.plugins import python_backend as backend
+              monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+              monkeypatch.setenv("QP_SCAN_MODE","fast")
+              package=tmp_path/'inner'/'pkg'
+              if event!='directory':
+                  package.mkdir(parents=True)
+              loaded=[]
+              for name in ('mod_a','mod_b','mod_c'):
+                  f=str(package/(name+'.py'))
+                  loaded.append((name,(SimpleNamespace(__file__=f),(str(package),)),f))
+              expected_fast = backend._ProbeDirectories.stable
+              used=[]
+              def mutate(cache):
+                  if cache.fast:
+                      used.append(cache.hits)
+                      if event=='leaf':(package/'mod_a.py').write_text('x=1')
+                      if event=='directory':package.mkdir(parents=True)
+                      if event=='swap':
+                          package.rename(tmp_path/'old')
+                          package.mkdir()
+                  return expected_fast(cache)
+              monkeypatch.setattr(backend._ProbeDirectories,'stable',mutate)
+              current={}
+              actual=backend._capture_host_module_facts(tmp_path/'plugin',loaded,current)
+              assert len(used)==1 and used[0]>=2 and len(actual)==3
+              monkeypatch.setenv("QP_SCAN_MODE","base")
+              original={}
+              assert actual==backend._capture_host_module_facts(tmp_path/'plugin',loaded,original)
+              assert current==original
+          PY
+      - name: Compare file changes, directory swaps, links and concurrent imports
+        working-directory: q
+        env:
+          QP_STAGE_MODE: C
+          QP_SCAN_MODE: fast
+        run: |
           uv pip install --system -e '.[dev,test]'
-          git ls-files -s src/qwenpaw/plugins/python_backend.py tests/unit/plugins/test_loader_dep_probing.py
-      - name: Estimate headroom of optional routers in isolated Python processes
-        run: python -u benchmark/router_capacity.py
+          python -m pytest -q -rs tests/unit/plugins/test_loader_dep_probing.py
+      - uses: actions/setup-node@v4
+        if: always() && runner.os == 'Linux'
+        with:
+          node-version-file: q/.nvmrc
+          cache: npm
+          cache-dependency-path: q/console/package-lock.json
+      - name: Session and pending model regressions
+        if: always() && runner.os == 'Linux'
+        working-directory: q/console
+        run: |
+          cat >>src/pages/Chat/sessionApi/sessionApi.test.ts <<'TS'
+
+          it("does not start a first-model prefetch with an unsaved model choice", async () => {
+            sessionApi.resetForTests();
+            sessionApi.setActiveAgent("A");
+            vi.spyOn(api, "createChat").mockResolvedValue(createdChat("server-1"));
+            const probe = window as Window & { __qpParallel?: boolean };
+            probe.__qpParallel = true;
+            const key="qwenpaw-session-model:A:new";
+            sessionStorage.setItem(key, JSON.stringify({ provider_id: "test", model: "picked" }));
+            try {
+              await sessionApi.createSession({ name: "first" });
+              expect(sessionApi.probeFirstModel).toBeUndefined();
+              expect(JSON.parse(sessionStorage.getItem(key) || "{}").model).toBe("picked");
+            } finally {
+              delete probe.__qpParallel;
+              sessionStorage.removeItem(key);
+              vi.restoreAllMocks();
+              sessionApi.resetForTests();
+            }
+          });
+          TS
+          npm ci --no-audit --no-fund
+          npm run test -- --run src/features/session-settings/sessionModel.test.ts src/pages/Chat/sessionApi/sessionApi.test.ts src/pages/Chat/sdkSessionLifecycle.integration.test.tsx
