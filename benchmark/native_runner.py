@@ -279,7 +279,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
     (ROOT/'window.js').write_text(JS.replace('__QP_CONFIG__',json.dumps(cfg)),encoding='utf-8')
     fast = variant in ('C','D')
     env={**ENV,'QP_TEST_FAST':'1' if fast else '0','QP_DETAILS':'1' if profile else '0'}
-    if profile or PHASE in ('paths','snapshots') or mode in ('sample','gate','probe','warmup'):
+    if profile or PHASE in ('paths','snapshots','hubs') or mode in ('sample','gate','probe','warmup'):
         env['QP_TRACE_DIR']=str(TRACE)
     sampler=threading.Event()
     peak=[]
@@ -345,7 +345,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
             sample={'label':label,'platform':PLATFORM,'mode':mode,'variant':variant,'times':t,'network':reqs,
                     'requests':len(model.requests),'longtasks':record['long'],'resources':record['resources'],
                     'scripts':record['scripts'],'tours':record['tourCount'],'usage':peak,
-                    'python':trace_data(start,label) if profile or PHASE in ('paths','snapshots') or mode in ('sample','gate','probe','warmup') else {},'delay':delay}
+                    'python':trace_data(start,label) if profile or PHASE in ('paths','snapshots','hubs') or mode in ('sample','gate','probe','warmup') else {},'delay':delay}
             if profile: print('PYTHON',label,sample['python'])
             save(sample)
             if not prime:
@@ -439,6 +439,7 @@ if PHASE=='hubs':
             sample=json.loads(read_lines(OUT/'samples.jsonl')[-1])
             p=sample['python']
             assert ('early' in t)==early and 'poll200' in t
+            if kind=='typed': assert t['filled']-t['input']>=990
             assert 'gcRestore' in p and 'gcRaise' in p
             assert sum((plugins/x/'plugin.json').exists() for x in hubs)==n
             endpoint=Api().api_request('GET','/api/market/providers',timeout=18)
@@ -482,18 +483,18 @@ if PHASE=='hubs':
     for i in range(TRIALS):
         for shift in (0,1,5,2,4,3):
             trial(i+1,'ADZBEX'[(i+shift)%6],'now')
+    for i in range(8):
+        for v in ('AZXB','ZBAX','BXZA','XABZ')[i%4]:trial(i+1,v,'typed')
     for i in range(4):
-        for v in ('AZXB','ZBAX','BXZA','XABZ')[i]:trial(i+1,v,'typed')
-    for i in range(3):
         for v in ('AB' if i%2==0 else 'BA'):trial(i+1,v,'warm')
     with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
         print('###',PLATFORM,'paired launches, milliseconds',file=out)
         print('All use the most recent Python improvements. A/B all four hubs, D/E one, Z/X none. B/E/X preload Chat. The reduced fixtures estimate headroom, not a release proposal.',file=out)
         print('|arms|measure|left|right|paired saving|wins|',file=out)
         print('|---|---|---:|---:|---:|---:|',file=out)
-        for va,vb in ['AD','DZ','AZ','AB','ZX','AX']:
-            a=[r for r in results if r['kind']=='now' and r['arm']==va]
-            b=[r for r in results if r['kind']=='now' and r['arm']==vb]
+        for va,vb in (['AD','DZ','AZ','AB','ZX','AX'] if TRIALS else ['AZ','AB','ZX','AX']):
+            a=[r for r in results if r['kind']==('now' if TRIALS else 'typed') and r['arm']==va]
+            b=[r for r in results if r['kind']==('now' if TRIALS else 'typed') and r['arm']==vb]
             for key in ('host','plugin','capture','ready','input','chat','sendReply','reply'):
                 d=[x[key]-y[key] for x,y in zip(a,b)]
                 print('',va+vb,key,statistics.median([x[key] for x in a]),statistics.median([x[key] for x in b]),statistics.median(d),sum(t>0 for t in d),'',sep='|',file=out)
