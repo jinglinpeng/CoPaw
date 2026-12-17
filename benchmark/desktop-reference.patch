@@ -1,0 +1,316 @@
+diff --git a/src/qwenpaw/plugins/dependency_context.py b/src/qwenpaw/plugins/dependency_context.py
+index 0e957627c2f05212a6218236e61f28d5a27c31c6..0ead2be578a69c8dc4a7ccbf51e8737b92d0df41 100644
+--- a/src/qwenpaw/plugins/dependency_context.py
++++ b/src/qwenpaw/plugins/dependency_context.py
+@@ -51,6 +51,32 @@ def host_bundle_identity():
+     return bundle_runtime_identity()
+ 
+ 
++def _plain_metadata(sites):
++    """Only plain entries under canonical roots can skip link resolution."""
++    import os
++    import stat
++
++    def linked(entry):
++        if os.name == "nt":
++            attrs = entry.stat(follow_symlinks=False).st_file_attributes
++            return bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
++        return entry.is_symlink()
++
++    for site in sites:
++        if site.resolve() != site:
++            return False
++        with os.scandir(site) as entries:
++            for entry in entries:
++                if not os.path.normcase(entry.name).endswith(".dist-info"):
++                    continue
++                if linked(entry) or not entry.is_dir(follow_symlinks=False):
++                    return False
++                with os.scandir(entry.path) as files:
++                    if any(linked(file) for file in files):
++                        return False
++    return True
++
++
+ @dataclass(frozen=True)
+ class DependencyEnvironmentContext:
+     """One trusted installer and publication policy across a transaction."""
+@@ -64,7 +90,7 @@ class DependencyEnvironmentContext:
+     immutable_identity: str | None = None
+ 
+     @classmethod
+-    def from_runtime(cls, runtime):
++    def from_runtime(cls, runtime, *, read_only=False):
+         from .channel_bootstrap import dependency_metadata_identity
+ 
+         target = runtime.dependency_install_target
+@@ -105,6 +131,14 @@ class DependencyEnvironmentContext:
+                             str(path): path for path in (*immutable, native)
+                         }.values(),
+                     )
++        # Read admission needs the runtime markers, not installation evidence.
++        # Keep the full containment checks for links and unusual filesystems.
++        skip_fingerprint = False
++        if read_only:
++            try:
++                skip_fingerprint = _plain_metadata(immutable)
++            except OSError:
++                pass
+         return cls(
+             str(Path(runtime.python_executable).absolute()),
+             Path(runtime.support_root).resolve(),
+@@ -120,7 +154,7 @@ class DependencyEnvironmentContext:
+             if runtime.runtime_identity is not None
+             else None,
+             dependency_metadata_identity(immutable, "immutable")
+-            if immutable
++            if immutable and not skip_fingerprint
+             else None,
+         )
+ 
+diff --git a/src/qwenpaw/plugins/loader.py b/src/qwenpaw/plugins/loader.py
+index 42cc85394223d2a399d2e28ae0ed72ad388a53bb..15a5e4373f73e3114316e04a259fbb7b7c5e8bf6 100644
+--- a/src/qwenpaw/plugins/loader.py
++++ b/src/qwenpaw/plugins/loader.py
+@@ -532,7 +532,7 @@ class PluginLoader:  # pylint: disable=too-many-public-methods
+     def _channel_runtime_for(self, manifest):
+         return self._channel_backend.runtime_for(manifest)
+ 
+-    def _dependency_environment(self, snapshot=None):
++    def _dependency_environment(self, snapshot=None, *, read_only=False):
+         """Select host installation policy independently of plugin kind."""
+         from .dependency_context import DependencyEnvironmentContext
+         from .execution.environment import shared_dependency_paths
+@@ -553,8 +553,10 @@ class PluginLoader:  # pylint: disable=too-many-public-methods
+                 or runtime.dependency_install_target is None
+             ):
+                 raise ValueError("CHANNEL_RUNTIME_MISSING")
+-            context = DependencyEnvironmentContext.from_runtime(runtime)
+-            return context
++            return DependencyEnvironmentContext.from_runtime(
++                runtime,
++                read_only=read_only,
++            )
+         if snapshot is not None:
+             return DependencyEnvironmentContext.from_snapshot(snapshot)
+         return DependencyEnvironmentContext(
+diff --git a/src/qwenpaw/plugins/python_backend.py b/src/qwenpaw/plugins/python_backend.py
+index 0ed9eccf372f756db9b12bc5bafe0b6448e388c4..bb36d79044a31d4148e9cf0fba81c8cdb9207c7c 100644
+--- a/src/qwenpaw/plugins/python_backend.py
++++ b/src/qwenpaw/plugins/python_backend.py
+@@ -128,14 +128,33 @@ def _host_dependency_state():
+     return paths, tuple(loaded)
+ 
+ 
++def _missing_bundle_source(text):
++    """PyInstaller reports .py paths for modules stored in its archive."""
++    root = getattr(sys, "_MEIPASS", None)
++    if (
++        not root
++        or not text.startswith(root + os.sep)
++        or not text.endswith(".py")
++        or os.path.normpath(text) != text
++    ):
++        return False
++    try:
++        os.lstat(text)  # A dangling link still needs full resolution.
++    except FileNotFoundError:
++        return True
++    except OSError:
++        pass
++    return False
++
++
+ class _PathResolver:
+     """Return ``str(Path(value).resolve())``, resolving each directory once.
+ 
+     Host observation resolves thousands of module files that share a few
+     hundred directories. On POSIX, resolving ``parent/name`` equals resolving
+     ``parent`` and appending ``name`` unless ``name`` is a symbolic link, so
+-    one resolver per pass reuses directory results. Windows resolution also
+-    canonicalizes case and junctions, so it always takes the full route.
++    one resolver per pass reuses directory results. On Windows only virtual
++    bundle sources can skip leaf case and junction resolution.
+     """
+ 
+     def __init__(self):
+@@ -144,9 +163,11 @@ class _PathResolver:
+     def __call__(self, value):
+         text = os.fspath(value)
+         parent, name = os.path.split(text)
+-        if (
+-            os.name == "nt"
+-            or not name
++        if os.name == "nt":
++            if not _missing_bundle_source(text):
++                return str(Path(text).resolve())
++        elif (
++            not name
+             or not os.path.isabs(text)
+             or os.path.normpath(text) != text
+         ):
+@@ -156,7 +177,7 @@ class _PathResolver:
+             directory = str(Path(parent).resolve())
+             self._directories[parent] = directory
+         candidate = os.path.join(directory, name)
+-        if os.path.islink(candidate):
++        if os.name != "nt" and os.path.islink(candidate):
+             return str(Path(candidate).resolve())
+         return candidate
+ 
+@@ -169,15 +190,41 @@ def _is_within(path, root):
+     return path == root or path.startswith(root.rstrip("/") + "/")
+ 
+ 
+-def _host_file_witness(origin, locations=()):
++def _bundle_parent_witness(parent, directories):
++    """Reuse only the resolved name of the same live bundle directory."""
++    while True:
++        try:
++            info = os.stat(parent)
++            break
++        except (FileNotFoundError, NotADirectoryError):
++            ancestor = os.path.dirname(parent)
++            if ancestor == parent:
++                raise
++            parent = ancestor
++    key = (parent, info.st_dev, info.st_ino)
++    if info.st_ino and key in directories:
++        return directories[key], info
++    path = Path(parent).resolve()
++    info = path.stat()
++    directories[parent, info.st_dev, info.st_ino] = path
++    return path, info
++
++
++def _host_file_witness(origin, locations=(), directories=None):
+     values = []
+     for value in dict.fromkeys((origin, *locations)):
+-        path = Path(value)
+-        while not path.exists() and path.parent != path:
+-            path = path.parent
+-        # A parent symlink may have changed since module classification.
+-        path = path.resolve()
+-        stat = path.stat()
++        if directories is not None and _missing_bundle_source(value):
++            path, stat = _bundle_parent_witness(
++                os.path.dirname(value),
++                directories,
++            )
++        else:
++            path = Path(value)
++            while not path.exists() and path.parent != path:
++                path = path.parent
++            # A parent symlink may have changed since module classification.
++            path = path.resolve()
++            stat = path.stat()
+         values.append(
+             (
+                 str(path),
+@@ -216,6 +263,8 @@ def _capture_host_module_facts(code_root, loaded, known):
+         origin: Path(resolve(Path(origin))) for _name, origin in origins
+     }
+     standard = _stdlib_modules(origins, resolved)
++    # Do not share classification results or reuse witnesses across scans.
++    directories = {} if hasattr(sys, "_MEIPASS") else None
+     for key, identity in pending:
+         name, module_id, origin, locations = key
+         if name in standard:
+@@ -228,7 +277,7 @@ def _capture_host_module_facts(code_root, loaded, known):
+             module_id,
+             os.path.abspath(origin),
+             locations,
+-            _host_file_witness(origin, locations),
++            _host_file_witness(origin, locations, directories),
+             namespace=not isinstance(
+                 identity[0].__dict__.get("__file__"),
+                 str,
+@@ -537,7 +586,11 @@ class PythonBackend:
+         cwd = os.getcwd()
+         paths = _host_paths(cwd)
+         factory = getattr(self.services, "dependency_environment", None)
+-        context = await run_sync_io(factory) if factory is not None else None
++        context = (
++            await run_sync_io(factory, read_only=True)
++            if factory is not None
++            else None
++        )
+         async with _shared_observation(prepared.targets):
+             prepared.validate()
+             try:
+@@ -761,11 +814,12 @@ class PythonBackend:
+             )
+             try:
+                 async with environment_observation(roots):
++                    pending = captured[1]
+                     for attempt in range(2):
+                         facts = await run_sync_io(
+                             _capture_host_module_facts,
+                             description.source_path,
+-                            captured[1],
++                            pending,
+                             known,
+                         )
+                         usage.record_host_modules(
+@@ -796,7 +850,8 @@ class PythonBackend:
+                         )
+                         if not tail:
+                             return
+-                        captured = (paths, tail)
++                        # Process only new imports, but compare full snapshots.
++                        captured, pending = after, tail
+                     # The tail is detached before yielding. Its first file witness
+                     # survives cancellation, removal and a subsequent disk upgrade.
+                     facts = _capture_host_module_facts(
+diff --git a/src/qwenpaw/tauri/entry.py b/src/qwenpaw/tauri/entry.py
+index 79c3a769b7a2919ca84e4ebd1402fd46eb50b887..37926338509a003353e04c1c34f8778ea8101df8 100644
+--- a/src/qwenpaw/tauri/entry.py
++++ b/src/qwenpaw/tauri/entry.py
+@@ -3,6 +3,7 @@
+ 
+ from __future__ import annotations
+ 
++import gc
+ import logging
+ import multiprocessing as mp
+ import os
+@@ -12,14 +13,26 @@ from collections.abc import Sequence
+ 
+ import click
+ 
+-from qwenpaw.shutdown import HTTP_DRAIN_SECONDS
+-from qwenpaw.tauri.backend_guard import BackendInstance
+-from qwenpaw.tauri.env import (
++# The packaged server starts without arguments. Batch collections while
++# importing its long-lived module graph, leaving workers and CLI calls alone.
++_STARTUP_GC = None
++if (
++    __name__ == "__main__"
++    and getattr(sys, "frozen", False)
++    and len(sys.argv) == 1
++):
++    _STARTUP_GC = gc.get_threshold()
++    if 0 < _STARTUP_GC[0] < 10_000:
++        gc.set_threshold(10_000, *_STARTUP_GC[1:])
++
++from qwenpaw.shutdown import HTTP_DRAIN_SECONDS  # noqa: E402
++from qwenpaw.tauri.backend_guard import BackendInstance  # noqa: E402
++from qwenpaw.tauri.env import (  # noqa: E402
+     DESKTOP_APP_ENV,
+     DESKTOP_CORS_ORIGINS_ENV,
+     ensure_desktop_cors_origins,
+ )
+-from qwenpaw.tauri.sidecar_logging import install_sidecar_logging
++from qwenpaw.tauri.sidecar_logging import install_sidecar_logging  # noqa: E402
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -364,6 +377,8 @@ def _run_backend_server(
+         fastapi_app.state.uvicorn_server = server
+         fastapi_app.state.runtime_instance = instance
+         fastapi_app.state.runtime_clients = {}
++        if _STARTUP_GC is not None:
++            gc.set_threshold(*_STARTUP_GC)
+         instance.publish(port)
+ 
+         server.run(sockets=[backend_socket])
