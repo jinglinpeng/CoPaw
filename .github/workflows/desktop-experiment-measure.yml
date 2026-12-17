@@ -1,4 +1,4 @@
-name: "Desktop experiment • verify model response decoding and repeat timer interaction"
+name: "Desktop experiment • retry interrupted Intel Mac transfer for body1"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,12 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50082650180, lane: body1}
-          - {id: windows, os: windows-latest, source: 50082650180, lane: body2}
           - {id: macos, os: macos-26-intel, source: 50082650180, lane: body1}
-          - {id: macos, os: macos-26-intel, source: 50082650180, lane: body2}
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: body1}
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: body2}
     env:
       PYTHONUTF8: '1'
       STUDY: ${{ matrix.lane }}
@@ -48,7 +43,7 @@ jobs:
           path: dist
       - name: Verify archive identity
         shell: bash
-        run: python -c "import sys,hashlib; print(hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest(),sys.argv[1])" dist/QwenPaw-Tauri-*
+        run: python -c "import sys,hashlib; d=hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest();print(d,sys.argv[1]);assert d=='64b05fe65420fdc64d110fa9387fa17a1541018d2c88f5bea53e9d886856dbfa'" dist/QwenPaw-Tauri-*
       - name: Install Debian package with its declared dependencies
         if: runner.os == 'Linux'
         shell: bash
