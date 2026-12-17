@@ -438,3 +438,156 @@ change(chat,'''        const activeModels = await loadSessionModel(entrySnapshot
         }
         const activeModels = prefetched ?? await loadSessionModel(entrySnapshot.agentId, scope).catch(() => null);
         performance.mark("qp:validated");''')
+
+# Cold path factorial study. Only the Actions test harness passes QP_TRIAL.
+probe='src/qwenpaw/_qp_trace.py'
+change(probe,'def detail():','''trial = os.getenv("QP_TRIAL","") if _root and os.environ.get("QP_TEST_WINDOW")=="1" else ""
+slim = "R" in trial
+later = "T" in trial or "H" in trial
+demand = "H" in trial
+def count(name):
+    import sys
+    mark(f"size:{name}:{len(sys.modules)}")
+def detail():''')
+# One opt-in diagnostic for third-party schema generation only. Do not change
+# application model config, FastAPI or the Pydantic defaults on disk.
+change(pkg,'from . import _compat as _compat_bootstrap','''if "D" in _qp_trace.trial:
+    from pydantic._internal._config import ConfigWrapper as _Wrapper
+    _prior_for_model = _Wrapper.for_model
+    _deferred_count = 0
+    def _defer_sdk(cls, bases, namespace, *args, **kwargs):
+        global _deferred_count
+        cfg = _prior_for_model(bases, namespace, *args, **kwargs)
+        if namespace.get("__module__", "").startswith(("mcp.", "openai.types.")):
+            cfg.config_dict["defer_build"] = True
+            _deferred_count += 1
+        return cfg
+    _Wrapper.for_model = classmethod(_defer_sdk)
+from . import _compat as _compat_bootstrap''')
+change(entry,'        probe.mark("publish")','''        if "D" in probe.trial:
+            import qwenpaw as _package
+            _package._Wrapper.for_model = classmethod(_package._prior_for_model.__func__)
+            probe.mark(f"deferred:{_package._deferred_count}")
+        probe.count("publish")
+        probe.mark("publish")''')
+change(router,'    _qp_trace.mark("postConsole")','    _qp_trace.count("post")\n    _qp_trace.mark("postConsole")')
+# R retains the complete hot router, market and routers with lifespan. On
+# an API miss, build the other routes once. Experimental, not for OpenAPI.
+optional=set("""community community_connection community_report chatgpt cron mcp mcp_oauth
+mcp_plugin skills_stream tools envs token_usage files backup git access_control
+mail_access_control provider_oauth pawapps checkpoints portability_import""".split())
+def delay_routes(path,scoped):
+    path=Path(path)
+    deferred=[]
+    output=['from qwenpaw import _qp_trace as _probe_flags\n'] if not scoped else []
+    for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
+        s=line.strip()
+        name=s.split()[-1] if s.startswith("from ") else s.split("(")[1].split(")")[0] if s.startswith("router.include_router(") else ""
+        if name.endswith("_router") and name[:-7] in optional:
+            deferred.append(s)
+            output.append(line[:-len(line.lstrip())]+'if not _probe_flags.slim:\n    '+line)
+        else:
+            output.append(line)
+    assert len(deferred)>=10, deferred
+    if scoped:
+        output.insert(0,'from qwenpaw import _qp_trace as _probe_flags\n')
+    output.append('\n\ndef _make_probe_extras():\n    router = APIRouter(' + ('prefix="/agents/{agentId}"' if scoped else '') + ')\n')
+    for s in deferred:
+        output.append('    '+s+'\n')
+    output.append('    return router\n')
+    body=''.join(output)
+    ast.parse(body)
+    path.write_text(body,encoding='utf-8')
+delay_routes('src/qwenpaw/app/routers/__init__.py',False)
+delay_routes('src/qwenpaw/app/routers/agent_scoped.py',True)
+change(app,'from .routers.voice import voice_router','if not _qp.slim:\n    from .routers.voice import voice_router')
+change(app,'app.include_router(voice_router, tags=["voice"])','if not _qp.slim:\n    app.include_router(voice_router, tags=["voice"])')
+change(app,'# Keep the Console SPA fallback after the API routes.', '''if _qp.slim:
+    from starlette.routing import BaseRoute, Match
+    from fastapi import APIRouter
+    _qp.mark("slim")
+    class _OtherAPIs(BaseRoute):
+        extra = None
+        def matches(self, scope):
+            if scope["type"] not in ("http","websocket") or not scope.get("path","").startswith(("/api/","/voice/")):
+                return Match.NONE, {}
+            if self.extra is None:
+                _qp.mark("extrasBegin")
+                from .routers import _make_probe_extras
+                from .routers.agent_scoped import _make_probe_extras as scoped
+                from .routers.voice import voice_router as voice
+                extra = APIRouter()
+                extra.include_router(_make_probe_extras(),prefix="/api")
+                extra.include_router(scoped(),prefix="/api")
+                extra.include_router(voice)
+                self.extra = extra
+                _qp.mark("extrasEnd")
+            return Match.FULL, {}
+        async def handle(self, scope, receive, send):
+            await self.extra(scope, receive, send)
+        def url_path_for(self, name, **params):
+            from starlette.routing import NoMatchFound
+            raise NoMatchFound(name, params)
+    app.router.routes.append(_OtherAPIs())
+
+# Keep the Console SPA fallback after the API routes.''')
+# T registers hubs in phase 2. H waits until the first market request.
+# Complete the readiness event only *after* registration; leave startup
+# exception handling in place. Never edit or rename a plug-in manifest.
+change('src/qwenpaw/app/mcp_plugin_upgrade.py','        types=["channel", "memory", "hub"],','        types=["channel", "memory"] if _qp.later else ["channel", "memory", "hub"],')
+change('src/qwenpaw/app/mcp_plugin_upgrade.py','import asyncio','import asyncio\nfrom qwenpaw import _qp_trace as _qp')
+change(app,'    app.state.market_ready = asyncio.Event()','''    app.state.market_ready = asyncio.Event()
+    app.state.need_hubs = asyncio.Event()''')
+change('src/qwenpaw/app/routers/market.py','    ready = getattr(request.app.state, "market_ready", None)','''    needed = getattr(request.app.state, "need_hubs", None)
+    if needed is not None:
+        needed.set()
+    ready = getattr(request.app.state, "market_ready", None)''')
+change(app,'            app.state.market_ready.set()\n\n            def _mark_core_agents_ready','''            if not _qp.later:
+                _qp.mark("marketReady")
+                app.state.market_ready.set()
+
+            def _mark_core_agents_ready''')
+change(loader,'        for manifest, plugin_dir in discovered:','''        from qwenpaw import _qp_trace as _qp
+        for manifest, plugin_dir in discovered:
+            if _qp.demand and types is None and manifest.plugin_type == "hub":
+                continue''')
+change(app,'            app.state.pawapp_scan_pending = False','''            if _qp.later and not _qp.demand:
+                _qp.mark("marketReady")
+                app.state.market_ready.set()
+            app.state.pawapp_scan_pending = False''')
+change(app,'                await load_upgraded_local_model(plugin_loader)','''                await load_upgraded_local_model(plugin_loader)
+            _qp.mark("backgroundDone")
+            if _qp.demand:
+                try:
+                    await asyncio.wait_for(app.state.need_hubs.wait(), timeout=20.0)
+                except asyncio.TimeoutError:
+                    pass
+                _qp.mark("marketStart")
+                await plugin_loader.load_all_plugins(
+                    configs=load_config(get_config_path()).plugins,
+                    types=["hub"], activate=True,
+                )
+                _qp.mark("marketReady")
+                app.state.market_ready.set()''')
+# Split the previously unattributed part of startup.
+before(app,'channel_runtime = await asyncio.to_thread(','channelBegin',16,'_qp')
+before(app,'plugin_loader = await PluginLoader.create(','loaderBegin',12,'_qp')
+before(app,'await prepare_startup_plugins(','preparePlugins',12,'_qp')
+before(app,'loaded_plugins = await plugin_loader.load_all_plugins(','phaseTwo',12,'_qp')
+change(backend,'            captured = _host_dependency_state()','''            from qwenpaw import _qp_trace as _probe
+            import time as _timer
+            _obs_start = _timer.perf_counter_ns()
+            captured = _host_dependency_state()''')
+change(backend,'                    pending = captured[1]','''                    _probe.mark(f"observe:{(_timer.perf_counter_ns()-_obs_start)//1000}:{_obs_start}")
+                    pending = captured[1]''')
+# Existing desktop coordination must always precede backend discovery.
+change(lib,'    startup_diagnostics::record("Create main window", "label=main");','''    let parallel = probe_dir().is_some() && std::env::var("QP_TRIAL").unwrap_or_default().contains('W');
+    if parallel {
+        probe_mark("parallel");
+        updates::coordination::setup(app.handle())?;
+        backend::setup(app)?;
+    }
+    startup_diagnostics::record("Create main window", "label=main");''')
+change(lib,'    startup_diagnostics::record("Initialize installation coordination", "started");','''    if !parallel {
+    startup_diagnostics::record("Initialize installation coordination", "started");''')
+change(lib,'    backend::setup(app)?;\n    startup_diagnostics::record("Initialize system tray"', '    backend::setup(app)?;\n    }\n    startup_diagnostics::record("Initialize system tray"')
