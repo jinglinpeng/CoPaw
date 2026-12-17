@@ -1,4 +1,4 @@
-name: Desktop experiment • attribute import work to model construction and route metadata
+name: Desktop experiment • measure optional imports through agent and market readiness
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -52,193 +52,107 @@ jobs:
               assert actual==expected,(p,actual,expected)
           PY
           git diff --cached --check
-      - name: Compare source imports, first route matches and deferred registrations
+      - name: Check when optional modules return during startup
         working-directory: q
         env:
           QWENPAW_AUTH_ENABLED: 'false'
           PYTHONHASHSEED: '12'
         run: |
-          cat > import_study.py <<'PY'
-          """CI-only import attribution. Match paths, never dispatch requests."""
-          import sys,os,time,gc,json,hashlib,threading,importlib._bootstrap as bootstrap,importlib.machinery
-          from collections import defaultdict
+          python - <<'PY'
           from pathlib import Path
-          iteration,mode=int(sys.argv[1]),sys.argv[2]
-          traced=mode=='trace'
-          queued=mode=='postpone'
-          pending=[]
-          stamp=time.perf_counter_ns
-          main=threading.get_ident()
-          buckets=defaultdict(lambda:[0,0,0])
-          owners=defaultdict(lambda:[0,0,0])
-          stack=[]
-          sites={}
-          seen=set()
-          phase='import'
-          def bucket(name):
-              if name.startswith('qwenpaw.app.routers.'):return name.split('.')[3]
-              if name.startswith('qwenpaw.'):return '.'.join(name.split('.')[:3])
-              return name.split('.')[0]
-          def add(d,key,own,elapsed):
-              v=d[key]
-              v[0]+=1;v[1]+=own;v[2]+=elapsed
-          def enter(kind,owner=''):
-              stack.append([phase+'.'+kind,owner,0,stamp()])
-          def leave():
-              end=stamp()
-              kind,owner,inner,begin=stack.pop()
-              elapsed=end-begin
-              if stack:stack[-1][2]+=elapsed
-              add(buckets,kind,elapsed-inner,elapsed)
-              if owner:add(owners,kind+'.'+owner,elapsed-inner,elapsed)
-          def wrap(fn,key,by=None):
-              def decorated(*args,**kwargs):
-                  if threading.get_ident()!=main:return fn(*args,**kwargs)
-                  enter(key,by(*args,**kwargs) if by else '')
-                  try:return fn(*args,**kwargs)
-                  finally:leave()
-              return decorated
-          def gc_event(what,info):
-              if threading.get_ident()==main:
-                  if what=='start':enter('gc',str(info['generation']))
-                  else:leave()
-          cold=set('community community_connection community_report chatgpt fork mcp_oauth mcp mcp_plugin messages market skills_stream tools envs token_usage agent_stats files plugins backup git access_control mail_access_control provider_oauth pawapps checkpoints terminal'.split())
-          def is_secondary(module):
-              return module.startswith('qwenpaw.app.crons.') or (module.startswith('qwenpaw.app.routers.') and module.split('.')[3] in cold)
-          def install(module):
-              name=module.__name__
-              if name in seen:return
-              seen.add(name)
-              if name=='fastapi.routing':
-                  router=module.APIRouter
-                  old=router.add_api_route
-                  def record(self,path,endpoint,**opts):
-                      owner=getattr(endpoint,'__module__','')
-                      if queued and phase=='import' and is_secondary(owner):
-                          pending.append((self,path,endpoint,opts))
-                          return None
-                      if traced:enter('registration',bucket(owner))
-                      try:return old(self,path,endpoint,**opts)
-                      finally:
-                          if traced:leave()
-                  router.add_api_route=record
-                  if traced:
-                      def route_owner(route,path,endpoint,*a,**kw):
-                          return bucket(getattr(endpoint,'__module__',''))
-                      module._populate_api_route_state=wrap(module._populate_api_route_state,'state',route_owner)
-                      for attr,kind in [('_build_dependant_with_parameterless_dependencies','dependencies'),('create_model_field','responseField'),('_get_body_field','bodyField')]:
-                          setattr(module,attr,wrap(getattr(module,attr),kind))
-                      router.include_router=wrap(router.include_router,'include')
-              if not traced:return
-              if name=='pydantic._internal._model_construction':
-                  meta=module.ModelMetaclass
-                  def who(cls,name,bases,namespace,*a,**kw):
-                      return bucket(namespace.get('__module__','unknown'))
-                  meta.__new__=staticmethod(wrap(meta.__new__,'model',who))
-              if name=='pydantic.type_adapter':
-                  module.TypeAdapter.__init__=wrap(module.TypeAdapter.__init__,'adapter')
-              if name=='qwenpaw.envs.store':
-                  module.load_envs=wrap(module.load_envs,'envRead')
-                  module.load_envs_into_environ=wrap(module.load_envs_into_environ,'envBootstrap')
-          original=bootstrap._load_unlocked
-          def loading(spec):
-              if threading.get_ident()!=main:return original(spec)
-              if traced:enter('module')
-              try:
-                  m=original(spec)
-                  if spec.name in ('fastapi.routing','pydantic._internal._model_construction','pydantic.type_adapter','qwenpaw.envs.store'):
-                      install(m)
-                  return m
-              finally:
-                  if traced:leave()
-          if traced:
-              cls=importlib.machinery.SourceFileLoader
-              cls.get_code=wrap(cls.get_code,'bytecode')
-              gc.callbacks.append(gc_event)
-          bootstrap._load_unlocked=loading
-          initial=gc.get_threshold()
-          gc.set_threshold(10000,*initial[1:])
-          t0=stamp()
+          import ast
+          def shift(path,stmt,arms,expected):
+              path=Path("src/qwenpaw")/path
+              src=path.read_text(encoding="utf8")
+              assert src.count("\n"+stmt+"\n")==1
+              names={v.name for v in ast.parse(stmt).body[0].names}
+              lines=src.splitlines(keepends=True)
+              found=set()
+              for node in ast.walk(ast.parse(src)):
+                  if not isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)):continue
+                  used={v.id for v in ast.walk(node) if isinstance(v,ast.Name)} & names
+                  if used:
+                      found.add(node.name)
+                      idx=node.body[bool(ast.get_docstring(node))].lineno-1
+                      lines[idx]=' '*(node.col_offset+4)+stmt+'\n'+lines[idx]
+              assert found==set(expected.split()),found
+              src=''.join(lines).replace('\n'+stmt+'\n','\nif __import__("os").environ["ARM"] not in '+repr(arms)+':\n    '+stmt+'\n')
+              compile(src,str(path),"exec")
+              path.write_text(src,encoding="utf8")
+              print("DEFER",path,sorted(found))
+          shift('app/channels/ingress.py','import aiohttp','BC','_session _http forward_websocket _from_child _cleanup')
+          shift('providers/typesafe_provider.py','from typesafe_sdk import TypeSafeError','C','_classifier')
+          shift('providers/local_decision_model.py','from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy, TypeSafeError','C','__init__ evaluate')
+          PY
+          cat > optional.py <<'PY'
+          import gc,os,time,sys,json,asyncio,faulthandler
+          faulthandler.dump_traceback_later(82,exit=True)
+          out=dict(i=int(sys.argv[1]),arm=os.environ["ARM"])
+          modules=['aiohttp','typesafe_sdk']
+          def mark(label):
+              out[label]=round(1000*(time.perf_counter()-start),2)
+              out[label+'Cpu']=round(1000*(time.process_time()-tic),2)
+              out[label+'Loaded']=[sum(1 for k in tuple(sys.modules) if k==name or k.startswith(name+'.')) for name in modules]
+          old=gc.get_threshold()
+          gc.set_threshold(10000,*old[1:])
+          tic=time.process_time()
+          start=time.perf_counter()
           from qwenpaw.tauri import entry
-          t1=stamp()
+          mark('entry')
           entry._install_desktop_runtime()
           entry._install_certifi_env()
           import uvicorn
           from qwenpaw.browser.control_link.chrome.protocol import NM_MAX_INBOUND_BYTES
           from qwenpaw.config.utils import write_last_api
           from qwenpaw.utils.port import get_stable_port
-          t2=stamp()
-          from qwenpaw.app._app import app
-          t3=stamp()
-          phase='match'
-          gc.set_threshold(*initial)
-          from starlette.routing import Match
-          def pick(path,method):
-              scope={'app':app,'type':'http','path':path,'method':method,'root_path':'','headers':[],'query_string':b''}
-              for r in app.router.routes:
-                  matched,child=r.matches(scope)
-                  if matched==Match.FULL:
-                      while hasattr(r,'original_router'):
-                          nested,child,r,ctx=r._match(scope)
-                          assert nested==Match.FULL
-                      fn=child.get('endpoint') or getattr(r,'endpoint',None)
-                      return getattr(fn,'__module__','')+'.'+getattr(fn,'__qualname__','')
-              return 'not-found'
-          hits=[]
-          seq=['GET /api/config/theme','GET /api/auth/status','GET /api/settings/upload-limit','GET /api/chats','GET /api/agents','GET /api/profile/avatars','GET /api/remote-access/platform','GET /api/console/inbox/events','GET /api/coding-mode','GET /api/workspace/running-config','GET /api/loops','GET /api/skills','GET /api/chats/thinking-default','GET /api/workspace/project-directory/dirs','POST /api/chats','GET /api/frontend_plugin','GET /api/models/integ-mock-llm/model-info','GET /api/chats/test/thinking','POST /api/console/chat','GET /api/tool-calls/test']
-          for row in seq:
-              method,path=row.split()
-              fn=pick(path,method)
-              hits.append(fn)
-              if fn=='not-found':print('NOHIT',row)
-          t4=stamp()
-          phase='replay'
-          for r,path,endpoint,kwargs in pending:r.add_api_route(path,endpoint,**kwargs)
-          t5=stamp()
-          assert (len(pending)>100)==queued,len(pending)
-          if traced:
-              gc.callbacks.remove(gc_event)
-              assert not stack
-              assert buckets['import.model'][0]>500 and buckets['import.state'][0]>350
-              assert buckets['import.envRead'][0]>=1
-          bootstrap._load_unlocked=original
-          def units(d):
-              return {k:[n,round(own/1e6,3),round(total/1e6,3)] for k,(n,own,total) in d.items()}
-          def digest(o):return hashlib.sha256(json.dumps(o,sort_keys=True).encode()).hexdigest()
-          validate=iteration in (0,1,6)
-          schema=digest(app.openapi()) if validate else None
-          hit_hash=digest(hits)
-          if validate:print('MATCHED',iteration,mode,hits)
-          row=dict(i=iteration,mode=mode,package=round((t1-t0)/1e6,2),entry=round((t2-t1)/1e6,2),app=round((t3-t2)/1e6,2),imports=round((t3-t0)/1e6,2),matching=round((t4-t3)/1e6,2),matched=round((t4-t0)/1e6,2),late=round((t5-t4)/1e6,2),both=round((t5-t0)/1e6,2),pending=len(pending),schema=schema,hits=hit_hash)
-          if traced:
-              print('FUNCTIONS',json.dumps([iteration,units(buckets)],separators=(',',':')))
-              values=units(owners)
-              for p in ('import.model.','import.state.','import.registration.','match.state.','import.gc.'):
-                  print('OWNERS',json.dumps([iteration,p,{k[len(p):]:v for k,v in values.items() if k.startswith(p)}],separators=(',',':')))
-          print('SOURCE_TIME',json.dumps(row,separators=(',',':')),flush=True)
+          from qwenpaw.app._app import app,lifespan
+          mark('imports')
+          gc.set_threshold(*old)
+          import httpx
+          uvicorn.Config(app,host='127.0.0.1',port=0).load()
+          async def main():
+              async with lifespan(app):
+                  mark('server')
+                  async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://localhost') as client:
+                      r=await client.get("/api/auth/status")
+                      assert r.status_code==200
+                      mark('auth')
+                      await asyncio.wait_for(app.state.startup_ready.wait(),60)
+                      mark('ready')
+                      ws=await app.state.get_agent_by_id('default')
+                      assert ws is not None
+                      await asyncio.wait_for(app.state.market_ready.wait(),60)
+                      assert not app.state.market_startup_failed
+                      mark('market')
+                      now=time.perf_counter()
+                      import aiohttp
+                      out['aioCost']=round(1000*(time.perf_counter()-now),2)
+                      now=time.perf_counter()
+                      from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy, TypeSafeError
+                      out['sdkCost']=round(1000*(time.perf_counter()-now),2)
+                      mark('after')
+                      print('LAZYTIME',json.dumps(out),flush=True)
+          asyncio.run(main())
           PY
-          python -u - <<'PY'
-          import subprocess,os,json,sys,itertools,tempfile
+          python - <<'PY'
           from pathlib import Path
-          allrows=[]
-          for i in range(7):
-              order=('plain','trace','postpone') if i==0 else list(itertools.permutations(('plain','trace','postpone')))[i-1]
+          import subprocess,itertools,tempfile,os,sys,json
+          modes=list(itertools.permutations("ABC"))
+          rows=[]
+          for i,order in enumerate([tuple("ABC")]+modes):
               for mode in order:
-                  with tempfile.TemporaryDirectory() as root:
-                      opt=os.environ.copy()
-                      for k,key in enumerate(('WORKING_DIR','SECRET_DIR','BACKUP_DIR','DEPENDENCY_STATE_DIR')):
+                  print('TRIAL',i,mode,flush=True)
+                  with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
+                      opt=dict(os.environ,ARM=mode)
+                      for k,key in enumerate(('WORKING_DIR','SECRET_DIR','DEPENDENCY_STATE_DIR','BACKUP_DIR')):
                           opt['QWENPAW_'+key]=str(Path(root)/str(k))
-                      run=subprocess.run([sys.executable,'-u','import_study.py',str(i),mode],env=opt,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-                      if run.returncode:
-                          print(run.stderr[-2200:])
-                          print(run.stdout[-2500:])
-                          run.check_returncode()
-                      for line in run.stdout.splitlines():
-                          if line.startswith(('SOURCE_TIME ','MATCHED ','FUNCTIONS ','OWNERS ','NOHIT ')):print(line,flush=True)
-                          if line.startswith('SOURCE_TIME '):allrows.append(json.loads(line[12:]))
-          print('SCHEMA',sorted(set(r['schema'] for r in allrows if r['schema'])))
-          print('MATCH',sorted(set(r['hits'] for r in allrows)))
-          assert len(allrows)==21
-          assert len(set(r['schema'] for r in allrows if r['schema']))==1
-          assert len(set(r['hits'] for r in allrows))==1
+                      r=subprocess.run([sys.executable,'-u','optional.py',str(i)],env=opt,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=92)
+                      if r.returncode:
+                          print(r.stderr[-2500:]);print(r.stdout[-800:])
+                          r.check_returncode()
+                      for line in r.stdout.splitlines():
+                          if line.startswith('LAZYTIME '):
+                              rows.append(json.loads(line.split(' ',1)[1]))
+                              print(line,flush=True)
+          assert len(rows)==21
           PY
