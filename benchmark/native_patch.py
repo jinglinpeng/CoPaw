@@ -68,7 +68,13 @@ change(desktop,'if (snapshot.phase === "ready") setConnected(true);','''if (snap
         setConnected(true);
       }''')
 change(desktop,'void loadConsole().catch(() => undefined);','''performance.mark("qp:consoleBegin");
-        void loadConsole().then(() => performance.mark("qp:consoleLoaded"), () => undefined);''')
+        void loadConsole().then(() => performance.mark("qp:consoleLoaded"), () => undefined);
+        if ((window as Window & { __qpEarly?: boolean }).__qpEarly) {
+          performance.mark("qp:early");
+          void import("../pages/Chat/index").then(
+            () => performance.mark("qp:earlyDone"), () => performance.mark("qp:earlyError"),
+          );
+        }''')
 change("console/src/pages/Chat/ChatRouteGate.tsx",'const loadChatPage = () => import("./index");','''const loadChatPage = async () => {
   performance.mark("qp:chatBegin");
   const chatModule = await import("./index");
@@ -98,6 +104,18 @@ def detail():
     import importlib._bootstrap as imp
     import threading
     original = imp._find_and_load
+    import sys
+    loader_type = type(globals().get("__loader__"))
+    underlying = getattr(loader_type, "get_code", None)
+    code_times = {}
+    if underlying is not None and 'Pyi' in loader_type.__name__:
+        def timed_code(self, fullname):
+            t = time.perf_counter_ns()
+            try:
+                return underlying(self, fullname)
+            finally:
+                code_times[fullname] = time.perf_counter_ns()-t
+        loader_type.get_code = timed_code
     local = threading.local()
     totals = {}
     parents = {}
@@ -134,6 +152,12 @@ def detail():
     imp._find_and_load = load
     def dump():
         imp._find_and_load = original
+        if code_times:
+            loader_type.get_code = underlying
+        mark(f"loaderCost:{len(code_times)}:{sum(code_times.values())//1000}")
+        for pkg in ('qwenpaw','fastapi','pydantic','openai','mcp','agentscope','starlette','apscheduler','reme','email_validator'):
+            group=[v for k,v in totals.items() if k.split('.')[0]==pkg]
+            mark(f"profile-{pkg}:{len(group)}:{sum(x[0] for x in group)//1000}")
         gc.callbacks.remove(callback)
         import sys
         with open(os.path.join(_root,"imports-%d.tsv" % os.getpid()),"w",encoding="utf-8") as f:
@@ -145,11 +169,26 @@ def detail():
 mark("packageStart")
 import gc
 trial = os.getenv("QP_TRIAL","") if _root and os.environ.get("QP_TEST_WINDOW")=="1" else ""
-baseline = trial == "A"
+baseline = False
+_pending = None
+def reset_after(stage):
+    global _pending
+    if _pending is not None and _pending[0] == stage:
+        original = _pending[1]
+        gc.set_threshold(*original)
+        _pending = None
+        mark("gcRestore")
+        mark("restoreAt"+stage)
+        mark("resumedThreshold:"+":".join(str(x) for x in gc.get_threshold()))
 def restore_gc(original):
     snap_gc("publish")
-    if original is not None and gc.get_threshold()==original:
-        mark("gcRestore")
+    global _pending
+    if original is not None:
+        stage = 'phaseTwo' if 'B' in trial else 'agents' if 'C' in trial else 'publish'
+        _pending = (stage,original)
+        mark('initialThreshold:'+':'.join(map(str,original)))
+        mark('importThreshold:'+':'.join(map(str,gc.get_threshold())))
+        reset_after(stage)
     if gc.isenabled()==_gc_was_on:
         point("gcStateOK")
     snap_gc("resumed")
@@ -280,7 +319,10 @@ def _monitor(phase, info):
     if phase == "start":
         _ticks[i] = t
     elif i in _ticks:
-        _gc_us[i] += (t - _ticks.pop(i)) // 1000
+        us = (t - _ticks.pop(i)) // 1000
+        _gc_us[i] += us
+        if us >= 5000 and "reportSent" not in _samples:
+            _samples[f"pause:{i}:{us}:{t}"] = time.time_ns()//1000000-us//1000
 
 def point(key):
     if trial and key not in _samples:
@@ -318,6 +360,7 @@ def watch_routes():
             return previous(router)
         ns = time.perf_counter_ns()
         at = time.time_ns() // 1000000
+        before = sum(_gc_us)
         result = previous(router)
         if "reportSent" not in _samples:
             us = (time.perf_counter_ns()-ns)//1000
@@ -326,6 +369,7 @@ def watch_routes():
                 label = route_names.get(id(getattr(router,field,None)))
                 if label:
                     _samples[f"routerGroup:{label}:{us}:{ns}"] = at
+                    _samples[f"routeGC:{label}:{sum(_gc_us)-before}:{ns}"] = at
                     break
             else:
                 if not any(k.startswith("unknownRoute:") for k in _samples):
@@ -447,3 +491,36 @@ stamp("checkpoints/runtime.py",[["ckRepo","\n        repository = CheckpointRepo
 stamp("governance/resource_governor.py",[["govLoad","\n            self._policy = load_governance_policy(\n"],["govSave","\n                save_governance_policy(\n"],["govProbe","\n        self._sandbox_capability = probe_sandbox_support()\n"],["govDone","\n        self._sandbox_available = self._sandbox_capability.supported\n"]])
 change('src/qwenpaw/app/routers/__init__.py','router = APIRouter()', '''_qp_trace.route_names.update({id(r):name for name,r in list(globals().items()) if isinstance(r,APIRouter)})
 router = APIRouter()''')
+
+# Small, independent experiments on the same application build. No SDK edits.
+change(entry,'        gc.set_threshold(10_000, *_STARTUP_GC[1:])','''        _study = os.environ.get("QP_TRIAL","") if os.environ.get("GITHUB_ACTIONS") == "true" else ""
+        gc.set_threshold(30_000 if "N" in _study else 10_000, *_STARTUP_GC[1:])''')
+change(entry,'        if _STARTUP_GC is not None:\n            gc.set_threshold(*_STARTUP_GC)\n        probe.mark("publish")','''        probe.mark("publish")''')
+change(app,'                app.state.startup_ready.set()', '''                app.state.startup_ready.set()
+                _qp.reset_after("agents")''')
+change(app,'            if not _qp.baseline:\n                _qp.mark("marketReady")','''            _qp.reset_after("phaseTwo")
+            if not _qp.baseline:
+                _qp.mark("marketReady")''')
+change(app,'            if not startup_plugins_ready.done():','''            _qp.reset_after("agents")
+            _qp.reset_after("phaseTwo")
+            if not startup_plugins_ready.done():''')
+# Use ordinary include_router calls in both modes. Do not remove, recreate
+# or modify the individual routes, their dependencies or agent-scoped copies.
+from textwrap import indent
+routers='src/qwenpaw/app/routers/__init__.py'
+source=Path(routers).read_text(encoding='utf8')
+begin=source.index("router.include_router(community_router)")
+end=source.index("\n\n\ndef create_agent_scoped_router",begin)
+orig=source[begin:end].strip()
+lines=[x for x in orig.splitlines() if x]
+groups=['auth','config','settings','agents','console','runner','avatars','remote_access','frontend_plugin','workspace','project_directory','skills','providers']
+hot=['router.include_router('+g+'_router)' for g in groups]
+assert all(x in lines for x in hot)
+reordered=hot+[x for x in lines if x not in hot]
+assert sorted(lines)==sorted(reordered)
+change(routers,orig,'if "Q" in _qp_trace.trial:\n    _qp_trace.mark("prioritized")\n'+indent('\n'.join(reordered),'    ')+'\nelse:\n'+indent(orig,'    '))
+early=['app.include_router('+name+'_router, prefix="/api")' for name in ['tool_calls','coding_mode','loops']]
+for row in early:
+    change(app,row,'if "Q" not in _qp.trial:\n    '+row)
+anchor='app.include_router(api_router, prefix="/api")'
+change(app,anchor,'if "Q" in _qp.trial:\n'+indent('\n'.join(early),'    ')+'\n'+anchor)
