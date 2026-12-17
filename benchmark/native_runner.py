@@ -98,7 +98,7 @@ JS=JS.replace("  boot();",r"""
         timeouts++;
         if(!t.timerSet) {
           clock("timerSet");
-          const short=arm==="TQE1"||arm==="TQE3";
+          const short=arm==="TQE1"||arm==="TQE3"||arm==="TQE6";
           if(short)clock("shortened");
           return later(function(...values){clock("timerFire");return cb.apply(this,values)},short?0:ms,...args);
         }
@@ -122,13 +122,21 @@ JS=JS.replace("  boot();",r"""
           clock("created");
           if(!chat?.id)return;
           check=u.origin+u.pathname+"/"+encodeURIComponent(chat.id)+"/thinking";
-          if(arm==="TQE2"||arm==="TQE3"){
+          if(["TQE2","TQE3","TQE5","TQE6"].includes(arm)){
             initHeaders=new Headers(opts?.headers);
             initHeaders.delete('content-type');
             if(!initHeaders.has('X-Agent-Id'))initHeaders.set('X-Agent-Id','default');
             clock("prefetch");
             pending=base(check,{method:"GET",headers:initHeaders}).then(r=>{
-              clock("prefetched");return r
+              clock("prefetched");
+              if(r.ok && (arm==="TQE5"||arm==="TQE6")){
+                // Exercise actual decoding in parallel. Keep this exact response and body
+                // for a single matching consumer. A rejection remains an error.
+                const parsed=r.json().then(value=>{clock("preBody");return value});
+                parsed.catch(()=>{});
+                r.json=()=>parsed;
+              }
+              return r
             },()=>null);
           }
         }));
@@ -837,7 +845,7 @@ def measure(i,v,kind):
             row['codeN']=next(int(k.split(':')[1]) for k in p if k.startswith('loaderCost:'))
         else:
             row['loader']=row['codeN']=None
-        for key in ('launchReturn windowBorn desktop buildWindow pidBorn frameReady frameDeferred created moved timerSet timerFire shortened checked checkHeaders checkBody correctModel prefetch prefetched consumed finalPost oneTimer oneCheck usedCheck netBegin netEnd gapStart gapEnd').split():
+        for key in ('launchReturn windowBorn desktop buildWindow pidBorn frameReady frameDeferred created moved timerSet timerFire shortened checked checkHeaders checkBody correctModel prefetch prefetched preBody consumed finalPost oneTimer oneCheck usedCheck netBegin netEnd gapStart gapEnd').split():
             row[key]=t.get(key)
         for key,hi,lo in [('buildWindowMs','window','buildWindow'),('setupMs','buildWindow','desktop'),('spawnGap','spawn','window'),
                           ('beforePkg','prefix','spawn'),('createMs','created','made'),('beforeTimer','timerSet','created'),('timerMs','timerFire','timerSet'),
@@ -846,7 +854,7 @@ def measure(i,v,kind):
             row[key]=diff(hi,lo,row)
         selected=[(a,b,c,d[0] if len(d) else None) for a,b,c,*d in net if c>=req and c<=t['post'] and (a.endswith('/thinking') or a.endswith('/chats') or a.endswith('/console/chat'))]
         row['realChecks']=sum(a.endswith('/thinking') for a,b,c,d in selected)
-        if kind=='cal' or not t.get("correctModel") or (v in ('TQE2','TQE3') and 'usedCheck' not in t):
+        if kind=='cal' or not t.get("correctModel") or (v in ('TQE2','TQE3','TQE5','TQE6') and 'usedCheck' not in t):
             print("DIAG",label,json.dumps([selected,{k:row[k] for k in ('created','timerSet','timerFire','checked','correctModel','prefetch','usedCheck','oneCheck','oneTimer')}]),flush=True)
         print("TURN_NET",label,json.dumps([r for r in net if req<=r[2]<=t["post"]],separators=(',',':')),flush=True)
         cpu=t['cpu']
@@ -919,11 +927,11 @@ def calibrate(tag):
 calibrate('before')
 setup()
 run(0,'TQE','cal')
-arms=['TQE','TQE1','TQE2','TQE3','TQE4']
+arms=['TQE','TQE5','TQE6','TQE3']
 # Cyclic balanced first-order crossover across two runner jobs per OS.
-for i in range(5):
-    order=[arms[(i+k)%5] for k in (0,1,-1,2,-2)]
-    if LANE=='turn2':order.reverse()
+for i in range(4):
+    order=[arms[(i+k)%4] for k in (0,1,-1,2)]
+    if LANE=='body2':order.reverse()
     for v in order:run(i+1,v,"now")
 calibrate('after')
 print('FINAL_ISSUES',json.dumps(errors),flush=True)
