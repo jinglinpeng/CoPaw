@@ -32,7 +32,7 @@ PROMPT = 'Hi DesktopPing'
 APP = Path(os.environ["PROBE_APP"]).resolve()
 assert APP.is_file(), APP
 JS = Path('benchmark/native_window.js').read_text(encoding='utf-8')
-if sys.argv[1]=='hubs':JS=JS.replace('},45000);','},78000);')
+if sys.argv[1] in ('hubs','skill-check'):JS=JS.replace('},45000);','},78000);')
 FIX = ROOT / 'saved'
 TRACE = ROOT / 'trace'
 TRACE.mkdir(exist_ok=True)
@@ -97,9 +97,21 @@ class Model(MockLLMHandler):
         self.dialog = PROMPT in msgs and 'You generate short titles for chat sessions' not in msgs
         if self.dialog:
             self.server.requests.append(now)
+            if PHASE=='skill-check':
+                self.dialog_round=len(self.server.requests)
+                tools={t.get('function',{}).get('name') for t in body.get('tools',[])}
+                result=json.dumps([m.get('content') for m in body.get('messages',[]) if m.get('role')=='tool'])
+                flags=dict(viewerTool='Skill' in tools,listed='qpviewprobe' in msgs,
+                    preloaded=self.server.preload_marker in msgs,bodyInRequest=self.server.viewer_marker in msgs,
+                    fromTool=self.server.viewer_marker in result,extras=len(set(re.findall(r'qpfixture[0-9]{2}',msgs))),
+                    filtered=not any(k in msgs for k in ['qpdisabledprobe','qpchannelprobe','qpmissingprobe','DisabledQpMarker','OtherChannelQpMarker','MissingQpMarker']))
+                print('MODEL_CHECK',self.server.active,self.dialog_round,json.dumps(flags),flush=True)
+                self.server.flags.append(flags)
         return body
 
     def _stream_text(self, text):
+        if PHASE=='skill-check' and self.dialog and self.dialog_round==1:
+            return self._stream_tool_call()
         if self.dialog and self.server.delay:
             time.sleep(self.server.delay)
         super()._stream_text((self.server.reply+('N' if len(self.server.requests)>1 else '')) if self.dialog else 'Desktop Test')
@@ -318,7 +330,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                 t['published']=RUNTIME.stat().st_mtime_ns//1000000-start
             reqs = [[a,b,c-start]+([end[0]-start,end[1]] if end else []) for a,b,c,*end in record['requests']]
             if not prime and not history:
-                assert len(model.requests)==(2 if double else 1),model.requests
+                assert len(model.requests)==(2 if double or PHASE=="skill-check" else 1),model.requests
                 assert ('early' in t)==cfg['early'] and 'earlyError' not in t,t
                 t['model']=model.requests[0]-start
                 if double:
@@ -417,7 +429,83 @@ def details():
     finally:
         if RUNTIME.exists():stop()
 
-if PHASE=='hubs':
+if PHASE=='skill-check':
+    # All test skills exist only under the runner's disposable profile.
+    ENV['QP_STAGE_MODE']='C'
+    setup()
+    stock=['qwenpaw-hub','aliyun-hub','modelscope-hub','clawhub-hub']
+    PROMPT='DesktopPing Read the local qpviewprobe skill to get its reference.'
+    model.tool_call_name='Skill'
+    model.tool_call_arguments=json.dumps({'skill':'qpviewprobe'})
+    def trial(i,v,extra):
+        label=f'skills-{i}-{v}-{extra}'
+        restore()
+        plugins=WORK/'plugins'
+        seeded=json.loads((plugins/'.hub-defaults.json').read_text(encoding='utf-8'))
+        assert set(stock)<=set(seeded)
+        for name in stock:
+            root=plugins/name
+            assert not root.is_symlink()
+            if v=='Z':
+                root.rename(HOME/('parked-'+name))
+            elif v in 'GH':
+                path=root/'plugin.json'
+                data=json.loads(path.read_text(encoding='utf-8'))
+                assert data['type']=='hub'
+                data['type']='general'
+                path.write_text(json.dumps(data),encoding='utf-8')
+        ws=WORK/'workspaces/default'
+        path=ws/'skill.json'
+        record=json.loads(path.read_text(encoding='utf-8')) if path.exists() else dict(schema_version='workspace-skill-manifest.v1',version=0,skills={})
+        model.preload_marker='Preload'+secrets.token_hex(8)
+        model.viewer_marker='Viewer'+secrets.token_hex(8)
+        model.flags=[]
+        def add(name,body,enabled=True,channel='console',preload=False,req=''):
+            dest=ws/'skills'/name
+            dest.mkdir(parents=True,exist_ok=False)
+            (dest/'SKILL.md').write_text(f'---\nname: {name}\ndescription: Local reference for {name}\n{req}---\nLocal reference {body}\n',encoding='utf-8')
+            record['skills'][name]=dict(enabled=enabled,channels=[channel],source='customized',preload=preload)
+        add('qpviewprobe',model.viewer_marker)
+        add('qppreloadprobe',model.preload_marker,preload=True)
+        add('qpdisabledprobe','DisabledQpMarker',enabled=False)
+        add('qpchannelprobe','OtherChannelQpMarker',channel='telegram',preload=True)
+        add('qpmissingprobe','MissingQpMarker',req='requires:\n  env: [QP_TEST_NEVER_SET_SKILL_REQUIREMENT]\n')
+        for ix in range(extra):
+            add('qpfixture%02d'%ix, 'Optional reference')
+        path.write_text(json.dumps(record),encoding='utf-8')
+        try:
+            t,_=window(label,'B' if v=='H' else 'A','gate')
+            sample=json.loads(read_lines(OUT/'samples.jsonl')[-1])
+            p=sample['python']
+            assert 'gcRestore' in p and ('early' in t)==(v=='H')
+            count=sum(k.startswith('admit:') and ts<=p['pluginsReady'] for k,ts in p.items())
+            assert count==(4 if v=='A' else 0),count
+            assert len(model.flags)==2,model.flags
+            first,second=model.flags
+            assert all(first[c] for c in ('viewerTool','listed','preloaded','filtered')),first
+            assert not first['bodyInRequest'] and not first['fromTool'],first
+            assert second['fromTool'] and second['filtered'],second
+            assert first['extras']==extra,first
+            deadline=time.monotonic()+25
+            while True:
+                catalog=Api().api_request('GET','/api/market/providers',timeout=18).json()
+                providers=sorted(k['key'] for k in catalog)
+                if providers==([] if v=='Z' else ['aliyun','clawhub','modelscope','qwenpaw']):break
+                if time.monotonic()>=deadline:raise AssertionError(providers)
+                time.sleep(.2)
+            out=dict(label=label,i=i,v=v,extra=extra,pre=count,providers=providers,flags=model.flags,
+                     input=t['input'],host=t['connected'],ready=p['agentsReady'],send=t['send'],reply=t['reply'],
+                     make=t['chatMakeHeaders']-t['chatMake'],beforePost=t['post']-t['chatMakeHeaders'],postModel=t['postModel'],
+                     sendReply=t['sendReply'],toolRound=model.requests[1]-model.requests[0],lastReply=t['reply']-t['model']-(model.requests[1]-model.requests[0]),
+                     skills=[z[3]-z[2] for z in sample['network'] if z[0].rstrip('/').endswith('/skills') and len(z)==5])
+            print('SKILLCHECK',json.dumps(out),flush=True)
+            with (OUT/'skill-check.jsonl').open('a',encoding='utf8') as f:print(json.dumps(out),file=f)
+        finally:
+            if RUNTIME.exists():stop()
+    for v in 'AGZH':trial(0,v,0)
+    for i in range(1,TRIALS+1):
+        for extra in ([0,30] if i%2 else [30,0]):trial(i,'H',extra)
+elif PHASE=='hubs':
     # Only in the ephemeral runner HOME. Each process starts with identical settings
     # from FIX. Keep the "already seeded" flag that also preserves user uninstalls.
     ENV['QP_STAGE_MODE']='C'
