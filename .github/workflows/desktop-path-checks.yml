@@ -1,4 +1,4 @@
-name: Desktop experiment • stage study and direct installation checks
+name: Desktop experiment • verify market startup on the PR head
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -25,9 +25,9 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          repository: agentscope-ai/QwenPaw
+          repository: jinglinpeng/CoPaw
           path: q
-          ref: f65222a16f2fb5e67b7c99c20ee54d2db9acbe37
+          ref: 60b9b91486d6319481adf348e1bcb2ecd595bc92
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -35,87 +35,24 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           version: '0.13.4'
-      - name: Patch exactly the temporary package sources and test revisions
+      - name: Apply only the proposed source change to the PR head
         working-directory: q
         run: |
-          python ../benchmark/native_patch.py
+          git apply --index ../benchmark/market-registration.patch
+          git diff --cached --check
+          git diff --cached --stat
           uv pip install --system -e '.[dev,test]'
-          cat >> tests/integration/test_market.py <<'PY'
-
-          @pytest.mark.integration
-          def test_cold_probe_routes_return_after_chat(app_server):
-              for p in ("/api/healthz", "/api/market/providers", "/api/envs/catalog",
-                        "/api/tools","/api/agents/default/tools","/api/backups","/api/market/providers"):
-                  result = app_server.api_request("GET",p,timeout=30)
-                  print("GET_CHECK",p,result.status_code)
-                  assert result.status_code == 200, (p,result.status_code)
-                  if p.endswith("/providers"):
-                      assert sorted(x["key"] for x in result.json())==["aliyun","clawhub","modelscope","qwenpaw"]
-                  elif p.endswith("/tools") or p.endswith("/catalog"):
-                      assert result.json()
-              invalid=app_server.api_request("GET","/api/qp-study-unknown",timeout=15)
-              assert invalid.status_code==404
-
-          @pytest.mark.integration
-          @pytest.mark.parametrize("target", ["install", "pool"])
-          @pytest.mark.parametrize("failed", [False, True])
-          def test_direct_install_waits_for_sources(monkeypatch, target, failed):
-              import asyncio
-              from fastapi import FastAPI, HTTPException, Request
-              from qwenpaw import _qp_trace
-              from qwenpaw.app.routers import skills
-              from unittest.mock import AsyncMock
-
-              monkeypatch.setattr(_qp_trace, "later", True)
-              # Stop at the first operation following the gate, before any
-              # download, persistent import, or task registration.
-              stopper=AsyncMock(side_effect=HTTPException(status_code=418))
-              monkeypatch.setattr(skills, "_request_workspace_dir", stopper)
-              monkeypatch.setattr(skills, "import_pool_skill_from_hub", stopper)
-              async def check():
-                  app=FastAPI()
-                  app.state.market_ready=asyncio.Event()
-                  app.state.need_hubs=asyncio.Event()
-                  req=Request({"type":"http","app":app})
-                  body=skills.HubInstallRequest(provider_key="custom-probe",bundle_url="https://example.invalid/skill")
-                  start=skills.start_install_from_hub if target=="install" else skills.import_skill_pool_from_hub
-                  task=asyncio.create_task(start(body,req))
-                  try:
-                      await asyncio.wait_for(app.state.need_hubs.wait(),3)
-                      assert not task.done() and stopper.await_count==0
-                      app.state.market_startup_failed=failed
-                      app.state.market_ready.set()
-                      with pytest.raises(HTTPException) as caught:
-                          await asyncio.wait_for(task,3)
-                      assert caught.value.status_code==(503 if failed else 418)
-                      assert stopper.await_count==(0 if failed else 1)
-                  finally:
-                      task.cancel()
-                      await asyncio.gather(task,return_exceptions=True)
-              asyncio.run(check())
-          PY
-      - name: Test ordinary registration and route availability
+      - name: Test registry and direct installation behavior
         working-directory: q
-        env:
-          QP_STAGE_MODE: C
-          QP_TEST_WINDOW: '1'
-          QP_TRIAL: TE
         run: |
-          mkdir -p trace
-          export QP_TRACE_DIR="$(python -c 'from pathlib import Path;print(Path("trace").absolute())')"
-          python -m pytest -q -s --tb=short tests/integration/test_market.py
-      - name: Test first-demand registration and delayed route availability
+          python -m pytest -q --tb=short tests/unit/app/routers/test_skills_router.py tests/unit/app/routers/test_skills_router_pool_ops.py tests/unit/plugins/test_loader_helpers.py tests/unit/plugins/test_marketplace_registry.py
+      - name: Verify provider listing and search on a running server
         if: always()
         working-directory: q
-        env:
-          QP_STAGE_MODE: C
-          QP_TEST_WINDOW: '1'
-          QP_TRIAL: RHE
-        run: |
-          mkdir -p trace
-          export QP_TRACE_DIR="$(python -c 'from pathlib import Path;print(Path("trace").absolute())')"
-          python -m pytest -q -s --tb=short tests/integration/test_market.py
-      - name: Show trigger and readiness order
-        if: always()
+        run: python -m pytest -q --tb=short tests/integration/test_market.py
+      - name: Check formatting on changed files
+        if: always() && runner.os == 'Linux'
         working-directory: q
-        run: grep -Eh 'slim|marketReady|marketStart|pluginsReady|agentsReady|extrasBegin|extrasEnd|backgroundDone' trace/*.tsv || true
+        run: |
+          uvx --from black==23.3.0 black --check --diff --line-length=79 src/qwenpaw/app/_app.py src/qwenpaw/app/mcp_plugin_upgrade.py src/qwenpaw/app/routers/market.py src/qwenpaw/app/routers/skills.py tests/unit/app/routers/test_skills_router.py
+          uvx --from flake8==6.1.0 flake8 --extend-ignore=E203 --max-line-length=120 src/qwenpaw/app/_app.py src/qwenpaw/app/mcp_plugin_upgrade.py src/qwenpaw/app/routers/market.py src/qwenpaw/app/routers/skills.py tests/unit/app/routers/test_skills_router.py
