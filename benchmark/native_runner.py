@@ -710,12 +710,12 @@ def measure(i,v,kind):
             row['loader']=row['codeN']=None
         cpu=t['cpu']
         ensure(len(cpu)>8,'cpu',len(cpu))
-        for stop in ('prefix','entry','apiImports','apiInclude','publish','ready','post','model','reply'):
-            target=row[stop]
+        for milestone in ('prefix','entry','apiImports','apiInclude','publish','ready','post','model','reply'):
+            target=row[milestone]
             near=min(cpu,key=lambda z:abs(z[0]-target))
-            row['cpuOffset_'+stop]=near[0]-target
-            row['cpuUser_'+stop]=near[1]
-            row['cpuSys_'+stop]=near[2]
+            row['cpuOffset_'+milestone]=near[0]-target
+            row['cpuUser_'+milestone]=near[1]
+            row['cpuSys_'+milestone]=near[2]
         sliced=[z for z in cpu if row['prefix']<=z[0]<=row['publish']]
         row['cpuInterval']=sliced[-1][0]-sliced[0][0]
         row['cpuUser']=round(sliced[-1][1]-sliced[0][1],3)
