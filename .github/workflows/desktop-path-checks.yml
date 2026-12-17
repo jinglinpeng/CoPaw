@@ -1,4 +1,4 @@
-name: Desktop experiment • check desktop types and formatting with repository lint versions
+name: Desktop experiment • attribute import work to model construction and route metadata
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04]
+        os: [ubuntu-24.04, windows-latest, macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 22
     env:
@@ -40,60 +40,7 @@ jobs:
         run: |
           git -C .. show HEAD:benchmark/desktop-reference.patch | git apply --index -
           git -C .. show HEAD:benchmark/market-registration.patch | git apply --index -
-          uv pip install --system -e '.[dev,test]'
-      - name: Compare route sets, canonical schemas and first match in two fresh interpreters
-        working-directory: q
-        env:
-          QWENPAW_AUTH_ENABLED: 'false'
-          PYTHONHASHSEED: '12'
-        run: |
-          mkdir traces
-          export QP_TRACE_DIR="$(python -c 'from pathlib import Path; print(Path("traces").resolve())')"
-          cat > manifest.py <<'PY'
-          from qwenpaw.app._app import app
-          from starlette.routing import Match, compile_path
-          from pathlib import Path
-          import fastapi, json, os, re, hashlib
-          def name(item):
-              if item is None:
-                  return None
-              return getattr(item,'__module__','')+'.'+getattr(item,'__qualname__',type(item).__qualname__)
-          def walk(router, prefix=''):
-              for r in router.routes:
-                  if getattr(r,'original_router',None) is not None:
-                      yield from walk(r.original_router,prefix+r.include_context.prefix)
-                  elif hasattr(r,'path'):
-                      yield prefix+r.path,sorted(getattr(r,'methods',()) or ()),str(getattr(r,'name',None)),name(getattr(r,'endpoint',None))
-          routes=list(walk(app.router))
-          paths={'/api/not-present','/api/auth/status','/api/skills','/api/agents/default/tools','/api/agents/default/chats','/api/console/chat','/api/tool-calls','/api/loops','/api/version','/api/healthz','/api/coding-mode'}
-          for path,_,_,_ in routes:
-              for test in ('42','sample'):
-                  paths.add(re.sub(r'\{([^}]+)\}',lambda m:'0a000000-0000-0000-0000-000000000001' if ':uuid' in m[1] else test,path))
-          def first(method,path):
-              scope={'type':'websocket' if method=='WS' else 'http','path':path,'method':method,'headers':[],'app':app,'root_path':'','query_string':b''}
-              partial=None
-              for r in app.router.routes:
-                  match, child=r.matches(scope)
-                  if match!=Match.NONE:
-                      selected=r
-                      while hasattr(selected,'original_router'):
-                          nested,child,selected,context=selected._match(scope)
-                          assert nested==match,(method,path,nested,match)
-                      item=[str(match),name(child.get('endpoint') or getattr(selected,'endpoint',None)),getattr(selected,'name',None)]
-                      if match==Match.FULL:return item
-                      if partial is None:partial=item
-              return partial
-          answers={m+' '+p:first(m,p) for p in sorted(paths) for m in ('GET','HEAD','POST','PUT','PATCH','DELETE','OPTIONS','WS')}
-          print("MATCHES",len(routes),len(answers),answers['GET /api/auth/status'],flush=True)
-          assert len(routes)>500 and len(answers)>4000 and answers['GET /api/auth/status'][1]
-          encoded=lambda x:json.dumps(x,sort_keys=True,ensure_ascii=True,separators=(',',':'))
-          schema=app.openapi()
-          print('ROUTES',fastapi.__version__,len(routes),len(paths),len(answers),'OpenAPI',len(schema['paths']),'auth',answers['GET /api/auth/status'],flush=True)
-          data={'matches':answers,'routes':sorted(routes,key=encoded),'openapi':schema}
-          for key,val in data.items():print('HASH',key,hashlib.sha256(encoded(val).encode()).hexdigest())
-          Path(os.environ['QP_TRIAL']+'.json').write_text(encoded(data))
-          PY
-          QP_TRIAL=T python manifest.py
+          uv pip install --system -e '.[dev,test]' fastapi==0.168.1 starlette==1.10.0 pydantic==2.14.4 openai==2.33.0 mcp==1.30.0 agentscope==2.0.10
           python - <<'PY'
           import subprocess
           patch="diff --git a/console/src/tauri/DesktopClient.tsx b/console/src/tauri/DesktopClient.tsx\nindex 5fff397ac76d58fbc15afa675f327886c71a6467..2a0d23ec055a9196e31e82503bc3a53e0027743c 100644\n--- a/console/src/tauri/DesktopClient.tsx\n+++ b/console/src/tauri/DesktopClient.tsx\n@@ -138,6 +138,9 @@ function DesktopContent({\n     const frame = requestAnimationFrame(() => {\n       preload = requestAnimationFrame(() => {\n         void loadConsole().catch(() => undefined);\n+        // Load the initial route while the host starts. ChatRouteGate still\n+        // controls when the page mounts and resolves the selected session.\n+        void import(\"../pages/Chat/index\").catch(() => undefined);\n       });\n     });\n     return () => {\ndiff --git a/src/qwenpaw/app/_app.py b/src/qwenpaw/app/_app.py\n--- a/src/qwenpaw/app/_app.py\n+++ b/src/qwenpaw/app/_app.py\n@@ -1079,6 +1079,11 @@ def get_doctor_runtime():\n app.include_router(runtime_router)\n \n \n+# The chat composer requests these on mount. Match them before FastAPI\n+# prepares the remaining API routers on their first visit.\n+app.include_router(tool_calls_router, prefix=\"/api\")\n+app.include_router(coding_mode_router, prefix=\"/api\")\n+app.include_router(loops_router, prefix=\"/api\")\n app.include_router(api_router, prefix=\"/api\")\n app.include_router(platform_callback_router)\n app.include_router(platform_runtime_router)\n@@ -1103,20 +1108,12 @@ app.include_router(browser_chrome_ws_router, prefix=\"/api\")\n app.include_router(browser_chrome_status_router, prefix=\"/api\")\n register_builtin_control_links()\n \n-app.include_router(tool_calls_router, prefix=\"/api\")\n-\n # Approval router: /api/approval/approve, /api/approval/deny, etc.\n app.include_router(approval_router, prefix=\"/api\")\n \n-# Coding Mode router: /api/coding-mode\n-app.include_router(coding_mode_router, prefix=\"/api\")\n-\n # Advisor Mode router: /api/advisor-mode\n app.include_router(advisor_mode_router, prefix=\"/api\")\n \n-# Loops router: /api/loops\n-app.include_router(loops_router, prefix=\"/api\")\n-\n # Agent-scoped router: /api/agents/{agentId}/chats, etc.\n agent_scoped_router = create_agent_scoped_router()\n app.include_router(agent_scoped_router, prefix=\"/api\")\ndiff --git a/src/qwenpaw/app/routers/__init__.py b/src/qwenpaw/app/routers/__init__.py\nindex 88e4ae6bb6d8d9b009a63d39a4d0fe226d8def2c..38e0e0aecc01a16c05ec6fea8d5f709c6ed6eee1 100644\n--- a/src/qwenpaw/app/routers/__init__.py\n+++ b/src/qwenpaw/app/routers/__init__.py\n@@ -44,46 +44,49 @@ from .terminal import router as terminal_router\n from .remote_access import router as remote_access_router\n \n router = APIRouter()\n+\n+# FastAPI prepares included routers as it reaches them during matching.\n+# Keep the Console's initial requests together, starting with authentication.\n+router.include_router(auth_router)\n+router.include_router(config_router)\n+router.include_router(settings_router)\n+router.include_router(agents_router)\n+router.include_router(console_router)\n+router.include_router(runner_router)\n+router.include_router(avatars_router)\n+router.include_router(remote_access_router)\n+router.include_router(frontend_plugin_router)\n+router.include_router(workspace_router)\n+router.include_router(project_directory_router)\n+router.include_router(skills_router)\n+router.include_router(providers_router)\n+\n router.include_router(community_router)\n router.include_router(community_connection_router)\n router.include_router(community_report_router)\n router.include_router(chatgpt_router)\n-\n-router.include_router(agents_router)\n-router.include_router(config_router)\n-router.include_router(console_router)\n router.include_router(fork_router)\n router.include_router(cron_router)\n router.include_router(mcp_oauth_router)\n router.include_router(mcp_router)\n router.include_router(mcp_plugin_router)\n router.include_router(messages_router)\n-router.include_router(providers_router)\n-router.include_router(runner_router)\n router.include_router(market_router)\n-router.include_router(skills_router)\n router.include_router(skills_stream_router)\n router.include_router(tools_router)\n-router.include_router(workspace_router)\n router.include_router(envs_router)\n router.include_router(token_usage_router)\n-router.include_router(avatars_router)\n router.include_router(agent_stats_router)\n-router.include_router(auth_router)\n router.include_router(files_router)\n-router.include_router(settings_router)\n router.include_router(plugins_router)\n-router.include_router(frontend_plugin_router)\n router.include_router(backup_router)\n router.include_router(git_router)\n-router.include_router(project_directory_router)\n router.include_router(access_control_router)\n router.include_router(mail_access_control_router)\n router.include_router(provider_oauth_router)\n router.include_router(pawapps_router)\n router.include_router(checkpoints_router)\n router.include_router(terminal_router)\n-router.include_router(remote_access_router)\n \n \n def create_agent_scoped_router() -> APIRouter:\n"
@@ -105,38 +52,193 @@ jobs:
               assert actual==expected,(p,actual,expected)
           PY
           git diff --cached --check
-          QP_TRIAL=TQ python manifest.py
-          python - <<'PY'
-          import json
-          a,b=[json.load(open(s+'.json')) for s in ('T','TQ')]
-          for k in a:
-              if a[k]!=b[k]:
-                  print('DIFF',k)
-                  if k=='matches':
-                      print([(p,v,b[k].get(p)) for p,v in a[k].items() if v!=b[k].get(p)][:12])
-          assert a==b
+      - name: Compare source imports, first route matches and deferred registrations
+        working-directory: q
+        env:
+          QWENPAW_AUTH_ENABLED: 'false'
+          PYTHONHASHSEED: '12'
+        run: |
+          cat > import_study.py <<'PY'
+          """CI-only import attribution. Match paths, never dispatch requests."""
+          import sys,os,time,gc,json,hashlib,threading,importlib._bootstrap as bootstrap,importlib.machinery
+          from collections import defaultdict
+          from pathlib import Path
+          iteration,mode=int(sys.argv[1]),sys.argv[2]
+          traced=mode=='trace'
+          queued=mode=='postpone'
+          pending=[]
+          stamp=time.perf_counter_ns
+          main=threading.get_ident()
+          buckets=defaultdict(lambda:[0,0,0])
+          owners=defaultdict(lambda:[0,0,0])
+          stack=[]
+          sites={}
+          seen=set()
+          phase='import'
+          def bucket(name):
+              if name.startswith('qwenpaw.app.routers.'):return name.split('.')[3]
+              if name.startswith('qwenpaw.'):return '.'.join(name.split('.')[:3])
+              return name.split('.')[0]
+          def add(d,key,own,elapsed):
+              v=d[key]
+              v[0]+=1;v[1]+=own;v[2]+=elapsed
+          def enter(kind,owner=''):
+              stack.append([phase+'.'+kind,owner,0,stamp()])
+          def leave():
+              end=stamp()
+              kind,owner,inner,begin=stack.pop()
+              elapsed=end-begin
+              if stack:stack[-1][2]+=elapsed
+              add(buckets,kind,elapsed-inner,elapsed)
+              if owner:add(owners,kind+'.'+owner,elapsed-inner,elapsed)
+          def wrap(fn,key,by=None):
+              def decorated(*args,**kwargs):
+                  if threading.get_ident()!=main:return fn(*args,**kwargs)
+                  enter(key,by(*args,**kwargs) if by else '')
+                  try:return fn(*args,**kwargs)
+                  finally:leave()
+              return decorated
+          def gc_event(what,info):
+              if threading.get_ident()==main:
+                  if what=='start':enter('gc',str(info['generation']))
+                  else:leave()
+          cold=set('community community_connection community_report chatgpt fork mcp_oauth mcp mcp_plugin messages market skills_stream tools envs token_usage agent_stats files plugins backup git access_control mail_access_control provider_oauth pawapps checkpoints terminal'.split())
+          def is_secondary(module):
+              return module.startswith('qwenpaw.app.crons.') or (module.startswith('qwenpaw.app.routers.') and module.split('.')[3] in cold)
+          def install(module):
+              name=module.__name__
+              if name in seen:return
+              seen.add(name)
+              if name=='fastapi.routing':
+                  router=module.APIRouter
+                  old=router.add_api_route
+                  def record(self,path,endpoint,**opts):
+                      owner=getattr(endpoint,'__module__','')
+                      if queued and phase=='import' and is_secondary(owner):
+                          pending.append((self,path,endpoint,opts))
+                          return None
+                      if traced:enter('registration',bucket(owner))
+                      try:return old(self,path,endpoint,**opts)
+                      finally:
+                          if traced:leave()
+                  router.add_api_route=record
+                  if traced:
+                      def route_owner(route,path,endpoint,*a,**kw):
+                          return bucket(getattr(endpoint,'__module__',''))
+                      module._populate_api_route_state=wrap(module._populate_api_route_state,'state',route_owner)
+                      for attr,kind in [('_build_dependant_with_parameterless_dependencies','dependencies'),('create_model_field','responseField'),('_get_body_field','bodyField')]:
+                          setattr(module,attr,wrap(getattr(module,attr),kind))
+                      router.include_router=wrap(router.include_router,'include')
+              if not traced:return
+              if name=='pydantic._internal._model_construction':
+                  meta=module.ModelMetaclass
+                  def who(cls,name,bases,namespace,*a,**kw):
+                      return bucket(namespace.get('__module__','unknown'))
+                  meta.__new__=staticmethod(wrap(meta.__new__,'model',who))
+              if name=='pydantic.type_adapter':
+                  module.TypeAdapter.__init__=wrap(module.TypeAdapter.__init__,'adapter')
+              if name=='qwenpaw.envs.store':
+                  module.load_envs=wrap(module.load_envs,'envRead')
+                  module.load_envs_into_environ=wrap(module.load_envs_into_environ,'envBootstrap')
+          original=bootstrap._load_unlocked
+          def loading(spec):
+              if threading.get_ident()!=main:return original(spec)
+              if traced:enter('module')
+              try:
+                  m=original(spec)
+                  if spec.name in ('fastapi.routing','pydantic._internal._model_construction','pydantic.type_adapter','qwenpaw.envs.store'):
+                      install(m)
+                  return m
+              finally:
+                  if traced:leave()
+          if traced:
+              cls=importlib.machinery.SourceFileLoader
+              cls.get_code=wrap(cls.get_code,'bytecode')
+              gc.callbacks.append(gc_event)
+          bootstrap._load_unlocked=loading
+          initial=gc.get_threshold()
+          gc.set_threshold(10000,*initial[1:])
+          t0=stamp()
+          from qwenpaw.tauri import entry
+          t1=stamp()
+          entry._install_desktop_runtime()
+          entry._install_certifi_env()
+          import uvicorn
+          from qwenpaw.browser.control_link.chrome.protocol import NM_MAX_INBOUND_BYTES
+          from qwenpaw.config.utils import write_last_api
+          from qwenpaw.utils.port import get_stable_port
+          t2=stamp()
+          from qwenpaw.app._app import app
+          t3=stamp()
+          phase='match'
+          gc.set_threshold(*initial)
+          from starlette.routing import Match
+          def pick(path,method):
+              scope={'app':app,'type':'http','path':path,'method':method,'root_path':'','headers':[],'query_string':b''}
+              for r in app.router.routes:
+                  matched,child=r.matches(scope)
+                  if matched==Match.FULL:
+                      while hasattr(r,'original_router'):
+                          nested,child,r,ctx=r._match(scope)
+                          assert nested==Match.FULL
+                      fn=child.get('endpoint') or getattr(r,'endpoint',None)
+                      return getattr(fn,'__module__','')+'.'+getattr(fn,'__qualname__','')
+              return 'not-found'
+          hits=[]
+          seq=['GET /api/config/theme','GET /api/auth/status','GET /api/settings/upload-limit','GET /api/chats','GET /api/agents','GET /api/profile/avatars','GET /api/remote-access/platform','GET /api/console/inbox/events','GET /api/coding-mode','GET /api/workspace/running-config','GET /api/loops','GET /api/skills','GET /api/chats/thinking-default','GET /api/workspace/project-directory/dirs','POST /api/chats','GET /api/frontend_plugin','GET /api/models/integ-mock-llm/model-info','GET /api/chats/test/thinking','POST /api/console/chat','GET /api/tool-calls/test']
+          for row in seq:
+              method,path=row.split()
+              fn=pick(path,method)
+              hits.append(fn)
+              if fn=='not-found':print('NOHIT',row)
+          t4=stamp()
+          phase='replay'
+          for r,path,endpoint,kwargs in pending:r.add_api_route(path,endpoint,**kwargs)
+          t5=stamp()
+          assert (len(pending)>100)==queued,len(pending)
+          if traced:
+              gc.callbacks.remove(gc_event)
+              assert not stack
+              assert buckets['import.model'][0]>500 and buckets['import.state'][0]>350
+              assert buckets['import.envRead'][0]>=1
+          bootstrap._load_unlocked=original
+          def units(d):
+              return {k:[n,round(own/1e6,3),round(total/1e6,3)] for k,(n,own,total) in d.items()}
+          def digest(o):return hashlib.sha256(json.dumps(o,sort_keys=True).encode()).hexdigest()
+          validate=iteration in (0,1,6)
+          schema=digest(app.openapi()) if validate else None
+          hit_hash=digest(hits)
+          if validate:print('MATCHED',iteration,mode,hits)
+          row=dict(i=iteration,mode=mode,package=round((t1-t0)/1e6,2),entry=round((t2-t1)/1e6,2),app=round((t3-t2)/1e6,2),imports=round((t3-t0)/1e6,2),matching=round((t4-t3)/1e6,2),matched=round((t4-t0)/1e6,2),late=round((t5-t4)/1e6,2),both=round((t5-t0)/1e6,2),pending=len(pending),schema=schema,hits=hit_hash)
+          if traced:
+              print('FUNCTIONS',json.dumps([iteration,units(buckets)],separators=(',',':')))
+              values=units(owners)
+              for p in ('import.model.','import.state.','import.registration.','match.state.','import.gc.'):
+                  print('OWNERS',json.dumps([iteration,p,{k[len(p):]:v for k,v in values.items() if k.startswith(p)}],separators=(',',':')))
+          print('SOURCE_TIME',json.dumps(row,separators=(',',':')),flush=True)
           PY
-      - name: Verify desktop startup and HTTP routes
-        working-directory: q
-        run: |
-          python -m pytest -q tests/unit/tauri/test_entry.py tests/unit/app/test_startup_imports.py tests/unit/app/test_console_static_security.py tests/unit/app/routers/test_healthz.py tests/unit/app/test_multi_agent_manager_startup.py tests/unit/app/routers/test_console_chat_task.py tests/unit/app/routers/test_agents_router.py --tb=short
-          python -m pytest -q tests/integration/test_healthz_router.py --tb=short
-      - if: runner.os == 'Linux'
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: q/.nvmrc
-          cache: npm
-          cache-dependency-path: q/console/package-lock.json
-      - name: Check formatting, desktop types and chat mounting
-        if: runner.os == 'Linux'
-        working-directory: q
-        run: |
-          uv pip install --system black==23.3.0 flake8==6.1.0
-          python -m black --line-length=79 --check src/qwenpaw/app/{_app.py,routers/__init__.py}
-          python -m flake8 --extend-ignore=E203 --max-line-length=120 src/qwenpaw/app/{_app.py,routers/__init__.py}
-          cd console
-          npm ci --no-audit --no-fund
-          npx prettier --check src/tauri/DesktopClient.tsx
-          npx eslint src/tauri/DesktopClient.tsx
-          npm run test:run -- src/App.runtime.test.tsx src/pages/Chat/ChatRouteGate.test.tsx src/pages/Chat/chatRoutePrefetch.test.ts
-          NODE_OPTIONS=--max-old-space-size=6144 npx tsc -b
+          python -u - <<'PY'
+          import subprocess,os,json,sys,itertools,tempfile
+          from pathlib import Path
+          allrows=[]
+          for i in range(7):
+              order=('plain','trace','postpone') if i==0 else list(itertools.permutations(('plain','trace','postpone')))[i-1]
+              for mode in order:
+                  with tempfile.TemporaryDirectory() as root:
+                      opt=os.environ.copy()
+                      for k,key in enumerate(('WORKING_DIR','SECRET_DIR','BACKUP_DIR','DEPENDENCY_STATE_DIR')):
+                          opt['QWENPAW_'+key]=str(Path(root)/str(k))
+                      run=subprocess.run([sys.executable,'-u','import_study.py',str(i),mode],env=opt,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+                      if run.returncode:
+                          print(run.stderr[-2200:])
+                          print(run.stdout[-2500:])
+                          run.check_returncode()
+                      for line in run.stdout.splitlines():
+                          if line.startswith(('SOURCE_TIME ','MATCHED ','FUNCTIONS ','OWNERS ','NOHIT ')):print(line,flush=True)
+                          if line.startswith('SOURCE_TIME '):allrows.append(json.loads(line[12:]))
+          print('SCHEMA',sorted(set(r['schema'] for r in allrows if r['schema'])))
+          print('MATCH',sorted(set(r['hits'] for r in allrows)))
+          assert len(allrows)==21
+          assert len(set(r['schema'] for r in allrows if r['schema']))==1
+          assert len(set(r['hits'] for r in allrows))==1
+          PY
