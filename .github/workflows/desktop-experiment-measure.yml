@@ -1,4 +1,4 @@
-name: "Desktop experiment • first-turn windows 1"
+name: "Desktop experiment • first-turn macos 1"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,8 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 49964126345, lane: immediate}
-          - {id: windows, os: windows-latest, source: 49964126345, lane: follow}
+          - {id: macos, os: macos-26-intel, source: 49964126345, lane: immediate}
+          - {id: macos, os: macos-26-intel, source: 49964126345, lane: follow}
     env:
       PYTHONUTF8: '1'
       STUDY: ${{ matrix.lane }}
