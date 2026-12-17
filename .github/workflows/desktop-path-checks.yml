@@ -1,4 +1,4 @@
-name: Desktop experiment • verify optional modules through two console replies and first use
+name: Desktop experiment • attribute aiohttp startup across Python distributions
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -20,164 +20,63 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: jinglinpeng/CoPaw
-          path: q
-          ref: 60b9b91486d6319481adf348e1bcb2ecd595bc92
-          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - uses: astral-sh/setup-uv@v5
         with:
           version: '0.13.4'
-      - name: Apply previous changes without benchmark instrumentation
-        working-directory: q
+      - name: Time the two interpreters with exactly the same optional dependency
         run: |
-          git -C .. show HEAD:benchmark/desktop-reference.patch | git apply --index -
-          git -C .. show HEAD:benchmark/market-registration.patch | git apply --index -
-          uv pip install --system -e '.[dev,test]' fastapi==0.168.1 starlette==1.10.0 pydantic==2.14.4 openai==2.33.0 mcp==1.30.0 agentscope==2.0.10
-          python - <<'PY'
-          import subprocess
-          patch="diff --git a/console/src/tauri/DesktopClient.tsx b/console/src/tauri/DesktopClient.tsx\nindex 5fff397ac76d58fbc15afa675f327886c71a6467..2a0d23ec055a9196e31e82503bc3a53e0027743c 100644\n--- a/console/src/tauri/DesktopClient.tsx\n+++ b/console/src/tauri/DesktopClient.tsx\n@@ -138,6 +138,9 @@ function DesktopContent({\n     const frame = requestAnimationFrame(() => {\n       preload = requestAnimationFrame(() => {\n         void loadConsole().catch(() => undefined);\n+        // Load the initial route while the host starts. ChatRouteGate still\n+        // controls when the page mounts and resolves the selected session.\n+        void import(\"../pages/Chat/index\").catch(() => undefined);\n       });\n     });\n     return () => {\ndiff --git a/src/qwenpaw/app/_app.py b/src/qwenpaw/app/_app.py\n--- a/src/qwenpaw/app/_app.py\n+++ b/src/qwenpaw/app/_app.py\n@@ -1079,6 +1079,11 @@ def get_doctor_runtime():\n app.include_router(runtime_router)\n \n \n+# The chat composer requests these on mount. Match them before FastAPI\n+# prepares the remaining API routers on their first visit.\n+app.include_router(tool_calls_router, prefix=\"/api\")\n+app.include_router(coding_mode_router, prefix=\"/api\")\n+app.include_router(loops_router, prefix=\"/api\")\n app.include_router(api_router, prefix=\"/api\")\n app.include_router(platform_callback_router)\n app.include_router(platform_runtime_router)\n@@ -1103,20 +1108,12 @@ app.include_router(browser_chrome_ws_router, prefix=\"/api\")\n app.include_router(browser_chrome_status_router, prefix=\"/api\")\n register_builtin_control_links()\n \n-app.include_router(tool_calls_router, prefix=\"/api\")\n-\n # Approval router: /api/approval/approve, /api/approval/deny, etc.\n app.include_router(approval_router, prefix=\"/api\")\n \n-# Coding Mode router: /api/coding-mode\n-app.include_router(coding_mode_router, prefix=\"/api\")\n-\n # Advisor Mode router: /api/advisor-mode\n app.include_router(advisor_mode_router, prefix=\"/api\")\n \n-# Loops router: /api/loops\n-app.include_router(loops_router, prefix=\"/api\")\n-\n # Agent-scoped router: /api/agents/{agentId}/chats, etc.\n agent_scoped_router = create_agent_scoped_router()\n app.include_router(agent_scoped_router, prefix=\"/api\")\ndiff --git a/src/qwenpaw/app/routers/__init__.py b/src/qwenpaw/app/routers/__init__.py\nindex 88e4ae6bb6d8d9b009a63d39a4d0fe226d8def2c..38e0e0aecc01a16c05ec6fea8d5f709c6ed6eee1 100644\n--- a/src/qwenpaw/app/routers/__init__.py\n+++ b/src/qwenpaw/app/routers/__init__.py\n@@ -44,46 +44,49 @@ from .terminal import router as terminal_router\n from .remote_access import router as remote_access_router\n \n router = APIRouter()\n+\n+# FastAPI prepares included routers as it reaches them during matching.\n+# Keep the Console's initial requests together, starting with authentication.\n+router.include_router(auth_router)\n+router.include_router(config_router)\n+router.include_router(settings_router)\n+router.include_router(agents_router)\n+router.include_router(console_router)\n+router.include_router(runner_router)\n+router.include_router(avatars_router)\n+router.include_router(remote_access_router)\n+router.include_router(frontend_plugin_router)\n+router.include_router(workspace_router)\n+router.include_router(project_directory_router)\n+router.include_router(skills_router)\n+router.include_router(providers_router)\n+\n router.include_router(community_router)\n router.include_router(community_connection_router)\n router.include_router(community_report_router)\n router.include_router(chatgpt_router)\n-\n-router.include_router(agents_router)\n-router.include_router(config_router)\n-router.include_router(console_router)\n router.include_router(fork_router)\n router.include_router(cron_router)\n router.include_router(mcp_oauth_router)\n router.include_router(mcp_router)\n router.include_router(mcp_plugin_router)\n router.include_router(messages_router)\n-router.include_router(providers_router)\n-router.include_router(runner_router)\n router.include_router(market_router)\n-router.include_router(skills_router)\n router.include_router(skills_stream_router)\n router.include_router(tools_router)\n-router.include_router(workspace_router)\n router.include_router(envs_router)\n router.include_router(token_usage_router)\n-router.include_router(avatars_router)\n router.include_router(agent_stats_router)\n-router.include_router(auth_router)\n router.include_router(files_router)\n-router.include_router(settings_router)\n router.include_router(plugins_router)\n-router.include_router(frontend_plugin_router)\n router.include_router(backup_router)\n router.include_router(git_router)\n-router.include_router(project_directory_router)\n router.include_router(access_control_router)\n router.include_router(mail_access_control_router)\n router.include_router(provider_oauth_router)\n router.include_router(pawapps_router)\n router.include_router(checkpoints_router)\n router.include_router(terminal_router)\n-router.include_router(remote_access_router)\n \n \n def create_agent_scoped_router() -> APIRouter:\n"
-          subprocess.run(['git','apply','--index','-'],input=patch.encode(),check=True)
-          paths=["src/qwenpaw/app/_app.py","src/qwenpaw/app/routers/__init__.py","console/src/tauri/DesktopClient.tsx","src/qwenpaw/plugins/dependency_context.py","src/qwenpaw/plugins/loader.py","src/qwenpaw/plugins/python_backend.py","src/qwenpaw/tauri/entry.py","src/qwenpaw/app/mcp_plugin_upgrade.py","src/qwenpaw/app/routers/market.py","src/qwenpaw/app/routers/skills.py"]
-          for p,expected in zip(paths,["c304e97a317f5e0313b25aa7e7bcd26adf739efb","38e0e0aecc01a16c05ec6fea8d5f709c6ed6eee1","2a0d23ec055a9196e31e82503bc3a53e0027743c","0ead2be578a69c8dc4a7ccbf51e8737b92d0df41","15a5e4373f73e3114316e04a259fbb7b7c5e8bf6","bb36d79044a31d4148e9cf0fba81c8cdb9207c7c","37926338509a003353e04c1c34f8778ea8101df8","781d71d9e2037d6045e80787070eb27fb661d401","3963400f1857122c36c3183d49872ab56487cc4d","cac0ac143eb5ac2adfc6888076be3d35e98a6b77"]):
-              actual=subprocess.check_output(['git','rev-parse',':'+p],text=True).strip()
-              print('SOURCE',p,actual)
-              assert actual==expected,(p,actual,expected)
+          uv pip install --system aiohttp==3.14.5 certifi==2026.11.20
+          uv venv --managed-python --python 3.11.17 frozen
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export OTHER="frozen/Scripts/python.exe"
+          else
+            export OTHER="frozen/bin/python"
+          fi
+          uv pip install --python "$OTHER" aiohttp==3.14.5 certifi==2026.11.20
+          cat > cost.py <<'PY'
+          import ssl,time,gc,os,sys,json,certifi,inspect
+          row=dict(i=int(sys.argv[1]),arm=sys.argv[2],py=sys.version.split()[0],ssl=ssl.OPENSSL_VERSION)
+          os.environ.setdefault('SSL_CERT_FILE',certifi.where())
+          row['certifi']=os.environ['SSL_CERT_FILE']==certifi.where()
+          active=False
+          events=[]
+          def wrap(cls,name):
+              if not hasattr(cls,name):return
+              func=getattr(cls,name)
+              def instrument(*a,**kw):
+                  t=time.perf_counter_ns()
+                  result=func(*a,**kw)
+                  end=time.perf_counter_ns()
+                  if active:
+                      event=[name,round((end-t)/1e6,3)]
+                      if name=='_load_windows_store_certs':event.append(a[1])
+                      events.append(event)
+                  return result
+              setattr(cls,name,instrument)
+          for key in ('_load_windows_store_certs','load_default_certs','load_verify_locations','set_default_verify_paths'):
+              wrap(ssl.SSLContext,key)
+          for key in ('create_default_context','enum_certificates'):wrap(ssl,key)
+          gc.set_threshold(10000,*gc.get_threshold()[1:])
+          active=True
+          start=time.perf_counter_ns()
+          import aiohttp
+          row['elapsed']=round((time.perf_counter_ns()-start)/1e6,3)
+          active=False
+          row['events']=events
+          row['aiohttp']=aiohttp.__version__
+          row['contexts']={k:v.cert_store_stats() for k,v in vars(aiohttp.connector).items() if isinstance(v,ssl.SSLContext)}
+          if row['i']==0:print('CONNECTOR',inspect.getsource(aiohttp.connector._make_ssl_context),flush=True)
+          print('AIOCOST',json.dumps(row),flush=True)
           PY
-          git diff --cached --check
-      - name: Check when optional modules return during startup
-        working-directory: q
-        env:
-          QWENPAW_AUTH_ENABLED: 'false'
-          PYTHONHASHSEED: '12'
-        run: |
-          python - <<'PY'
-          from pathlib import Path
-          import ast
-          def shift(path,stmt,arms,expected):
-              path=Path("src/qwenpaw")/path
-              src=path.read_text(encoding="utf8")
-              assert src.count("\n"+stmt+"\n")==1
-              names={v.name for v in ast.parse(stmt).body[0].names}
-              lines=src.splitlines(keepends=True)
-              found=set()
-              for node in ast.walk(ast.parse(src)):
-                  if not isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)):continue
-                  used={v.id for v in ast.walk(node) if isinstance(v,ast.Name)} & names
-                  if used:
-                      found.add(node.name)
-                      idx=node.body[bool(ast.get_docstring(node))].lineno-1
-                      lines[idx]=' '*(node.col_offset+4)+stmt+'\n'+lines[idx]
-              assert found==set(expected.split()),found
-              src=''.join(lines).replace('\n'+stmt+'\n','\nif __import__("os").environ["ARM"] not in '+repr(arms)+':\n    '+stmt+'\n')
-              compile(src,str(path),"exec")
-              path.write_text(src,encoding="utf8")
-              print("DEFER",path,sorted(found))
-          shift('app/channels/ingress.py','import aiohttp','BC','_session _http forward_websocket _from_child _cleanup')
-          shift('providers/typesafe_provider.py','from typesafe_sdk import TypeSafeError','C','_classifier')
-          shift('providers/local_decision_model.py','from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy, TypeSafeError','C','__init__ evaluate')
-          PY
-          cat > optional.py <<'PY'
-          import gc,os,time,sys,json,asyncio,faulthandler
-          faulthandler.dump_traceback_later(82,exit=True)
-          out=dict(i=int(sys.argv[1]),arm=os.environ["ARM"])
-          modules=['aiohttp','typesafe_sdk']
-          def mark(label):
-              out[label]=round(1000*(time.perf_counter()-start),2)
-              out[label+'Cpu']=round(1000*(time.process_time()-tic),2)
-              out[label+'Loaded']=[sum(1 for k in tuple(sys.modules) if k==name or k.startswith(name+'.')) for name in modules]
-          old=gc.get_threshold()
-          gc.set_threshold(10000,*old[1:])
-          tic=time.process_time()
-          start=time.perf_counter()
-          from qwenpaw.tauri import entry
-          mark('entry')
-          entry._install_desktop_runtime()
-          entry._install_certifi_env()
-          import uvicorn
-          from qwenpaw.browser.control_link.chrome.protocol import NM_MAX_INBOUND_BYTES
-          from qwenpaw.config.utils import write_last_api
-          from qwenpaw.utils.port import get_stable_port
-          from qwenpaw.app._app import app,lifespan
-          mark('imports')
-          gc.set_threshold(*old)
-          import httpx
-          uvicorn.Config(app,host='127.0.0.1',port=0).load()
-          async def main():
-              async with lifespan(app):
-                  mark('server')
-                  async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://localhost') as client:
-                      r=await client.get("/api/auth/status")
-                      assert r.status_code==200
-                      mark('auth')
-                      await asyncio.wait_for(app.state.startup_ready.wait(),60)
-                      mark('ready')
-                      ws=await app.state.get_agent_by_id('default')
-                      assert ws is not None
-                      await asyncio.wait_for(app.state.market_ready.wait(),60)
-                      assert not app.state.market_startup_failed
-                      mark('market')
-                      import threading
-                      from http.server import ThreadingHTTPServer
-                      from tests.integration.helpers import MockLLMHandler,register_mock_provider
-                      class Requests:
-                          def __init__(self):self.req=[]
-                          def api_request(self,*a,**kw):self.req.append((a,kw))
-                      mock=ThreadingHTTPServer(('127.0.0.1',0),MockLLMHandler)
-                      mock.response_text='verifiedFirstChatResponse32965'
-                      threading.Thread(target=mock.serve_forever,daemon=True).start()
-                      collector=Requests()
-                      register_mock_provider(collector,f'http://127.0.0.1:{mock.server_port}/v1')
-                      for args,opts in collector.req:
-                          res=await client.request(*args,**opts)
-                          assert res.is_success,(args,res.status_code,res.text[:240])
-                      mark('provider')
-                      for n in range(1,3):
-                          body={'channel':'console','user_id':'integ-cost','session_id':'console:integ-cost','input':[{'role':'user','type':'message','content':[{'type':'text','text':'hello'}]}]}
-                          res=await client.post('/api/console/chat',json=body,timeout=30)
-                          mark('reply'+str(n))
-                          out['messages'+str(n)]=getattr(mock,'request_count',0)
-                          assert res.status_code==200 and mock.response_text in res.text,(res.status_code,res.text[-700:])
-                          print('CHATCHECK',os.environ['ARM'],n,res.status_code,out['reply'+str(n)+'Loaded'],flush=True)
-                      await asyncio.to_thread(mock.shutdown)
-                      mock.server_close()
-                      mark('drained')
-                      assert not app.state.channel_ingress._session().closed
-                      mark('session')
-                      from qwenpaw.providers.local_decision_model import LocalDecisionModel
-                      from agentscope.credential import TypeSafeCredential
-                      instance=LocalDecisionModel(credential=TypeSafeCredential(api_key='local-test',base_url='http://127.0.0.1:12345/v1'),model='jev-latest',timeout=3,max_retries=0,provider_headers={})
-                      await instance.client.aclose()
-                      mark('decision')
-                      print('TURNTEST',json.dumps(out),flush=True)
-          asyncio.run(main())
-          PY
-          python - <<'PY'
-          from pathlib import Path
-          import subprocess,itertools,tempfile,os,sys,json
-          modes=list(itertools.permutations("ABC"))
-          rows=[]
-          for i,order in enumerate([('C','B','A')]):
-              for mode in order:
-                  print('TRIAL',i,mode,flush=True)
-                  with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
-                      opt=dict(os.environ,ARM=mode)
-                      for k,key in enumerate(('WORKING_DIR','SECRET_DIR','DEPENDENCY_STATE_DIR','BACKUP_DIR')):
-                          opt['QWENPAW_'+key]=str(Path(root)/str(k))
-                      r=subprocess.run([sys.executable,'-u','optional.py',str(i)],env=opt,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=92)
-                      if r.returncode:
-                          print(r.stderr[-2500:]);print(r.stdout[-800:])
-                          r.check_returncode()
-                      for line in r.stdout.splitlines():
-                          if line.startswith('TURNTEST '):
-                              rows.append(json.loads(line.split(' ',1)[1]))
-                              print(line,flush=True)
-          assert len(rows)==3
-          PY
+          for i in 0 1 2 3 4 5 6; do
+            if (( i % 2 )); then
+              "$OTHER" cost.py "$i" build
+              python cost.py "$i" runner
+            else
+              python cost.py "$i" runner
+              "$OTHER" cost.py "$i" build
+            fi
+          done
