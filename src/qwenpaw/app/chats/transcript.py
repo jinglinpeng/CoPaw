@@ -27,6 +27,14 @@ from .context_revisions import (
     record_revision,
 )
 from .event_schema import advance_projection_watermark
+from .external_turns import (
+    EXTERNAL_TURN_EVENT,
+    external_payload,
+    message_ids as external_message_ids,
+    overlay_external_turns,
+    settle_external_merge,
+    transcript_turn_id as external_transcript_turn_id,
+)
 from .event_store import ConversationEventStore, EventDraft
 from .transcript_blocks import (
     message_envelope,
@@ -525,8 +533,14 @@ class TranscriptStore(SteerStoreMixin):
         user_id: str,
         channel: str,
     ) -> RuntimeSnapshot | None:
-        """Read the current runtime snapshot without mutating the store."""
+        """Read the current runtime snapshot without mutating the store.
+
+        External turns not yet merged into the stored snapshot are appended
+        from the same read transaction, so every reader sees them once.
+        """
         with self._read_connection() as connection:
+            # One read transaction pairs the snapshot with its events.
+            connection.execute("BEGIN")
             session = self._session_row(session_id, connection)
             if session is None:
                 return None
@@ -541,17 +555,164 @@ class TranscriptStore(SteerStoreMixin):
                 "FROM session_runtime WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
-            if row is None:
+            generation = int(row["context_generation"]) if row else 0
+            state = overlay_external_turns(
+                connection,
+                session_id=session_id,
+                state=json.loads(row["state_json"]) if row else None,
+                generation=generation,
+            )
+            if state is None:
                 return None
             return RuntimeSnapshot(
-                state=json.loads(row["state_json"]),
-                context_generation=int(row["context_generation"]),
+                state=state,
+                context_generation=generation,
                 current_usage=(
                     json.loads(row["current_usage_json"])
-                    if row["current_usage_json"]
+                    if row and row["current_usage_json"]
                     else None
                 ),
             )
+
+    def context_generation(
+        self,
+        *,
+        session_id: str,
+        user_id: str,
+        channel: str,
+    ) -> int:
+        """Return the current context generation without decoding state."""
+        with self._read_connection() as connection:
+            session = self._session_row(session_id, connection)
+            if session is None:
+                return 0
+            self._assert_identity(
+                session,
+                user_id=user_id,
+                channel=channel,
+                storage_id=self._storage_id,
+            )
+            row = connection.execute(
+                "SELECT context_generation FROM session_runtime "
+                "WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def append_external_turn(
+        self,
+        *,
+        session_id: str,
+        user_id: str,
+        channel: str,
+        context_generation: int,
+        turn_id: str,
+        user_text: str,
+        assistant_text: str,
+    ) -> bool:
+        """Idempotently record one finished host-side exchange.
+
+        The exchange becomes a completed transcript turn and an
+        ``external.turn`` event in one transaction. The runtime snapshot is
+        left alone; readers merge the event until a writer stores it.
+        Returns False when the same turn was already recorded and raises
+        ValueError for a stale generation or conflicting content.
+        """
+        payload = external_payload(
+            context_generation=context_generation,
+            turn_id=turn_id,
+            user_text=user_text,
+            assistant_text=assistant_text,
+        )
+        idempotency_key = f"external:turn:{turn_id}"
+        display_turn_id = external_transcript_turn_id(turn_id)
+        with self._transaction():
+            self._conn.execute(
+                "INSERT INTO transcript_sessions("
+                "session_id, storage_id, user_id, channel) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(session_id) DO NOTHING",
+                (session_id, self._storage_id, user_id, channel),
+            )
+            session = self._session_row(session_id)
+            if session is None:
+                raise RuntimeError("failed to create transcript session")
+            self._assert_identity(
+                session,
+                user_id=user_id,
+                channel=channel,
+                storage_id=self._storage_id,
+            )
+            existing = self._conn.execute(
+                "SELECT event_type, payload_json FROM event_log "
+                "WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["event_type"] == EXTERNAL_TURN_EVENT
+                    and json.loads(existing["payload_json"]) == payload
+                ):
+                    return False
+                raise ValueError("external turn content conflict")
+            runtime = self._conn.execute(
+                "SELECT context_generation FROM session_runtime "
+                "WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            current = int(runtime[0]) if runtime else 0
+            if current != context_generation:
+                raise ValueError("external turn context generation is stale")
+            if (
+                self._conn.execute(
+                    "SELECT 1 FROM transcript_turns "
+                    "WHERE session_id = ? AND turn_id = ?",
+                    (session_id, display_turn_id),
+                ).fetchone()
+                is not None
+            ):
+                raise ValueError("external turn content conflict")
+            timestamp = _utc_now()
+            self.start_turn(
+                session_id=session_id,
+                user_id=user_id,
+                channel=channel,
+                turn_id=display_turn_id,
+                created_at=timestamp,
+            )
+            roles = [
+                role
+                for role in ("user", "assistant")
+                if payload[f"{role}_text"]
+            ]
+            for ordinal, (role, message_id) in enumerate(
+                zip(roles, external_message_ids(turn_id, payload)),
+            ):
+                self.upsert_message(
+                    session_id=session_id,
+                    turn_id=display_turn_id,
+                    message=Message(
+                        id=message_id,
+                        role=role,
+                        content=[TextContent(text=payload[f"{role}_text"])],
+                    ).completed(),
+                    ordinal=ordinal,
+                    created_at=timestamp,
+                    finished_at=timestamp,
+                )
+            self.finish_turn(
+                session_id=session_id,
+                turn_id=display_turn_id,
+                status="completed",
+                finished_at=timestamp,
+            )
+            self._append_fact(
+                event_type=EXTERNAL_TURN_EVENT,
+                payload=payload,
+                idempotency_key=idempotency_key,
+                recorded_at=timestamp,
+                turn_id=display_turn_id,
+            )
+        return True
 
     def read_current_usage(
         self,
@@ -789,7 +950,6 @@ class TranscriptStore(SteerStoreMixin):
         legacy_import: bool = False,
     ) -> tuple[int, bool]:
         """Persist one runtime snapshot and optionally start a new context."""
-        state_json = _canonical_json(state)
         timestamp = _utc_now()
         with self._transaction():
             self._conn.execute(
@@ -846,8 +1006,26 @@ class TranscriptStore(SteerStoreMixin):
                 return int(existing["context_generation"]), False
 
             generation = int(existing["context_generation"]) if existing else 0
+            agent = state.get("agent")
+            if isinstance(agent, dict) and "_context_generation" in agent:
+                if agent["_context_generation"] != generation:
+                    raise ValueError("session context generation changed")
+                # This is a read guard, never persist it in the next snapshot.
+                agent = dict(agent)
+                agent.pop("_context_generation")
+                state = {**state, "agent": agent}
             if context_generation is not None:
                 generation = context_generation
+            previous_state = (
+                json.loads(existing["state_json"]) if existing else {}
+            )
+            state = settle_external_merge(
+                self._conn,
+                state=state,
+                generation=generation + (1 if reset_context else 0),
+                previous_state=previous_state,
+            )
+            state_json = _canonical_json(state)
             usage_json = existing["current_usage_json"] if existing else None
             if current_usage is not None or exact_current_usage:
                 usage_json = (
@@ -902,9 +1080,7 @@ class TranscriptStore(SteerStoreMixin):
                 session_id=session_id,
                 turn_id=turn_id,
                 state=state,
-                previous_state=(
-                    json.loads(existing["state_json"]) if existing else {}
-                ),
+                previous_state=previous_state,
                 generation=generation,
                 usage_json=usage_json,
                 created_at=timestamp,

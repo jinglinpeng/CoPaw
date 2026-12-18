@@ -116,8 +116,7 @@ class SessionSaveHook(LifecycleHook):
                     archived_messages=archived_cron_messages(ctx),
                 )
             restore_cron_context(ctx)
-            proxy = StateProxy()
-            proxy.data = ctx.agent.state_dict()
+            proxy = StateProxy.capture(ctx)
             stamp_console_turn(proxy.data, request, "completed")
             proxy.data["mode_state"] = ctx.mode_state
             save = session.save_session_state

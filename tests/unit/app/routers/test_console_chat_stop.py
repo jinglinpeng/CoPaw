@@ -19,6 +19,9 @@ from qwenpaw.tool_calls import CancelReason
 def fixture_stop_workspace(workspace_mock):
     workspace_mock.agent_id = "agent-a"
     workspace_mock.task_tracker = MagicMock()
+    workspace_mock.task_tracker.snapshot_active_tasks = AsyncMock(
+        return_value={"chat-uuid": "producer", "unknown-chat": "producer"},
+    )
     workspace_mock.task_tracker.request_stop = AsyncMock(return_value=True)
     workspace_mock.chat_manager = MagicMock()
     return workspace_mock
@@ -85,6 +88,7 @@ async def test_stop_uuid_cancels_tools_before_chat_run(
     stop_workspace.task_tracker.request_stop.assert_awaited_once_with(
         "chat-uuid",
         reason="user",
+        expected_task="producer",
     )
 
 
@@ -119,6 +123,7 @@ async def test_internal_timeout_stop_preserves_reason(
     stop_workspace.task_tracker.request_stop.assert_awaited_once_with(
         "chat-uuid",
         reason="timeout",
+        expected_task="producer",
     )
 
 
@@ -161,6 +166,7 @@ async def test_stop_runtime_session_resolves_uuid_and_reports_tool_stop(
     stop_workspace.task_tracker.request_stop.assert_awaited_once_with(
         "chat-uuid",
         reason="user",
+        expected_task="producer",
     )
 
 
@@ -191,6 +197,7 @@ async def test_stop_keeps_backward_compatibility_without_app_services(
     stop_workspace.task_tracker.request_stop.assert_awaited_once_with(
         "unknown-chat",
         reason="user",
+        expected_task="producer",
     )
 
 

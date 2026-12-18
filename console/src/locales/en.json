@@ -6782,5 +6782,67 @@
   "authorBadges": {
     "official": "Platform Official",
     "resourceMaintainer": "Resource Maintainer"
+  },
+  "realtimeVoice": {
+    "entry": "Voice chat",
+    "entryActive": "Voice chat (on)",
+    "createFailed": "Could not create a chat. Please try again.",
+    "notConfigured": "Realtime voice is not configured yet. Set up the DashScope voice service first.",
+    "consentTitle": "Start voice chat?",
+    "consentBody": "Your microphone audio and the necessary text from this chat (summary, recent messages and work list) are sent to Alibaba Cloud DashScope for realtime speech recognition and replies. Raw recordings are not saved.",
+    "consentOk": "Start",
+    "dataNotice": "Audio and necessary chat text go to DashScope",
+    "title": "Voice chat",
+    "phase": {
+      "connecting": "Connecting…",
+      "live": "Listening",
+      "disconnected": "Disconnected"
+    },
+    "userSpeaking": "You are speaking",
+    "assistantSpeaking": "Speaking",
+    "mute": "Mute microphone",
+    "unmute": "Unmute microphone",
+    "muted": "Microphone muted",
+    "stopSpeaking": "Stop speaking",
+    "hangup": "Hang up",
+    "reconnect": "Reconnect",
+    "close": "Close",
+    "failure": {
+      "microphone": "Cannot use the microphone. Check browser permission and devices.",
+      "session": "Could not start the voice session.",
+      "timeout": "The voice service did not respond in time.",
+      "closed": "The voice connection was closed. Playback stopped; pending confirmations were discarded and will not be resent."
+    },
+    "you": "You",
+    "assistant": "Assistant",
+    "interrupted": "interrupted",
+    "proposal": {
+      "title": "Confirm this request",
+      "heard": "Heard",
+      "scope": "Scope: this chat only",
+      "confirm": "Confirm",
+      "dismiss": "Don't do it",
+      "submitted": "Submitted. Waiting for the host…",
+      "frozen": "You are speaking; confirmation is paused.",
+      "expired": "A new voice input made the previous confirmation invalid.",
+      "start": "Start new work",
+      "amend": "Change work #{{target}}",
+      "cancel": "Cancel work #{{target}}",
+      "unknownTarget": "(target not in the list)"
+    },
+    "works": "Work",
+    "noWorks": "No work yet",
+    "cancelWork": "Cancel…",
+    "cancelWorkHint": "Asks for a cancellation you confirm next",
+    "status": {
+      "accepted": "Accepted",
+      "running": "Running",
+      "waiting": "Waiting",
+      "completed": "Completed",
+      "failed": "Failed",
+      "cancel_requested": "Cancelling",
+      "cancelled": "Cancelled",
+      "unknown": "Unknown"
+    }
   }
 }

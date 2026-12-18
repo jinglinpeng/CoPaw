@@ -1,0 +1,23 @@
+{
+  "id": "voice-chat",
+  "name": "Voice Chat",
+  "version": "0.1.0",
+  "description": "Talk in the current Console chat through DashScope realtime audio.",
+  "description_i18n": {
+    "zh-CN": "通过 DashScope 实时语音在当前 Console 聊天中对话。",
+    "en-US": "Talk in the current Console chat through DashScope realtime audio."
+  },
+  "type": "general",
+  "entry": {
+    "backend": "plugin.py"
+  },
+  "sdk": {
+    "version": "1.2.0",
+    "capabilities": ["extensions"]
+  },
+  "author": "QwenPaw",
+  "license": "Apache-2.0",
+  "extensions": [
+    {"point": "qwenpaw.voice", "id": "dashscope"}
+  ]
+}

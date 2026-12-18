@@ -378,7 +378,14 @@ async def test_request_stop_cancels_live_run():
 
     assert await tracker.get_status("run-cancel") == "running"
 
-    stopped = await tracker.request_stop("run-cancel", reason="timeout")
+    assert not await tracker.request_stop(
+        "run-cancel", expected_task=asyncio.current_task(),
+    )
+    assert not cancel_reasons
+    active = await tracker.snapshot_active_tasks()
+    stopped = await tracker.request_stop(
+        "run-cancel", reason="timeout", expected_task=active["run-cancel"],
+    )
     assert stopped is True
     assert cancel_reasons == [("timeout",)]
 

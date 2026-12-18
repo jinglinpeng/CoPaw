@@ -1273,6 +1273,7 @@ async def test_cancel_running_for_session_is_scoped_and_skips_offloaded():
         *,
         agent_id: str = "agent-1",
         root_agent_id: str = "",
+        stop_session_id: str = "",
     ) -> asyncio.Task[list[Any]]:
         task = asyncio.create_task(
             _collect(
@@ -1283,6 +1284,7 @@ async def test_cancel_running_for_session_is_scoped_and_skips_offloaded():
                     agent_id=agent_id,
                     root_session_id=root_session_id,
                     root_agent_id=root_agent_id,
+                    stop_session_id=stop_session_id,
                 ),
             ),
         )
@@ -1298,6 +1300,20 @@ async def test_cancel_running_for_session_is_scoped_and_skips_offloaded():
         agent_id="child-agent",
         root_agent_id="agent-1",
     )
+    with coordinator.observe_scope("independent") as observed:
+        independent = await start(
+            "call-independent",
+            "independent",
+            "session-a",
+            stop_session_id="independent",
+        )
+        nested = await start(
+            "call-nested",
+            "grandchild",
+            "session-a",
+            stop_session_id="independent",
+        )
+    assert len(observed) == 2
     other = await start("call-other", "session-b", "session-b")
     same_session = await start(
         "call-same-session",
@@ -1323,6 +1339,16 @@ async def test_cancel_running_for_session_is_scoped_and_skips_offloaded():
     assert count == 2
     await asyncio.wait_for(asyncio.gather(direct, child), timeout=2)
 
+    assert all(not entry.force_cancelled for entry in observed)
+    assert (
+        await coordinator.cancel_running_for_session(
+            "independent",
+            agent_id="agent-1",
+        )
+        == 2
+    )
+    await asyncio.wait_for(asyncio.gather(independent, nested), timeout=2)
+    assert all(entry.force_cancelled for entry in observed)
     direct_entry = coordinator.get("call-direct")
     child_entry = coordinator.get("call-child")
     other_entry = coordinator.get("call-other")

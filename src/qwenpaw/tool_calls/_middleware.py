@@ -156,6 +156,7 @@ class ToolCoordinatorMiddleware(MiddlewareBase):
                 session_id=session_id,
                 agent_id=agent_id,
                 root_session_id=root_session_id,
+                stop_session_id=request_context.get("stop_session_id", ""),
                 root_agent_id=root_agent_id,
                 background_result_processor=self._background_result_processor,
                 allow_offload=not current_script_tool_call.get(),

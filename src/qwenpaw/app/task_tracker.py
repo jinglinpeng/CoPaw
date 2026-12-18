@@ -651,11 +651,16 @@ class TaskTracker:
         run_key: str,
         *,
         reason: str = "user",
+        expected_task: asyncio.Future | None = None,
     ) -> bool:
         """Cancel the run. Returns ``True`` if it was running."""
         logger.debug("[STOP] request_stop called for run_key=%s", run_key)
         async with self._lock:
             state = self._runs.get(run_key)
+            if expected_task is not None and (
+                state is None or state.task is not expected_task
+            ):
+                return False
             logger.debug(
                 "[STOP] run_key=%s state=%s done=%s",
                 run_key,

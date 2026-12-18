@@ -8,6 +8,7 @@ import json
 import logging
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Awaitable, Callable
 
@@ -83,6 +84,7 @@ class ToolCoordinator:
         ] = OrderedDict()
         self._pending_hints: dict[str, list[Any]] = {}
         self._hints_lock = asyncio.Lock()
+        self._observed: dict[str, list[ToolCallEntry]] = {}
         self._completion_handlers: list[CompletionHandler] = []
         self._offloaded_handlers: list[OffloadedHandler] = []
 
@@ -113,6 +115,7 @@ class ToolCoordinator:
         deadline_override: float | None = None,
         background_result_processor: BackgroundResultProcessor | None = None,
         allow_offload: bool = True,
+        stop_session_id: str = "",
     ) -> AsyncGenerator[Any, None]:
         entry = self._create_entry(
             tool_call,
@@ -123,6 +126,10 @@ class ToolCoordinator:
             root_agent_id,
         )
         ctx = entry.ctx
+        ctx.stop_session_id = stop_session_id
+        observed = self._observed.get(stop_session_id)
+        if observed is not None:
+            observed.append(entry)
         if not allow_offload and ctx.offload_deadline is not None:
             # A script awaits the real result, not a background placeholder.
             ctx.kill_deadline = (
@@ -349,6 +356,16 @@ class ToolCoordinator:
             return entry
         return self._get_completed(tool_call_id)
 
+    @contextmanager
+    def observe_scope(self, stop_session_id: str):
+        """Retain tool outcomes only for the lifetime of an observed run."""
+        entries = []
+        self._observed[stop_session_id] = entries
+        try:
+            yield entries
+        finally:
+            self._observed.pop(stop_session_id, None)
+
     def list_entries(
         self,
         session_id: str | None = None,
@@ -493,7 +510,12 @@ class ToolCoordinator:
             and (session_id, agent_id)
             in (
                 (entry.ctx.session_id, entry.ctx.agent_id),
-                (entry.ctx.root_session_id, entry.ctx.root_agent_id),
+                # Independent work shares the approval root, but stopping
+                # its parent must not cancel its foreground tools.
+                (
+                    entry.ctx.stop_session_id or entry.ctx.root_session_id,
+                    entry.ctx.root_agent_id,
+                ),
             )
         ]
         cancelled = 0

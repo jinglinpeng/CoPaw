@@ -68,6 +68,8 @@ class _BackgroundTask:
     finished_at: Optional[float] = None
     result: Optional[Dict[str, Any]] = None
     asyncio_task: Optional[asyncio.Task] = None
+    chat_id: str = ""
+    producer: asyncio.Future | None = None
 
 
 _bg_tasks: Dict[str, _BackgroundTask] = {}
@@ -665,6 +667,8 @@ async def post_console_chat_stop(
         if chat is not None:
             runtime_session_id = chat.session_id
 
+    active = await workspace.task_tracker.snapshot_active_tasks()
+    expected = active.get(resolved_chat_id)
     tool_cancelled = 0
     app_services = getattr(request.app.state, "app_services", None)
     coordinator = getattr(app_services, "tool_coordinator", None)
@@ -686,9 +690,13 @@ async def post_console_chat_stop(
     logger.debug(
         "[STOP API] Got workspace, calling task_tracker.request_stop...",
     )
-    run_stopped = await workspace.task_tracker.request_stop(
-        resolved_chat_id,
-        reason=cancel_reason.value,
+    run_stopped = (
+        expected is not None
+        and await workspace.task_tracker.request_stop(
+            resolved_chat_id,
+            reason=cancel_reason.value,
+            expected_task=expected,
+        )
     )
     stopped = run_stopped or tool_cancelled > 0
 
@@ -1154,6 +1162,15 @@ async def post_console_chat_task(
     ``GET /console/chat/task/{task_id}``.
     """
     workspace = await get_agent_for_request(request)
+    bg, effective_timeout = await submit_console_task(workspace, request_data)
+    task_id = f"task-{uuid.uuid4().hex[:12]}"
+    async with _bg_lock:
+        _bg_tasks[task_id] = bg
+    return {"task_id": task_id, "timeout": effective_timeout}
+
+
+async def submit_console_task(workspace, request_data: dict):
+    """Start one run and give its caller ownership of the result handle."""
     console_channel = await workspace.channel_manager.get_channel("console")
     if console_channel is None:
         raise HTTPException(
@@ -1169,7 +1186,6 @@ async def post_console_chat_task(
     except (ValueError, OverflowError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    task_id = f"task-{uuid.uuid4().hex[:12]}"
     native_payload = _extract_session_and_payload(request_data)
     session_id = console_channel.resolve_session_id(
         sender_id=native_payload["sender_id"],
@@ -1249,6 +1265,9 @@ async def post_console_chat_task(
             ),
         )
 
+    bg.chat_id = chat.id
+    bg.producer = getattr(queue, "run_task", None)
+
     # pylint: disable-next=too-many-branches
     async def _run() -> None:
         last_response: Optional[Dict[str, Any]] = None
@@ -1308,8 +1327,8 @@ async def post_console_chat_task(
                     }
                     return
         except asyncio.CancelledError:
-            if is_new_run:
-                await tracker.request_stop(chat.id)
+            if bg.producer is not None:
+                await tracker.request_stop(chat.id, expected_task=bg.producer)
             cancel_error = _background_task_cancel_error(
                 timed_out=timed_out,
                 timeout_seconds=effective_timeout,
@@ -1383,10 +1402,7 @@ async def post_console_chat_task(
 
     atask.add_done_callback(_stop_timeout_guard)
 
-    async with _bg_lock:
-        _bg_tasks[task_id] = bg
-
-    return {"task_id": task_id, "timeout": effective_timeout}
+    return bg, effective_timeout
 
 
 @router.get(

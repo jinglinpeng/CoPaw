@@ -819,6 +819,64 @@ class TranscriptCatalog:
                 channel=channel,
             )
 
+    def context_generation(
+        self,
+        *,
+        session_id: str,
+        user_id: str,
+        channel: str,
+    ) -> int:
+        """Return the current context generation; 0 before any state."""
+        with self._lease(
+            session_id=session_id,
+            user_id=user_id,
+            channel=channel,
+            create=False,
+        ) as handle:
+            if handle is None:
+                return 0
+            return handle.store.context_generation(
+                session_id=session_id,
+                user_id=user_id,
+                channel=channel,
+            )
+
+    def append_external_turn(
+        self,
+        *,
+        session_id: str,
+        user_id: str,
+        channel: str,
+        context_generation: int,
+        turn_id: str,
+        user_text: str,
+        assistant_text: str,
+    ) -> bool:
+        """Record one finished host-side exchange in the chat's database.
+
+        True means it was written, False that the same turn already exists.
+        A stale generation or different content for the turn raises
+        ValueError. Safe while a chat run is in progress.
+        """
+        with self._lease(
+            session_id=session_id,
+            user_id=user_id,
+            channel=channel,
+            create=True,
+            initialize_identity=True,
+        ) as handle:
+            if handle is None:
+                raise RuntimeError("conversation is unavailable")
+            return handle.store.append_external_turn(
+                session_id=session_id,
+                user_id=user_id,
+                channel=channel,
+                context_generation=context_generation,
+                turn_id=turn_id,
+                user_text=user_text,
+                assistant_text=assistant_text,
+            )
+
     def read_current_usage(
         self,
         *,

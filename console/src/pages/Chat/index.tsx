@@ -138,6 +138,8 @@ import { wrapReplayFastForward } from "./replayFastForward";
 import { clearTurnStopped, markTurnStopped } from "./stoppedTurns";
 import { useTurnUsageStore } from "./turnUsageStore";
 import ChatHeaderTitle from "./components/ChatHeaderTitle";
+import RealtimeVoiceControl from "../../features/realtime-voice/RealtimeVoiceControl";
+import type { MicCapture } from "../../features/realtime-voice/audio";
 import {
   buildFallbackSystemMessage,
   buildMediaOmittedSystemMessage,
@@ -1274,6 +1276,14 @@ export default function ChatPage() {
     reason: terminalDisabledReason,
     confirmed: terminalCapabilityConfirmed,
   } = useTerminalEnabled();
+  const pendingVoiceChat = useRef<{ id: string; mic: MicCapture } | null>(null);
+  useEffect(
+    () => () => {
+      pendingVoiceChat.current?.mic.close();
+      pendingVoiceChat.current = null;
+    },
+    [selectedAgent],
+  );
   const backendChatId = resolveBackendChatId(chatId);
   const decisionScope = `${selectedAgent}:${queueSessionId}:${
     backendChatId ?? ""
@@ -2094,6 +2104,27 @@ export default function ChatPage() {
     scheduleNextSend,
     queueKey,
   ]);
+  // Realtime voice wrote to this Chat. Refresh now only when no text turn is
+  // live; a live turn defers to the handoff refresh above when it ends.
+  const handleVoiceHistoryChanged = useCallback(() => {
+    if (queueSessionId === "new") return;
+    if (chatLoadingRef.current) {
+      pendingHandoffRefreshRef.current = queueKey;
+      return;
+    }
+    void withSendLock(queueKey, async () => {
+      const session = await sessionApi.refreshSession(queueSessionId);
+      if (
+        !session ||
+        session.generating ||
+        chatLoadingRef.current ||
+        queueSessionIdRef.current !== queueSessionId ||
+        !isChatActiveRef.current
+      )
+        return;
+      applyRefreshedHistory(queueSessionId, session);
+    }).catch(() => undefined);
+  }, [applyRefreshedHistory, queueKey, queueSessionId]);
   useEffect(() => {
     const scheduleReadyQueue = () => {
       if (
@@ -5513,6 +5544,26 @@ export default function ChatPage() {
             <ChatHeaderTitle
               actions={
                 <>
+                  {usesQwenPawBackend && !isSessionTransition && (
+                    <RealtimeVoiceControl
+                      agentId={selectedAgent}
+                      chatId={backendChatId}
+                      onHistoryChanged={handleVoiceHistoryChanged}
+                      pendingChat={pendingVoiceChat}
+                      prepareChat={async (mic) => {
+                        const created = await sessionApi.createSession({
+                          name: t("realtimeVoice.entry"),
+                        });
+                        if (Array.isArray(created) || !isChatActiveRef.current)
+                          throw new DOMException("Chat changed", "AbortError");
+                        const id = created.session.id;
+                        if (isLocalTimestampId(id))
+                          throw new Error("Unresolved Chat");
+                        pendingVoiceChat.current = { id, mic };
+                        sessionApi.activateCreatedSession(id);
+                      }}
+                    />
+                  )}
                   <ChatActionGroup
                     onToggleTerminal={toggleTerminal}
                     terminalEnabled={terminalEnabled}
@@ -6220,6 +6271,7 @@ export default function ChatPage() {
     terminalEnabled,
     terminalDisabledReason,
     toggleTerminal,
+    handleVoiceHistoryChanged,
     isOwner,
     bgTaskCount,
     bgBackendSessionId,

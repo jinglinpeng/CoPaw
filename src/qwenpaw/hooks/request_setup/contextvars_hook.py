@@ -94,6 +94,7 @@ class ContextVarsSetupHook(LifecycleHook):
                 key: request_context.get(key)
                 for key in (
                     "root_session_id",
+                    "stop_session_id",
                     "user_id",
                     "channel",
                     "channel_meta",

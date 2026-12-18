@@ -6797,5 +6797,67 @@
   "authorBadges": {
     "official": "平台官方",
     "resourceMaintainer": "资源维护者"
+  },
+  "realtimeVoice": {
+    "entry": "语音聊天",
+    "entryActive": "语音聊天（进行中）",
+    "createFailed": "创建聊天失败，请重试。",
+    "notConfigured": "实时语音尚未配置，请先配置 DashScope 语音服务。",
+    "consentTitle": "开始语音聊天？",
+    "consentBody": "麦克风音频以及本聊天的必要文字（摘要、最近消息和工作清单）将发送到阿里云 DashScope，用于实时语音识别和回复。默认不保存原始录音。",
+    "consentOk": "开始",
+    "dataNotice": "音频及必要聊天文字将发送至 DashScope",
+    "title": "语音聊天",
+    "phase": {
+      "connecting": "正在连接…",
+      "live": "正在聆听",
+      "disconnected": "已断开"
+    },
+    "userSpeaking": "你正在说话",
+    "assistantSpeaking": "正在播报",
+    "mute": "关闭麦克风",
+    "unmute": "打开麦克风",
+    "muted": "麦克风已关闭",
+    "stopSpeaking": "停止播报",
+    "hangup": "挂断",
+    "reconnect": "重新连接",
+    "close": "关闭",
+    "failure": {
+      "microphone": "无法使用麦克风，请检查浏览器权限和设备。",
+      "session": "无法开始语音会话。",
+      "timeout": "语音服务未及时响应。",
+      "closed": "语音连接已关闭。播报已停止，未完成的确认已作废，不会重新发送。"
+    },
+    "you": "你",
+    "assistant": "助手",
+    "interrupted": "已打断",
+    "proposal": {
+      "title": "确认这条指令",
+      "heard": "识别内容",
+      "scope": "范围：仅当前聊天",
+      "confirm": "确认",
+      "dismiss": "不执行",
+      "submitted": "已提交，等待宿主处理…",
+      "frozen": "你正在说话，确认已暂停。",
+      "expired": "有新的语音输入，之前的确认已失效。",
+      "start": "新建工作",
+      "amend": "修改工作 #{{target}}",
+      "cancel": "取消工作 #{{target}}",
+      "unknownTarget": "（目标不在清单中）"
+    },
+    "works": "工作",
+    "noWorks": "暂无工作",
+    "cancelWork": "取消…",
+    "cancelWorkHint": "请求取消，随后需要你确认",
+    "status": {
+      "accepted": "已接收",
+      "running": "运行中",
+      "waiting": "等待中",
+      "completed": "已完成",
+      "failed": "失败",
+      "cancel_requested": "正在取消",
+      "cancelled": "已取消",
+      "unknown": "未知"
+    }
   }
 }

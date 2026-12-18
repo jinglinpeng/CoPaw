@@ -381,8 +381,7 @@ class Runtime:
             from ._state_utils import StateProxy
 
             restore_cron_context(ctx)
-            proxy = StateProxy()
-            proxy.data = agent.state_dict()
+            proxy = StateProxy.capture(ctx)
             request = ctx.request
             from .console_turn_state import REGENERATE_FROM, stamp_console_turn
 
