@@ -1,4 +1,4 @@
-name: "Desktop experiment • time checkpoint overlap, late HTTP client and full GC"
+name: "Desktop experiment • measure checkpoint overlap, late HTTP client and full GC"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']

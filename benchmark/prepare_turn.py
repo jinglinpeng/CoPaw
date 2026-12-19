@@ -111,7 +111,8 @@ market=sub(market,'    _qp_trace.send_points()', '''    _qp_trace.send_points()
         import gc,sys,time
         from qwenpaw.app.channels.ingress import ChannelIngressService
         _qp_trace.mark('lateState:'+':'.join(map(str,gc.get_threshold()))+':'+str(int('aiohttp' in sys.modules)))
-        service=ChannelIngressService(None,host_port=None)
+        from types import SimpleNamespace
+        service=ChannelIngressService(SimpleNamespace(),host_port=None)
         begin=time.perf_counter_ns()
         session=service._session()
         _qp_trace.mark('firstUse:'+str((time.perf_counter_ns()-begin)//1000))

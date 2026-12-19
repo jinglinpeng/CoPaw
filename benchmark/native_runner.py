@@ -369,7 +369,7 @@ def tail():
     for p in (NATIVE,EVENTS,ROOT/'driver.log', RUNTIME.with_name('launcher.log'), WORK/'desktop.log'):
         lines=read_lines(p)
         print(p.name,'lines',len(lines))
-        for line in lines[-10:]:
+        for line in lines[-20:]:
             if not re.search('token|secret|password|api_key|authorization|bearer|cookie|key=',line,re.I):
                 print(line[:285])
 
@@ -380,6 +380,7 @@ def trace_data(start, label):
         for line in read_lines(p):
             if '\t' not in line: continue
             n,k = line.split('\t',1)
+            if k in ('postConsole','workspace') and k in marks:continue
             marks[k] = int(n)-start
         if 'main' in marks or 'publish' in marks:
             spans=marks
@@ -621,7 +622,10 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                     t['routeCheck']=0
                     t.setdefault('probeEnd',ms()-start)
                 t['beforeClient']=ms()-start
-                api.api_request('GET','/api/market/providers',headers={'x-qp-timing':'session'},timeout=35)
+                try:
+                    api.api_request('GET','/api/market/providers',headers={'x-qp-timing':'session'},timeout=35)
+                except Exception as exc:
+                    print("CLIENT_ERROR",type(exc).__name__,flush=True);time.sleep(.3);tail()
                 t['afterProbes']=ms()-start
             if label.startswith("race-"):
                 t["race"]=[f.result(timeout=80) for f in probes]
