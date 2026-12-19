@@ -120,6 +120,208 @@ market=sub(market,'    _qp_trace.send_points()', '''    _qp_trace.send_points()
         await service.aclose()
         assert session.closed''')
 modules['qwenpaw.app.routers.market']=script(market,path)
+# Insert measurements and experiments into the temporary backend only.
+from textwrap import indent
+trace += r'''
+_stage_sets={}
+def membership(tag):
+    if trial:
+        point('nmod:'+tag+':'+str(len(_sys.modules)))
+        if os.environ.get("QP_MAP")=="1":
+            _stage_sets.setdefault(tag,tuple(_sys.modules))
+def save_map():
+    if _stage_sets:
+        import json
+        with open(os.path.join(_root,"modules-%d.json"%os.getpid()),"w",encoding='utf-8') as f:
+            json.dump(_stage_sets,f)
+'''
+trace=sub(trace,'    if not trial:return\n    point("counts:"','    if not trial:return\n    membership(name)\n    point("counts:"')
+trace+=r'''
+def observe_workers():
+    import asyncio,contextvars
+    global _request_part
+    _request_part=contextvars.ContextVar("measure_request",default="other")
+    orig=asyncio.to_thread
+    async def wrapped(func, /, *args, **kw):
+        if "req:getChat" not in _samples or "req:startLease" in _samples:
+            return await orig(func,*args,**kw)
+        ns=time.perf_counter_ns
+        label=getattr(func,'__qualname__',type(func).__name__).replace(':','_')
+        origin=_request_part.get()
+        clock=time.time_ns()//1000000
+        started=ns()
+        def invoke():
+            nonlocal taken,done,work
+            taken=ns()
+            c=time.thread_time_ns()
+            try:return func(*args,**kw)
+            finally:
+                work=time.thread_time_ns()-c
+                done=ns()
+        taken=done=work=0
+        try:return await orig(invoke)
+        finally:
+            end=ns()
+            if done:
+                _samples[f"work:{origin}:{label}:{(taken-started)//1000}:{(done-taken)//1000}:{(end-done)//1000}:{work//1000}:{started}"]=clock
+    asyncio.to_thread=wrapped
+'''
+trace=sub(trace,'        sizes("publish")','        sizes("publish")\n        if trial:observe_workers()')
+trace=sub(trace,'        _samples[key] = time.time_ns() // 1000000','''        _samples[key] = time.time_ns() // 1000000
+        if key in ("req:getChat","req:enter","req:state"):
+            _request_part.set(key[4:])''')
+# Do not time any disk logging between these points.
+modules['qwenpaw._qp_trace']=script(trace,'_qp_trace.py')
+def install(path,src):
+    name=path.removesuffix('.py').replace('/','.').removesuffix('.__init__')
+    modules['qwenpaw.'+name]=script(src,path)
+
+# Pinned source. Tags precede the statement they name.
+def timed(path,labels):
+    src=read(path)
+    for label,stmt in labels:
+        n=src.count('\n'+stmt+'\n')
+        if n==0:
+            print("MARK_MISSING",path,label,n,flush=True)
+            continue
+        spaces=stmt[:len(stmt)-len(stmt.lstrip())]
+        src=src.replace('\n'+stmt+'\n','\n'+spaces+'from qwenpaw import _qp_trace as _qstep\n'+spaces+'_qstep.point("req:'+label+'")\n'+stmt+'\n',1)
+    install(path,src)
+timed('app/routers/console.py',[
+ ('getChat','    chat = await workspace.chat_manager.get_or_create_chat('),
+ ('gotChat','    tracker = workspace.task_tracker'),
+ ('rename','            renamed = await workspace.chat_manager.patch_chat_if_name_matches('),
+ ('pending','        chat = await _persist_pending_project_dirs('),
+ ('attach','            queue, is_new_run = await tracker.attach_or_start('),
+ ('attached','        if not is_new_run:'),
+ ('title','        if first_text and chat.name == name:'),
+])
+timed('app/workspace/workspace.py',[
+ ('enter','        wait_ready = getattr(self._manager, "wait_workspace_ready", None)'),
+ ('norm','        request = Runtime.normalize_request(request)'),
+ ('guard','        async with self.task_tracker.session_execution('),
+ ('checked','            stream = self._stream_query(request)'),
+ ('config','        config = await load_agent_config_async(self.agent_id)'),
+ ('configured','        backend = config.backend'),
+ ('legacy','        legacy_messages = []'),
+ ('migrated','                has_transcript = await asyncio.to_thread('),
+ ('checkedStore','                if not has_transcript:'),
+ ('state','                    state = await self.session.get_session_state_dict('),
+ ('convert','                    legacy_messages = await asyncio.to_thread('),
+ ('recorder','        recorder = TranscriptRecorder('),
+ ('startLease','                lease = transcript_store.recording_lease('),
+])
+timed("app/chats/manager.py",[
+ ('readChat','            existing = await self._repo.get_chat_by_id('),
+ ('renameLocked','            if existing is None or existing.name != expected_name:'),
+ ('upsert','        await self._repo.upsert_chat(merged)'),
+])
+# Delay public backup re-exports while leaving the real restore lock intact.
+path='backup/__init__.py'
+backup=read(path)
+exports={}
+for n in ast.parse(backup).body:
+    if isinstance(n,ast.ImportFrom):
+        for x in n.names: exports[x.asname or x.name]=('.'*n.level+n.module,x.name)
+assert 'BackupManager' in exports
+install(path,'from qwenpaw import _qp_trace as _tm\nif "Z" not in _tm.trial:\n'+indent(backup,'    ')+'\nelse:\n    _exports='+repr(exports)+'''
+    __all__ = list(_exports)
+    def __getattr__(key):
+        from importlib import import_module
+        if key not in _exports: raise AttributeError(key)
+        mod,name=_exports[key]
+        val=getattr(import_module(mod,__name__),name)
+        globals()[key]=val
+        return val
+''')
+path='__init__.py'
+pkg=read(path)
+pkg=sub(pkg,'_qp_trace.mark("envDone")','_qp_trace.mark("envDone")\n_qp_trace.membership("env")')
+modules['qwenpaw']=script(pkg,path)
+
+# Keep real handlers, dependencies, router priority and the scoped copies.
+# Each optional group occupies its original slot. Never defer lifespan routers.
+path='app/routers/__init__.py'
+src=read(path)
+groups=dict(community='/community',community_connection='/community/connection',
+    community_report='/community/report',chatgpt='/providers/chatgpt',fork='/fork',
+    mcp_oauth='/mcp',mcp='/mcp',mcp_plugin='/mcp-plugin',messages='/messages',
+    skills_stream='/skills/ai/optimize/stream',tools='/tools',envs='/envs',
+    token_usage='/token-usage',agent_stats='/agent-stats',files='/files',plugins='/plugins',
+    backup='/backups',git='/workspace/git',access_control='/access-control',
+    mail_access_control='/mail-access-control',pawapps='/pawapps',checkpoints='/workspace/checkpoints')
+helper='''
+_pending_groups={}
+def _slot(key,prefix):
+    router=APIRouter()
+    _pending_groups[key]=(prefix,router)
+    return router
+def load_for(path=None):
+    from importlib import import_module
+    import time
+    for key,(prefix,slot) in tuple(_pending_groups.items()):
+        if path is not None and not (path==prefix or path.startswith(prefix+"/")):
+            continue
+        begin=time.perf_counter_ns()
+        real=import_module("."+key,__name__).router
+        assert not real.on_startup and not real.on_shutdown
+        slot.include_router(real)
+        del _pending_groups[key]
+        _qp_trace.mark("opened:"+key+":"+str((time.perf_counter_ns()-begin)//1000))
+class SelectGroups:
+    def __init__(self,app):
+        self.app=app
+    async def __call__(self,scope,receive,send):
+        if _pending_groups and scope['type'] in ('http','websocket'):
+            path=scope.get('path','')
+            if path.endswith('/openapi.json'):
+                load_for()
+            elif path.startswith('/api/'):
+                relative=path[4:]
+                if relative.startswith('/agents/') and len(relative.split('/',3))==4:
+                    relative='/'+relative.split('/',3)[3]
+                load_for(relative)
+        await self.app(scope,receive,send)
+'''
+src=sub(src,'from fastapi import APIRouter','from fastapi import APIRouter\n'+helper)
+for key,prefix in groups.items():
+    old=f'from .{key} import router as {key}_router'
+    src=sub(src,old,f'if "P" in _qp_trace.trial:\n    {key}_router=_slot({key!r},{prefix!r})\nelse:\n    '+old)
+    group_text=read(f'app/routers/{key}.py')
+    assert 'lifespan=' not in group_text and '.on_event(' not in group_text,key
+install(path,src)
+path='app/routers/agent_scoped.py'
+src=read(path)
+for key in ['mcp','mcp_oauth','mcp_plugin','tools','plugins','checkpoints']:
+    old=f'from .{key} import router as {key}_router'
+    src=sub(src,old,'from . import '+key+'_router')
+install(path,src)
+path='app/_app.py'
+src=read(path)
+src=sub(src,'register_exception_handlers(app)','''register_exception_handlers(app)
+if 'P' in _qp.trial:
+    from .routers import SelectGroups
+    app.add_middleware(SelectGroups)''')
+install(path,src)
+
+# Fingerprint the complete names & API contract after all timed probes.
+market=sub(market,'        assert session.closed','''        assert session.closed
+        _qp_trace.mark('afterMod:'+str(len(sys.modules)))
+        _qp_trace.membership("after")
+        from . import _pending_groups,load_for
+        _qp_trace.mark('remaining:'+str(len(_pending_groups)))
+        if _qp_trace.os.getenv("QP_MAP")=="1":
+            import hashlib,json
+            _qp_trace.save_map()
+            try:
+                load_for()
+                schema=request.app.openapi()
+                data=json.dumps(schema,sort_keys=True,separators=(',',':')).encode()
+                _qp_trace.mark('schemaDigest:'+str(len(schema['paths']))+':'+hashlib.sha256(data).hexdigest())
+            except Exception as exc:
+                _qp_trace.mark('schemaIssue:'+type(exc).__name__)''')
+install('app/routers/market.py',market)
+
 path='tauri/entry.py'
 src=read(path)
 src=sub(src,'from qwenpaw import _qp_trace as probe','''# Use the instrumented copies built from the same source as the package.

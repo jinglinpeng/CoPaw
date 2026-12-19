@@ -1,4 +1,4 @@
-name: "Desktop experiment • replicate full GC timing with existing checkpoints and both submit schedules"
+name: "Desktop experiment • separate router imports, package initialization and conversation preflight"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,11 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50082650180, lane: repeat}
+          - {id: windows, os: windows-latest, source: 50082650180, lane: split}
 
-          - {id: macos, os: macos-26-intel, source: 50082650180, lane: repeat}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: split}
 
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: repeat}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: split}
 
     env:
       PYTHONUTF8: '1'
