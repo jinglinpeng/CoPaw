@@ -68,7 +68,7 @@ JS=JS.replace('  const t = {document:',r'''  // CI-only replay of the packaged p
 JS=JS.replace("  boot();",r"""
   // Isolated GitHub test WebView only, no instrumented code in the app.
   if (!cfg.init) {
-    const arm = cfg.lane;
+    const arm = cfg.lane.endsWith('5') ? 'TQE5' : cfg.lane;
     const clock = (k) => {if (!t[k]) t[k]=Date.now()};
     const later=window.setTimeout.bind(window);
     const base=window.fetch.bind(window);
@@ -879,12 +879,13 @@ def measure(i,v,kind):
         row['cpuShare']=round(100*(row['cpuUser']+row['cpuSys'])/row['cpuInterval'],1)
         details={k:stamp for k,stamp in p.items() if k.startswith(('counts:', 'heap:', 'full:', 'normal:', 'lateState:', 'firstUse:', 'pause:', 'ckReady','ckFailed','ckScheduled','holdingFull','batch:'))}
         print('SPANS',label,json.dumps(details,separators=(',',':')),flush=True)
+        ensure(t.get('correctModel') and t.get('oneTimer') and bool(t.get('usedCheck'))==v.endswith('5') and (not v.endswith('5') or bool(t.get('preBody'))),'model-view')
         ensure(('I' in v)==('ckReady' in p) and 'ckFailed' not in p,'preload-checkpoint')
         ensure(('X' in v or 'V' in v)==('holdingFull' in p),'post-gc')
         ensure(any(k.startswith('lateState:'+initial+':') for k in p),'restored-at-check')
         ensure(any(k.startswith('counts:publish:') for k in p),'snapshot')
         row.update(ckScheduled=p.get('ckScheduled'),ckReady=p.get('ckReady'),beforeClient=t.get('beforeClient'),clientDone=t.get('afterProbes'),
-            lateAio=number('lateState:'),firstUse=number('firstUse:')/1000,ckInit=int('ckBegin' in p))
+            lateAio=number('lateState'),firstUse=number('firstUse')/1000,ckInit=int('ckBegin' in p))
         ensure(row['firstUse']>0,'client')
         if not rows:print('FIELDS',json.dumps(list(row)),flush=True)
         rows.append(row)
@@ -944,24 +945,20 @@ calibrate('before')
 setup()
 run(0,'TQE','cal')
 print('SEED_REPOS',len(list(FIX.rglob("shadow.git"))),flush=True)
-# Four balanced cycles within a runner.
-arms=['TQE','TQEU','TQEI','TQEUI'] if LANE=='io' else ['TQE','TQEV','TQEX','TQEUIX']
+# Install only the repository created by the seeded calibration run.
+for path in HOME.rglob("shadow.git"):
+    dst=FIX/path.parent.relative_to(HOME)
+    if not (dst/'shadow.git').exists():
+        shutil.copytree(path.parent,dst,symlinks=True,dirs_exist_ok=True)
+print('EXISTING_REPOS',len(list(FIX.rglob('shadow.git'))),flush=True)
+assert len(list(FIX.rglob('shadow.git')))==1
+arms=['TQE','TQEX','TQE5','TQEX5']
 for i in range(4):
-    order=[arms[(i+k)%4] for k in (0,1,-1,2)]
-    if LANE=='gc':order.reverse()
-    for v in order:run(i+1,v,"now")
+    for k in (2,-1,1,0):run(i+1,arms[(i+k)%4],"now")
+    for v in (['TQEX5','TQE'] if i%2==0 else ['TQE','TQEX5']):
+        run(i+1,v,'typed')
 calibrate('after')
-if LANE=='io':
-    for g in HOME.rglob("shadow.git"):
-        dst=FIX/g.parent.relative_to(HOME)
-        if not (dst/'shadow.git').exists():
-            shutil.copytree(g.parent,dst,symlinks=True,dirs_exist_ok=True)
-    print('EXISTING_REPOS',len(list(FIX.rglob('shadow.git'))),flush=True)
-    for i in range(4):
-        for v in (['TQE','TQEI'] if i%2==0 else ['TQEI','TQE']):
-            run(i+1,v,'existing')
-else:
-    for v in arms:run(1,v,'inspect')
+assert all(not a['ckInit'] for a in rows if a['kind']!='cal')
 print('FINAL_ISSUES',json.dumps(errors),flush=True)
 model.shutdown()
 model.server_close()

@@ -1,4 +1,4 @@
-name: "Desktop experiment • measure checkpoint overlap, late HTTP client and full GC"
+name: "Desktop experiment • replicate full GC timing with existing checkpoints and both submit schedules"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,12 +15,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50082650180, lane: io}
-          - {id: windows, os: windows-latest, source: 50082650180, lane: gc}
-          - {id: macos, os: macos-26-intel, source: 50082650180, lane: io}
-          - {id: macos, os: macos-26-intel, source: 50082650180, lane: gc}
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: io}
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: gc}
+          - {id: windows, os: windows-latest, source: 50082650180, lane: repeat}
+
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: repeat}
+
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: repeat}
+
     env:
       PYTHONUTF8: '1'
       STUDY: ${{ matrix.lane }}
