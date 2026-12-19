@@ -15,6 +15,7 @@ def key(r):return (r['kind'],r['i'],r['arm'])
 exec(compile(fn,'benchmark/native_runner.py','exec'))
 sources=sorted(Path('original').glob('stage-study-*/cold.jsonl'))
 assert len(sources)==6,len(sources)
+errors=[]
 for path in sources:
     p=path.parent
     OUT=Path('checked')/p.name
@@ -31,7 +32,10 @@ for path in sources:
         with contextlib.redirect_stdout(io.StringIO()):measure(i,v,kind)
         fixed=rows[-1]
         assert fixed.keys()==raw.keys()
-        assert all(fixed[k]==raw[k] for k in fixed if k not in ('lateAio','firstUse'))
+        diff={k:[raw[k],fixed[k]] for k in fixed if k not in ('lateAio','firstUse') and raw[k]!=fixed[k]}
+        if diff:
+            print('DIFFERENCE',p.name,sample['label'],diff)
+            errors.append(sample['label'])
         assert fixed['firstUse']>0 and fixed['lateAio']==int('U' not in v)
         assert fixed['requests']==1 and fixed['correctModel'] and fixed['httpErrors']==0
         assert fixed['ckInit']==int(kind!='existing')
@@ -42,3 +46,4 @@ for path in sources:
         assert len([k for k in spans if k.startswith('lateState:')])==1
         print("AUX",p.name,sample['label'],fixed['firstUse'],fixed['lateAio'])
     print("CHECKED",p.name,len(rows),"all fields independently replayed",len(rows[0])-2,"unchanged")
+assert not errors,errors
