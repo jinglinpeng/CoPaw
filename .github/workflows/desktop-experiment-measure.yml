@@ -1,4 +1,4 @@
-name: "Desktop experiment • separate router imports, package initialization and conversation preflight"
+name: "Desktop experiment • verify API contracts and retain prepared route groups when loading optional APIs"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,11 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50082650180, lane: split}
+          - {id: windows, os: windows-latest, source: 50082650180, lane: flat}
 
-          - {id: macos, os: macos-26-intel, source: 50082650180, lane: split}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: flat}
 
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: split}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: flat}
 
     env:
       PYTHONUTF8: '1'

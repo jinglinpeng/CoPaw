@@ -57,7 +57,7 @@ trace=sub(trace,'        _ticks[i] = t','''        _ticks[i] = t
 trace=sub(trace,'        _gc_us[i] += us','''        _gc_us[i] += us
         if i==2:
             mark("full:"+str(us)+":"+str(info["collected"])+":"+str(t)+":"+str(_ticks["counts"][2])+":"+_ticks["where"])''')
-trace=sub(trace,'        point("cost:" + key','''        if key in ("post","query"):sizes(key)
+trace=sub(trace,'        point("cost:" + key','''        if key in ("post","query","beforeQuery"):sizes(key)
         point("cost:" + key''')
 trace=sub(trace, '    if trial and key not in _samples:', '''    if trial and key not in _samples:''')
 modules={'qwenpaw._qp_trace':script(trace,'_qp_trace.py')}
@@ -171,6 +171,10 @@ trace=sub(trace,'        _samples[key] = time.time_ns() // 1000000','''        _
         if key in ("req:getChat","req:enter","req:state"):
             _request_part.set(key[4:])''')
 # Do not time any disk logging between these points.
+trace=sub(trace,'        if "reportSent" not in _samples:', '''        if "reportSent" in _samples:
+            label=route_names.get(id(getattr(router,"original_router",None)),"unknown")
+            _samples[f"rebuild:{label}:{(time.perf_counter_ns()-ns)//1000}:{ns}"]=at
+        if "reportSent" not in _samples:''')
 modules['qwenpaw._qp_trace']=script(trace,'_qp_trace.py')
 def install(path,src):
     name=path.removesuffix('.py').replace('/','.').removesuffix('.__init__')
@@ -289,6 +293,14 @@ for key,prefix in groups.items():
     src=sub(src,old,f'if "P" in _qp_trace.trial:\n    {key}_router=_slot({key!r},{prefix!r})\nelse:\n    '+old)
     group_text=read(f'app/routers/{key}.py')
     assert 'lifespan=' not in group_text and '.on_event(' not in group_text,key
+# Use the original order for both unscoped layouts. Avoid invalidating
+# the whole /api include tree on the first request to an optional router.
+import re
+src=sub(src,'_qp_trace.route_names.update(', '_bench_order=[]\n_qp_trace.route_names.update(')
+def record(m):
+    return m[1]+'_bench_order.append('+m[2]+')\n'+m[0]
+src=re.sub(r'^( +)router\.include_router\((\w+)\)$',record,src,flags=re.MULTILINE)
+assert src.count('_bench_order.append(')>60
 install(path,src)
 path='app/routers/agent_scoped.py'
 src=read(path)
@@ -298,6 +310,13 @@ for key in ['mcp','mcp_oauth','mcp_plugin','tools','plugins','checkpoints']:
 install(path,src)
 path='app/_app.py'
 src=read(path)
+src=sub(src,'app.include_router(api_router, prefix="/api")','''if 'K' in _qp.trial:
+    from .routers import _bench_order
+    assert len(_bench_order) == len(api_router.routes)
+    for _bench_child in _bench_order:
+        app.include_router(_bench_child,prefix="/api")
+else:
+    app.include_router(api_router,prefix="/api")''')
 src=sub(src,'register_exception_handlers(app)','''register_exception_handlers(app)
 if 'P' in _qp.trial:
     from .routers import SelectGroups
@@ -306,6 +325,9 @@ install(path,src)
 
 # Fingerprint the complete names & API contract after all timed probes.
 market=sub(market,'        assert session.closed','''        assert session.closed
+        for k,v in list(_qp_trace._samples.items()):
+            if k.startswith('rebuild:'):
+                _qp_trace.mark(k+':'+str(v))
         _qp_trace.mark('afterMod:'+str(len(sys.modules)))
         _qp_trace.membership("after")
         from . import _pending_groups,load_for
@@ -317,6 +339,8 @@ market=sub(market,'        assert session.closed','''        assert session.clos
                 load_for()
                 schema=request.app.openapi()
                 data=json.dumps(schema,sort_keys=True,separators=(',',':')).encode()
+                with open(_qp_trace.os.path.join(_qp_trace._root,"contract.json"),"wb") as artifact:
+                    artifact.write(data)
                 _qp_trace.mark('schemaDigest:'+str(len(schema['paths']))+':'+hashlib.sha256(data).hexdigest())
             except Exception as exc:
                 _qp_trace.mark('schemaIssue:'+type(exc).__name__)''')

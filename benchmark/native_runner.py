@@ -602,17 +602,24 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                     extra=api.api_request("GET","/api/envs/catalog",timeout=35)
                     t['firstApiEnd']=ms()-start
                     t['extrasStatus']=extra.status_code if len(extra.json()) else 0
-                    if label.startswith(('cal-', 'skills-', 'profile-', 'trace-')):
+                    if not prime:
                         again=api.api_request("GET","/api/envs/catalog",timeout=35)
                         t['repeatApiEnd']=ms()-start
                         assert again.status_code==200 and len(again.json())==len(extra.json())
                         for path in ("/api/tools","/api/agents/default/tools","/api/backups"):
+                            key=path.rsplit("/",1)[-1] if not path.startswith("/api/agents") else "scopedTools"
+                            t[key+"Start"]=ms()-start
                             assert api.api_request("GET",path,timeout=30).status_code==200
+                            t[key+"End"]=ms()-start
+                            assert api.api_request("GET",path,timeout=30).status_code==200
+                            t[key+"Again"]=ms()-start
                         bad=httpx.post(base()+"/api/market/search",
                             json={"query":"probe","provider_pages":{"qp-cold-invalid":1}},
                             trust_env=False,timeout=25)
                         assert bad.status_code==400 and "qp-cold-invalid" in bad.text
                         wrong=httpx.post(base()+'/api/envs/catalog',trust_env=False,timeout=25)
+                        assert wrong.status_code==405
+                        t['endCommands']=ms()-start
                         print('EXTRA_CHECK',label,again.status_code,bad.status_code,wrong.status_code,flush=True)
                         t['routeCheck']=1
                     t['tailStart']=ms()-start
@@ -694,6 +701,7 @@ def measure(i,v,kind):
     variant=configure(v,kind=='verify')
     ENV['QP_OBJECTS']='0'
     ENV['QP_MAP']='1' if kind=='trace' else '0'
+    (TRACE/'contract.json').unlink(missing_ok=True)
     for f in TRACE.glob('modules-*.json'): f.unlink()
     try:
         t,_=window(label,variant,'pause' if kind=='typed' else 'gate',profile=kind=='trace')
@@ -881,7 +889,7 @@ def measure(i,v,kind):
         row['cpuUser']=round(sliced[-1][1]-sliced[0][1],3)
         row['cpuSys']=round(sliced[-1][2]-sliced[0][2],3)
         row['cpuShare']=round(100*(row['cpuUser']+row['cpuSys'])/row['cpuInterval'],1)
-        details={k:stamp for k,stamp in p.items() if k.startswith(('counts:', 'heap:', 'full:', 'normal:', 'lateState:', 'firstUse:', 'pause:', 'ckReady','ckFailed','ckScheduled','holdingFull','batch:','work:','req:','nmod:','opened:','schemaDigest:','schemaIssue:','remaining:','afterMod:'))}
+        details={k:stamp for k,stamp in p.items() if k.startswith(('counts:', 'heap:', 'full:', 'normal:', 'lateState:', 'firstUse:', 'pause:', 'ckReady','ckFailed','ckScheduled','holdingFull','batch:','work:','req:','nmod:','opened:','schemaDigest:','schemaIssue:','remaining:','afterMod:','rebuild:'))}
         print('SPANS',label,json.dumps(details,separators=(',',':')),flush=True)
         ensure(t.get('correctModel') and t.get('oneTimer') and bool(t.get('usedCheck'))==v.endswith('5') and (not v.endswith('5') or bool(t.get('preBody'))),'model-view')
         ensure(('I' in v)==('ckReady' in p) and 'ckFailed' not in p,'preload-checkpoint')
@@ -896,7 +904,16 @@ def measure(i,v,kind):
         row['slots']=next((int(k.split(':')[1]) for k in p if k.startswith('remaining:')),None)
         row['nAfter']=next((int(k.split(':')[1]) for k in p if k.startswith('afterMod:')),None)
         row['digest']=next((k for k in p if k.startswith(('schemaDigest:','schemaIssue:'))),None)
+        for key in ('tools','scopedTools','backups'):
+            row[key+'At']=t.get(key+'Start')
+            row[key+'First']=diff(key+'End',key+'Start',t)
+            row[key+'Second']=diff(key+'Again',key+'End',t)
+        row['firstEnvAt']=t.get('firstApiStart')
+        row['endCommands']=t.get('endCommands')
         if kind=='trace':
+            contract=TRACE/'contract.json'
+            if contract.is_file():
+                schemas[label]=json.loads(contract.read_text(encoding='utf8'))
             print('CHECK_SCHEMA',label,row['digest'],flush=True)
             maps=list(TRACE.glob('modules-*.json'))
             if len(maps)==1:
@@ -971,28 +988,57 @@ for path in HOME.rglob("shadow.git"):
         shutil.copytree(path.parent,dst,symlinks=True,dirs_exist_ok=True)
 print('EXISTING_REPOS',len(list(FIX.rglob('shadow.git'))),flush=True)
 assert len(list(FIX.rglob('shadow.git')))==1
-arms=['TQEX','TQEX5','TQEXP','TQEXP5']
-designs=[[0,1,3,2],[1,2,0,3],[2,3,1,0],[3,0,2,1]]
-for i,d in enumerate(designs,1):
-    # Reverse which member of the backup pair goes first.
-    for j in d:
-        if j==1 and i%2==0:run(i,'TQEXZ5','now')
-        run(i,arms[j],'now')
-        if j==1 and i%2:run(i,'TQEXZ5','now')
-    for j in ([1,3] if i%2 else [3,1]):run(i,arms[j],'typed')
+arms=['TQEX5','TQEXP5','TQEXPK5']
+for i,perm in enumerate(itertools.permutations(arms),1):
+    for v in perm:run(i,v,'now')
 snapshots={}
-for v in ('TQEX5','TQEXP5','TQEXZ5'):run(1,v,'trace')
-if len(snapshots)==3:
-    for v in ('TQEXP5','TQEXZ5'):
-        for k in ('env','publish','agents','post','beforeQuery','phaseTwo','after'):
-            plain=set(snapshots['TQEX5'].get(k,()))
-            other=set(snapshots[v].get(k,()))
-            unique=sorted(plain-other)
-            plus=sorted(other-plain)
-            print('MOD_DIFF',v,k,len(unique),len(plus),','.join(unique[:110]),'MORE',','.join(plus[:30]),flush=True)
-            if v=='TQEXP5' and k=='publish':
-                for name in unique:
-                    print('LIFETIME',name,' '.join(a for a in ('agents','post','beforeQuery','phaseTwo','after') if name in snapshots[v].get(a,())),flush=True)
+schemas={}
+for i,v in enumerate(('TQEX5','TQEX5','TQEXP5','TQEXPK5','TQEXZ5'),1):run(i,v,'trace')
+import hashlib
+def canonical(o):return json.dumps(o,separators=(',',':'),sort_keys=True)
+def analyze(a,b,path,out):
+    if type(a)!=type(b):
+        out.append([path,"type"])
+    elif isinstance(a,dict):
+        for k in sorted(set(a)|set(b)):
+            here=path+'/'+str(k)
+            if k not in a or k not in b:out.append([here,"added" if k in b else "missing"])
+            else:analyze(a[k],b[k],here,out)
+    elif isinstance(a,list):
+        if a!=b:
+            if sorted(map(canonical,a))==sorted(map(canonical,b)):out.append([path,"reordered"])
+            elif len(a)!=len(b):out.append([path,'length'])
+            else:
+                for i,x in enumerate(a):analyze(x,b[i],path+'/'+str(i),out)
+    elif a!=b:
+        out.append([path,"value"])
+if len(schemas)==5:
+    a=next(iter(schemas.values()))
+    result={}
+    for label,new in schemas.items():
+        diff=[]
+        analyze(a,new,"",diff)
+        result[label]=diff
+        print("CONTRACT",label,len(diff),json.dumps(diff[:10]),flush=True)
+    (OUT/'schema-comparison.json').write_text(json.dumps(result,indent=2),encoding='utf8')
+    for diff in sorted(set(map(tuple,itertools.chain.from_iterable(result.values())))):
+        print('VARIES',json.dumps(diff),flush=True)
+else:print("MISSING_SCHEMA",list(schemas),flush=True)
+for variant in ['TQEXP5','TQEXPK5','TQEXZ5']:
+    for key in ['env','publish','agents','post','beforeQuery','phaseTwo','after']:
+        a=set(snapshots.get('TQEX5',{}).get(key,()))
+        b=set(snapshots.get(variant,{}).get(key,()))
+        print('MOD_DIFF',variant,key,len(a-b),len(b-a),flush=True)
+    if variant=='TQEXPK5':
+        before=set(snapshots.get('TQEX5',{}).get('publish',()))
+        after=set(snapshots.get(variant,{}).get('publish',()))
+        for name in sorted(before-after):
+            print('LIFETIME',name,' '.join(k for k in ('agents','post','beforeQuery','phaseTwo','after') if name in snapshots[variant].get(k,())),flush=True)
+for name in ('TQEX5','TQEXP5','TQEXPK5','TQEXZ5'):
+    p=next(OUT.glob('trace-*-'+name+'-imports.tsv'),None)
+    if p:
+        src=[l.split('\t') for l in read_lines(p)[2:]]
+        print('COST_GROUP',name,json.dumps({key:round(sum(int(f[1]) for f in src if len(f)>2 and f[0].startswith(key)),1) for key in ('markdown_it','mdurl','linkify_it','qwenpaw.app.routers.','qwenpaw.app.community','qwenpaw.pawapp','qwenpaw.app.mcp','qwenpaw.backup')}),flush=True)
 calibrate('after')
 assert all(not a['ckInit'] for a in rows if a['kind']!='cal')
 print('FINAL_ISSUES',json.dumps(errors),flush=True)
