@@ -1,4 +1,4 @@
-name: "Desktop experiment • retry interrupted Intel Mac transfer for body1"
+name: "Desktop experiment • time checkpoint overlap, late HTTP client and full GC"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,7 +15,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: macos, os: macos-26-intel, source: 50082650180, lane: body1}
+          - {id: windows, os: windows-latest, source: 50082650180, lane: io}
+          - {id: windows, os: windows-latest, source: 50082650180, lane: gc}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: io}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: gc}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: io}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: gc}
     env:
       PYTHONUTF8: '1'
       STUDY: ${{ matrix.lane }}
@@ -29,9 +34,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - uses: actions/checkout@v4
+        with:
+          path: q
+          repository: agentscope-ai/QwenPaw
+          ref: f65222a16f2fb5e67b7c99c20ee54d2db9acbe37
+          persist-credentials: false
+          sparse-checkout: |
+            src
+            tests
+            console/src
+            console/src-tauri/src
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: '0.13.4'
       - name: Prepare runner-side driver
         shell: bash
         run: |
+          (cd q && python ../benchmark/native_patch.py)
           python -m pip install httpx psutil
           python -m py_compile benchmark/native_runner.py
           node --check benchmark/native_window.js
@@ -43,7 +63,7 @@ jobs:
           path: dist
       - name: Verify archive identity
         shell: bash
-        run: python -c "import sys,hashlib; d=hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest();print(d,sys.argv[1]);assert d=='64b05fe65420fdc64d110fa9387fa17a1541018d2c88f5bea53e9d886856dbfa'" dist/QwenPaw-Tauri-*
+        run: python -c "import sys,hashlib; d=hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest();print(d,sys.argv[1]);assert d=={'Windows':'93b125be72e1d683e94622d7beb02176336f853250c4054fa81340d8a75af83c','macOS':'64b05fe65420fdc64d110fa9387fa17a1541018d2c88f5bea53e9d886856dbfa','Linux':'b77d9cf8f183040336359741c21bc77e87be002dc87a0a5f039f8e49197f12b3'}[sys.argv[2]]" dist/QwenPaw-Tauri-* "$RUNNER_OS"
       - name: Install Debian package with its declared dependencies
         if: runner.os == 'Linux'
         shell: bash
@@ -130,9 +150,80 @@ jobs:
           }
           Write-Host "Installed at: $tauriExe"
           "PROBE_APP=$tauriExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Run bootstrap timing in a separate diagnostic executable
+        shell: bash
+        run: |
+          uv venv --python 3.11.17 --managed-python env
+          if [[ "$RUNNER_OS" == Windows ]]; then exe=env/Scripts/python.exe; else exe=env/bin/python; fi
+          uv pip install --python "$exe" pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.11 'setuptools<82'
+          "$exe" benchmark/prepare_turn.py
+          cat > boot.spec <<'PY'
+          import os,sys,platform,shutil,subprocess,json,textwrap
+          from pathlib import Path
+          import PyInstaller
+          from PyInstaller.archive.readers import CArchiveReader, PKG_ITEM_PYZ
+          APP=Path(os.environ['PROBE_APP']).resolve()
+          PLATFORM=platform.system()
+          if PLATFORM=='Windows':
+              backend=APP.parent/'binaries/qwenpaw-backend/qwenpaw-backend.exe'
+          elif PLATFORM=='Darwin':
+              backend=APP.parents[1]/'Resources/binaries/qwenpaw-backend/qwenpaw-backend'
+          else:
+              listing=subprocess.check_output(['dpkg-query','-L','qwenpaw-desktop'],text=True)
+              backend=next(Path(x) for x in listing.splitlines() if x.endswith('/binaries/qwenpaw-backend/qwenpaw-backend'))
+          assert backend.is_file(),backend
+          bundle=CArchiveReader(str(backend))
+          pyz=bundle.open_embedded_archive(next(k for k,v in bundle.toc.items() if v[-1]==PKG_ITEM_PYZ))
+          
+          lab=Path.cwd()/'probe'
+          lab.mkdir(exist_ok=True)
+          original=backend.parent/'_internal'
+          assert original.is_dir()
+          if os.name=='nt':subprocess.run(['cmd','/c','mklink','/J',str(lab/'_internal'),str(original)],check=True)
+          else:os.symlink(original,lab/'_internal',target_is_directory=True)
+          name=next(k for k,v in bundle.toc.items() if v[-1]==PKG_ITEM_PYZ)
+          pyzpath=lab/name
+          pyzpath.write_bytes(bundle.extract(name))
+          hooks=[k for k,v in bundle.toc.items() if k.startswith('pyi_rth_') and v[-1]=='s']
+          print('BUNDLE',len(pyz.toc),pyzpath.stat().st_size,hooks,'entry module', 'qwenpaw.tauri.entry' in pyz.toc,flush=True)
+          assert 'pyi_rth_setuptools' in hooks and 'pyi_rth_pkgres' in hooks
+          assert 'qwenpaw' in pyz.toc
+          root=Path(PyInstaller.__file__).resolve().parent
+          rthdirs=[root/'hooks/rthooks',root.parent/'_pyinstaller_hooks_contrib/rthooks']
+          scripts=[]
+          def add(name,src):
+              p=lab/(name+'.py')
+              p.write_text(src,encoding='utf-8')
+              compile(src,str(p),'exec')
+              scripts.append((name,str(p),'PYSOURCE'))
+          for hook in hooks:
+              src=next((p/(hook+'.py')).read_text(encoding='utf8') for p in rthdirs if (p/(hook+'.py')).is_file())
+              add(hook,src)
+          Path("backend.txt").write_text(str(backend),encoding='utf-8')
+          add('check_app',Path('check_app.py').read_text(encoding='utf-8'))
+          deps=PYZ([]).dependencies
+          exe=EXE([(name,str(pyzpath),'PYZ')],deps,scripts,[],name='qwenpaw-backend',debug=False,exclude_binaries=True,upx=False,strip=False,console=PLATFORM!='Windows')
+          shutil.copy2(exe.name,lab/Path(exe.name).name)
+          print('DIAGNOSTIC_READY',Path(exe.name).name,flush=True)
+          PY
+          "$exe" -m PyInstaller --noconfirm --clean boot.spec
       - name: Measure cold reply, memory, stages and marketplace readiness
         shell: bash
         run: |
+          # Only in the disposable runner installation. Keep the original EXE intact.
+          backend="$(cat backend.txt)"
+          if [[ "$RUNNER_OS" == Windows ]]; then backend="$(cygpath -u "$backend")"; fi
+          side="probe/$(basename "$backend")"
+          test -f "$side" && test -f "$backend"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo mv "$backend" "$backend.stock"
+            trap 'sudo mv -f "$backend.stock" "$backend"' EXIT
+            sudo install -m755 "$side" "$backend"
+          else
+            mv "$backend" "$backend.stock"
+            trap 'mv -f "$backend.stock" "$backend"' EXIT
+            cp -p "$side" "$backend"
+          fi
           if [[ "$RUNNER_OS" == Linux ]]; then
             dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" python -u benchmark/native_runner.py "$STUDY"
           else

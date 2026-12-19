@@ -620,6 +620,8 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                     print("API_CHECK_ERROR",label,type(e).__name__,str(e)[:130],flush=True)
                     t['routeCheck']=0
                     t.setdefault('probeEnd',ms()-start)
+                t['beforeClient']=ms()-start
+                api.api_request('GET','/api/market/providers',headers={'x-qp-timing':'session'},timeout=35)
                 t['afterProbes']=ms()-start
             if label.startswith("race-"):
                 t["race"]=[f.result(timeout=80) for f in probes]
@@ -684,6 +686,7 @@ def measure(i,v,kind):
     label=f'{kind}-{i}-{v}'
     restore()
     variant=configure(v,kind=='verify')
+    ENV['QP_OBJECTS']='1' if kind=='inspect' else '0'
     try:
         t,_=window(label,variant,'pause' if kind=='typed' else 'gate',profile=kind=='trace')
         sample=read_last()
@@ -870,6 +873,15 @@ def measure(i,v,kind):
         row['cpuUser']=round(sliced[-1][1]-sliced[0][1],3)
         row['cpuSys']=round(sliced[-1][2]-sliced[0][2],3)
         row['cpuShare']=round(100*(row['cpuUser']+row['cpuSys'])/row['cpuInterval'],1)
+        details={k:stamp for k,stamp in p.items() if k.startswith(('counts:', 'heap:', 'full:', 'normal:', 'lateState:', 'firstUse:', 'pause:', 'ckReady','ckFailed','ckScheduled','holdingFull','batch:'))}
+        print('SPANS',label,json.dumps(details,separators=(',',':')),flush=True)
+        ensure(('I' in v)==('ckReady' in p) and 'ckFailed' not in p,'preload-checkpoint')
+        ensure(('X' in v or 'V' in v)==('holdingFull' in p),'post-gc')
+        ensure(any(k.startswith('lateState:'+initial+':') for k in p),'restored-at-check')
+        ensure(any(k.startswith('counts:publish:') for k in p),'snapshot')
+        row.update(ckScheduled=p.get('ckScheduled'),ckReady=p.get('ckReady'),beforeClient=t.get('beforeClient'),clientDone=t.get('afterProbes'),
+            lateAio=number('lateState:'),firstUse=number('firstUse:')/1000,ckInit=int('ckBegin' in p))
+        ensure(row['firstUse']>0,'client')
         if not rows:print('FIELDS',json.dumps(list(row)),flush=True)
         rows.append(row)
         print('COLDROW',json.dumps(list(row.values()),separators=(',',':')),flush=True)
@@ -927,13 +939,25 @@ def calibrate(tag):
 calibrate('before')
 setup()
 run(0,'TQE','cal')
-arms=['TQE','TQE5','TQE6','TQE3']
-# Cyclic balanced first-order crossover across two runner jobs per OS.
+print('SEED_REPOS',len(list(FIX.rglob("shadow.git"))),flush=True)
+# Four balanced cycles within a runner.
+arms=['TQE','TQEU','TQEI','TQEUI'] if LANE=='io' else ['TQE','TQEV','TQEX','TQEUIX']
 for i in range(4):
     order=[arms[(i+k)%4] for k in (0,1,-1,2)]
-    if LANE=='body2':order.reverse()
+    if LANE=='gc':order.reverse()
     for v in order:run(i+1,v,"now")
 calibrate('after')
+if LANE=='io':
+    for g in HOME.rglob("shadow.git"):
+        dst=FIX/g.parent.relative_to(HOME)
+        if not (dst/'shadow.git').exists():
+            shutil.copytree(g.parent,dst,symlinks=True,dirs_exist_ok=True)
+    print('EXISTING_REPOS',len(list(FIX.rglob('shadow.git'))),flush=True)
+    for i in range(4):
+        for v in (['TQE','TQEI'] if i%2==0 else ['TQEI','TQE']):
+            run(i+1,v,'existing')
+else:
+    for v in arms:run(1,v,'inspect')
 print('FINAL_ISSUES',json.dumps(errors),flush=True)
 model.shutdown()
 model.server_close()
