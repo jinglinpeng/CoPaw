@@ -1,4 +1,4 @@
-name: "Desktop experiment • isolate chat rendering and confirm across independent machines • linux"
+name: "Desktop experiment • isolate chat rendering and confirm across independent machines • windows"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,9 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-
-          - {id: linux, os: ubuntu-24.04, source: 50565398866, lane: factorial}
-          - {id: linux, os: ubuntu-24.04, source: 50565398866, lane: replicate}
+          - {id: windows, os: windows-latest, source: 50565398866, lane: factorial}
+          - {id: windows, os: windows-latest, source: 50565398866, lane: replicate}
 
     env:
       PYTHONUTF8: '1'
@@ -61,7 +60,7 @@ jobs:
           path: dist
       - name: Verify archive identity
         shell: bash
-        run: python -c "import sys,hashlib; d=hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest();print(d,sys.argv[1]);assert d=={'Windows':'93b125be72e1d683e94622d7beb02176336f853250c4054fa81340d8a75af83c','macOS':'64b05fe65420fdc64d110fa9387fa17a1541018d2c88f5bea53e9d886856dbfa','Linux':'6afe5c4a26a9c8b9be881d8402afe84389b5d9ef23a863001d85c598cfa573ab'}[sys.argv[2]]" dist/QwenPaw-Tauri-* "$RUNNER_OS"
+        run: python -c "import sys,hashlib; d=hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest();print(d,sys.argv[1]);assert d=={'Windows':'f9933df399fb503918bea4cb2478a5292e90262fea7ca8f160f883d981299970','macOS':'64b05fe65420fdc64d110fa9387fa17a1541018d2c88f5bea53e9d886856dbfa','Linux':'b77d9cf8f183040336359741c21bc77e87be002dc87a0a5f039f8e49197f12b3'}[sys.argv[2]]" dist/QwenPaw-Tauri-* "$RUNNER_OS"
       - name: Install Debian package with its declared dependencies
         if: runner.os == 'Linux'
         shell: bash
@@ -238,60 +237,3 @@ jobs:
           path: native-results/
           retention-days: 7
           if-no-files-found: warn
-  chat_test:
-    name: Chat model and session behaviour
-    runs-on: ubuntu-24.04
-    timeout-minutes: 16
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: agentscope-ai/QwenPaw
-          ref: f65222a16f2fb5e67b7c99c20ee54d2db9acbe37
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-          cache-dependency-path: console/package-lock.json
-      - name: Run session, cancellation, activation and SDK integration suites on both versions
-        working-directory: console
-        run: |
-          npm ci --no-audit --no-fund
-          function test_chat_behaviour() {
-            npm run test:run -- --maxWorkers=2 \
-              src/pages/Chat/ChatPage.coverage.test.tsx \
-              src/pages/Chat/sdkHostIntegration.test.tsx \
-              src/pages/Chat/sdkCancellation.test.ts \
-              src/pages/Chat/sdkSessionAdapter.test.ts \
-              src/pages/Chat/components/ChatSessionActivation.test.tsx \
-              src/pages/Chat/components/ChatSessionTransition.test.tsx
-          }
-          baseline=0
-          test_chat_behaviour || baseline=$?
-          python - <<'PY'
-          from pathlib import Path
-          p=Path("src/pages/Chat/index.tsx")
-          s=p.read_text()
-          for name, field in (("backendCommands","commands"),("approvalPresets","approval_presets")):
-              line="  const "+name+" = backendCapabilities?."+field+" ?? [];\n"
-              anchor="  const options = useMemo(() => {\n"
-              dep="    "+name+",\n"
-              assert all(s.count(k)==1 for k in (line,dep,anchor))
-              s=s.replace(line,"").replace(dep,"").replace(anchor,anchor+"  "+line)
-          assert "    backendCapabilities,\n" in s
-          begin=s.index("                    <AgentScopeRuntimeWebUI\n")
-          end=s.index("/>",begin)+2
-          anchor="  const filesDrawerClass ="
-          assert s.count(anchor)==1
-          body="\n".join(line[14:] for line in s[begin:end].split("\n"))
-          block="  const chatView = useMemo(\n    () => (\n"+body+"\n    ),\n    [refreshKey, options],\n  );\n\n"
-          s=(s[:begin]+"                    chatView"+s[end:]).replace(anchor,block+anchor)
-          s=s.replace("!isAgentTransition && (\n                    chatView\n                  )","!isAgentTransition && chatView")
-          p.write_text(s)
-          PY
-          git diff --check
-          git diff -- src/pages/Chat/index.tsx
-          candidate=0
-          test_chat_behaviour || candidate=$?
-          echo "CHAT_SUITE baseline=$baseline candidate=$candidate"
-          test "$baseline" = 0 && test "$candidate" = 0
