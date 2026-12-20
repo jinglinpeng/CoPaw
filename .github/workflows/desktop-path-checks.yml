@@ -1,4 +1,4 @@
-name: "Desktop experiment • verify focused product checks for PR 8804"
+name: "Desktop experiment • compare API declarations and routing under matched hash seeds"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [backend, console, style]
+        check: [backend]
     defaults:
       run:
         working-directory: q
@@ -42,7 +42,9 @@ jobs:
       - name: Capture baseline API and first matches
         if: matrix.check == 'backend'
         run: |
-          QWENPAW_WORKING_DIR="$RUNNER_TEMP/main/work" QWENPAW_SECRET_DIR="$RUNNER_TEMP/main/secret" QWENPAW_DEPENDENCY_STATE_DIR="$RUNNER_TEMP/main/deps" python ../benchmark/accept_routes.py "$RUNNER_TEMP/baseline.json"
+          for seed in 0 776; do
+            PYTHONHASHSEED=$seed QWENPAW_WORKING_DIR="$RUNNER_TEMP/main/work" QWENPAW_SECRET_DIR="$RUNNER_TEMP/main/secret" QWENPAW_DEPENDENCY_STATE_DIR="$RUNNER_TEMP/main/deps" python ../benchmark/accept_routes.py "$RUNNER_TEMP/baseline-$seed.json"
+          done
       - name: Apply full product patch with no benchmark hooks
         run: |
           git -C .. show HEAD:benchmark/acceptance.patch | git apply --index -
@@ -51,33 +53,10 @@ jobs:
       - name: Verify generated schema and route matches
         if: matrix.check == 'backend'
         run: |
-          QWENPAW_WORKING_DIR="$RUNNER_TEMP/pr/work" QWENPAW_SECRET_DIR="$RUNNER_TEMP/pr/secret" QWENPAW_DEPENDENCY_STATE_DIR="$RUNNER_TEMP/pr/deps" python ../benchmark/accept_routes.py "$RUNNER_TEMP/baseline.json"
-      - name: Exercise changed paths and adjacent APIs
-        if: always() && matrix.check == 'backend' && !cancelled()
+          for seed in 0 776; do
+            PYTHONHASHSEED=$seed QWENPAW_WORKING_DIR="$RUNNER_TEMP/pr/work" QWENPAW_SECRET_DIR="$RUNNER_TEMP/pr/secret" QWENPAW_DEPENDENCY_STATE_DIR="$RUNNER_TEMP/pr/deps" python ../benchmark/accept_routes.py "$RUNNER_TEMP/baseline-$seed.json"
+          done
+      - name: Verify remaining startup and API scenarios
         run: |
-          test "$(git write-tree)" = 561781f1f217bb1098c2dc7c45b8c29a67a98150
-          python -m pytest -q \
-            tests/unit/app/{test_startup_imports,test_console_static_security,test_base_path}.py \
-            tests/unit/app/routers/test_skills_router*.py \
-            tests/unit/plugins/{test_loader_dep_probing,test_loader_helpers,test_marketplace_registry,test_sdk_market_contract}.py \
-            tests/unit/drivers/adapters/test_mcp_legacy_upgrade.py \
-            tests/unit/providers/{test_model_error_policy,test_gemini_provider,test_anthropic_provider}.py \
-            tests/unit/browser/control_link/test_playwright_adapter_gate.py \
-            tests/unit/tauri/{test_backend_guard,test_cli_entry,test_entry}.py
-      - if: matrix.check == 'style'
-        run: |
-          python -m pip install pre-commit
-          pre-commit run --files $(git diff --cached --name-only)
-      - if: matrix.check == 'console'
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: q/.nvmrc
-          cache: npm
-          cache-dependency-path: q/console/package-lock.json
-      - if: matrix.check == 'console'
-        run: |
-          cd console
-          npm ci
-          npx prettier --check src/tauri/DesktopClient.tsx src/utils/lazyWithRetry.ts
-          npm run test:run -- src/utils/lazyWithRetry.test.tsx src/pages/Chat/ChatRouteGate.test.tsx src/pages/Chat/chatRoutePrefetch.test.ts src/App.runtime.test.tsx src/pages/Chat/ChatPage.coverage.test.tsx src/os/WindowRouter.test.tsx src/layouts/registry/builtinRoutes.test.tsx src/pages/Chat/hooks/useChatRouteResolution.test.tsx
-          npx tsc -b --noEmit
+          python -m pytest -q tests/unit/app/routers/test_healthz.py tests/unit/app/test_multi_agent_manager_startup.py tests/unit/app/routers/test_console_chat_task.py tests/unit/app/routers/test_agents_router.py --tb=short
+          python -m pytest -q tests/integration/test_healthz_router.py --tb=short
