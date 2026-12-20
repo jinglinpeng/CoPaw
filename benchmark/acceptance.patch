@@ -1,0 +1,1415 @@
+diff --git a/console/src/tauri/DesktopClient.tsx b/console/src/tauri/DesktopClient.tsx
+index 5fff397ac76d58fbc15afa675f327886c71a6467..2a0d23ec055a9196e31e82503bc3a53e0027743c 100644
+--- a/console/src/tauri/DesktopClient.tsx
++++ b/console/src/tauri/DesktopClient.tsx
+@@ -138,6 +138,9 @@ function DesktopContent({
+     const frame = requestAnimationFrame(() => {
+       preload = requestAnimationFrame(() => {
+         void loadConsole().catch(() => undefined);
++        // Load the initial route while the host starts. ChatRouteGate still
++        // controls when the page mounts and resolves the selected session.
++        void import("../pages/Chat/index").catch(() => undefined);
+       });
+     });
+     return () => {
+diff --git a/console/src/utils/lazyWithRetry.ts b/console/src/utils/lazyWithRetry.ts
+index 06f0ab6482b7b8f47d879d64a1e513181494d971..19dc830ad2ca5f73ab2988df39467ef702d3bff6 100644
+--- a/console/src/utils/lazyWithRetry.ts
++++ b/console/src/utils/lazyWithRetry.ts
+@@ -68,10 +68,13 @@ function recoverableLazy(
+   };
+ }
+ 
+-// All page modules, keyed relative to this file (src/utils/).
++// Page entry modules, keyed relative to this file (src/utils/).
+ // e.g. "../pages/Settings/Debug/index.tsx"
++// Every matched module becomes a separate dynamic entry, so only directory
++// entries are listed; globbing every page file split the shared code into
++// hundreds of small chunks that the first route had to fetch.
+ const PAGE_MODULES = import.meta.glob<ComponentType<unknown>>(
+-  ["../pages/**/*.{ts,tsx}", "!../pages/**/*.test.{ts,tsx}"],
++  "../pages/**/index.{ts,tsx}",
+   { import: "default" },
+ );
+ 
+@@ -128,7 +131,8 @@ export function lazyWithRetry<T extends ComponentType<unknown>>(
+  * The dynamic import is sourced from an `import.meta.glob` map, so Vite
+  * still creates individual chunks while allowing a runtime registry override.
+  *
+- * Path is relative to the caller — bare-directory or full-extension paths both work:
++ * Path is relative to the caller and names a page directory or its
++ * `index.ts(x)` file — both spellings work:
+  *
+  * ```ts
+  * // from src/layouts/MainLayout/ — bare directory, index.tsx resolved automatically
+diff --git a/src/qwenpaw/app/_app.py b/src/qwenpaw/app/_app.py
+index f2eaacc23290ad8554b769ae49ae83952951248d..d67ee1553620982e31f79c5f1670ff1bf1f0c203 100644
+--- a/src/qwenpaw/app/_app.py
++++ b/src/qwenpaw/app/_app.py
+@@ -561,7 +561,7 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+     async def _background_startup():  # pylint: disable=too-many-statements
+         try:
+             # ---- Plugin System (phase 1: startup-critical plugins) ----
+-            # Channels, memory backends and Hubs register before readiness.
++            # Workspaces need channels, memory backends and drivers at startup.
+             logger.debug("Initializing plugin system...")
+ 
+             from ..config.utils import get_plugins_dir
+@@ -680,7 +680,6 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+             logger.debug(
+                 "Phase 1: workspace plugins registered and providers activated",
+             )
+-            app.state.market_ready.set()
+ 
+             def _mark_core_agents_ready(_results: dict[str, bool]) -> None:
+                 """Publish readiness after the core agent phase."""
+@@ -714,14 +713,15 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+                 name="qwenpaw-provider-catalog-sync",
+             )
+ 
+-            # Phase 2: load remaining plugins (channel plugins already
+-            # loaded — load_plugin skips them automatically)
++            # Phase 2 registers Hub providers alongside the remaining plugins.
++            # Only market consumers need to wait for the full provider list.
+             plugin_configs = load_config(get_config_path()).plugins
+             loaded_plugins = await plugin_loader.load_all_plugins(
+                 configs=plugin_configs,
+                 activate=False,
+                 exclude=deferred_providers,
+             )
++            app.state.market_ready.set()
+             app.state.pawapp_scan_pending = False
+             logger.debug(
+                 f"Loaded {len(loaded_plugins)} plugin(s) with "
+@@ -994,12 +994,36 @@ def _resolve_console_static_dir() -> str:
+ 
+ 
+ _CONSOLE_STATIC_DIR = _resolve_console_static_dir()
+-_CONSOLE_INDEX = (
+-    Path(_CONSOLE_STATIC_DIR) / "index.html" if _CONSOLE_STATIC_DIR else None
+-)
++_console_path = Path(_CONSOLE_STATIC_DIR)
++_CONSOLE_INDEX = _console_path / "index.html" if _CONSOLE_STATIC_DIR else None
+ logger.info(f"STATIC_DIR: {_CONSOLE_STATIC_DIR}")
+ app.include_router(create_console_frontend_router(_CONSOLE_STATIC_DIR))
+ 
++
++# Match health probes and Console bundles before the general API routers.
++# FastAPI can build validation metadata when it first visits an API router.
++app.include_router(healthz_router, prefix="/api")
++_console_available = os.path.isdir(_CONSOLE_STATIC_DIR)
++if _console_available:
++    _assets_dir = _console_path / "assets"
++    if _assets_dir.is_dir():
++        app.mount(
++            "/assets",
++            StaticFiles(directory=str(_assets_dir)),
++            name="assets",
++        )
++
++    # Only the two images referenced by index.html need early routes.
++    # Reuse the SPA's contained file lookup without scanning the build root.
++    @app.get("/qwenpaw.png", include_in_schema=False)
++    def _console_logo():
++        return _console_spa("qwenpaw.png")
++
++    @app.get("/online.svg", include_in_schema=False)
++    def _console_favicon():
++        return _console_spa("online.svg")
++
++
+ # The SPA entry (index.html) must never be cached: it references content-hashed
+ # JS/CSS bundles, so a stale cached index.html would keep pointing the WebView
+ # at old asset hashes after a rebuild (see desktop dev cache issue). The hashed
+@@ -1061,6 +1085,11 @@ def get_doctor_runtime():
+ app.include_router(runtime_router)
+ 
+ 
++# The chat composer requests these on mount. Match them before FastAPI
++# prepares the remaining API routers on their first visit.
++app.include_router(tool_calls_router, prefix="/api")
++app.include_router(coding_mode_router, prefix="/api")
++app.include_router(loops_router, prefix="/api")
+ app.include_router(api_router, prefix="/api")
+ app.include_router(platform_callback_router)
+ app.include_router(platform_runtime_router)
+@@ -1085,22 +1114,12 @@ app.include_router(browser_chrome_ws_router, prefix="/api")
+ app.include_router(browser_chrome_status_router, prefix="/api")
+ register_builtin_control_links()
+ 
+-app.include_router(healthz_router, prefix="/api")
+-
+-app.include_router(tool_calls_router, prefix="/api")
+-
+ # Approval router: /api/approval/approve, /api/approval/deny, etc.
+ app.include_router(approval_router, prefix="/api")
+ 
+-# Coding Mode router: /api/coding-mode
+-app.include_router(coding_mode_router, prefix="/api")
+-
+ # Advisor Mode router: /api/advisor-mode
+ app.include_router(advisor_mode_router, prefix="/api")
+ 
+-# Loops router: /api/loops
+-app.include_router(loops_router, prefix="/api")
+-
+ # Agent-scoped router: /api/agents/{agentId}/chats, etc.
+ agent_scoped_router = create_agent_scoped_router()
+ app.include_router(agent_scoped_router, prefix="/api")
+@@ -1111,10 +1130,8 @@ app.include_router(voice_router, tags=["voice"])
+ app.include_router(channel_callbacks_router)
+ 
+ 
+-# Console static files and SPA fallback
+-# Register these AFTER API routes to ensure proper routing priority
+-if os.path.isdir(_CONSOLE_STATIC_DIR):
+-    _console_path = Path(_CONSOLE_STATIC_DIR)
++# Keep the Console SPA fallback after the API routes.
++if _console_available:
+     _console_static = StaticFiles(
+         directory=str(_console_path),
+         check_dir=False,
+@@ -1130,14 +1147,6 @@ if os.path.isdir(_CONSOLE_STATIC_DIR):
+ 
+         raise HTTPException(status_code=404, detail="Not Found")
+ 
+-    _assets_dir = _console_path / "assets"
+-    if _assets_dir.is_dir():
+-        app.mount(
+-            "/assets",
+-            StaticFiles(directory=str(_assets_dir)),
+-            name="assets",
+-        )
+-
+     @app.get("/console")
+     @app.get("/console/")
+     @app.get("/console/{full_path:path}")
+diff --git a/src/qwenpaw/app/mcp_plugin_upgrade.py b/src/qwenpaw/app/mcp_plugin_upgrade.py
+index 9208e7f9e6cca08a37031af14e73f6258ddd39b4..781d71d9e2037d6045e80787070eb27fb661d401 100644
+--- a/src/qwenpaw/app/mcp_plugin_upgrade.py
++++ b/src/qwenpaw/app/mcp_plugin_upgrade.py
+@@ -1170,7 +1170,7 @@ async def prepare_startup_plugins(
+         return result
+     await loader.load_all_plugins(
+         configs=_root_plugins(root),
+-        types=["channel", "memory", "hub"],
++        types=["channel", "memory"],
+         capabilities=["drivers"],
+         activate=False,
+     )
+diff --git a/src/qwenpaw/app/routers/__init__.py b/src/qwenpaw/app/routers/__init__.py
+index 88e4ae6bb6d8d9b009a63d39a4d0fe226d8def2c..38e0e0aecc01a16c05ec6fea8d5f709c6ed6eee1 100644
+--- a/src/qwenpaw/app/routers/__init__.py
++++ b/src/qwenpaw/app/routers/__init__.py
+@@ -44,46 +44,49 @@ from .terminal import router as terminal_router
+ from .remote_access import router as remote_access_router
+ 
+ router = APIRouter()
++
++# FastAPI prepares included routers as it reaches them during matching.
++# Keep the Console's initial requests together, starting with authentication.
++router.include_router(auth_router)
++router.include_router(config_router)
++router.include_router(settings_router)
++router.include_router(agents_router)
++router.include_router(console_router)
++router.include_router(runner_router)
++router.include_router(avatars_router)
++router.include_router(remote_access_router)
++router.include_router(frontend_plugin_router)
++router.include_router(workspace_router)
++router.include_router(project_directory_router)
++router.include_router(skills_router)
++router.include_router(providers_router)
++
+ router.include_router(community_router)
+ router.include_router(community_connection_router)
+ router.include_router(community_report_router)
+ router.include_router(chatgpt_router)
+-
+-router.include_router(agents_router)
+-router.include_router(config_router)
+-router.include_router(console_router)
+ router.include_router(fork_router)
+ router.include_router(cron_router)
+ router.include_router(mcp_oauth_router)
+ router.include_router(mcp_router)
+ router.include_router(mcp_plugin_router)
+ router.include_router(messages_router)
+-router.include_router(providers_router)
+-router.include_router(runner_router)
+ router.include_router(market_router)
+-router.include_router(skills_router)
+ router.include_router(skills_stream_router)
+ router.include_router(tools_router)
+-router.include_router(workspace_router)
+ router.include_router(envs_router)
+ router.include_router(token_usage_router)
+-router.include_router(avatars_router)
+ router.include_router(agent_stats_router)
+-router.include_router(auth_router)
+ router.include_router(files_router)
+-router.include_router(settings_router)
+ router.include_router(plugins_router)
+-router.include_router(frontend_plugin_router)
+ router.include_router(backup_router)
+ router.include_router(git_router)
+-router.include_router(project_directory_router)
+ router.include_router(access_control_router)
+ router.include_router(mail_access_control_router)
+ router.include_router(provider_oauth_router)
+ router.include_router(pawapps_router)
+ router.include_router(checkpoints_router)
+ router.include_router(terminal_router)
+-router.include_router(remote_access_router)
+ 
+ 
+ def create_agent_scoped_router() -> APIRouter:
+diff --git a/src/qwenpaw/app/routers/market.py b/src/qwenpaw/app/routers/market.py
+index ba8c1c31f67c21c89da9108d754395eb6709fe3b..3963400f1857122c36c3183d49872ab56487cc4d 100644
+--- a/src/qwenpaw/app/routers/market.py
++++ b/src/qwenpaw/app/routers/market.py
+@@ -23,7 +23,7 @@ from ...utils.request_cancellation import (
+ router = APIRouter(prefix="/market", tags=["market"])
+ 
+ 
+-async def _wait_for_market_ready(request: Request) -> None:
++async def wait_for_market_ready(request: Request) -> None:
+     ready = getattr(request.app.state, "market_ready", None)
+     if ready is not None:
+         await ready.wait()
+@@ -92,7 +92,7 @@ class MarketSearchResponse(BaseModel):
+ 
+ @router.get("/providers", response_model=list[ProviderInfoSpec])
+ async def get_market_providers(request: Request) -> list[ProviderInfoSpec]:
+-    await _wait_for_market_ready(request)
++    await wait_for_market_ready(request)
+     return [_provider_info_to_spec(p) for p in list_providers()]
+ 
+ 
+@@ -106,7 +106,7 @@ async def market_search(
+     body: MarketSearchRequest,
+     request: Request,
+ ) -> MarketSearchResponse:
+-    await _wait_for_market_ready(request)
++    await wait_for_market_ready(request)
+     providers = market_registry.snapshot()
+     unknown = [k for k in body.provider_pages if k not in providers]
+     if unknown:
+diff --git a/src/qwenpaw/app/routers/skills.py b/src/qwenpaw/app/routers/skills.py
+index 7e69e0078f55a1012be43d811144311360a108e6..cac0ac143eb5ac2adfc6888076be3d35e98a6b77 100644
+--- a/src/qwenpaw/app/routers/skills.py
++++ b/src/qwenpaw/app/routers/skills.py
+@@ -76,6 +76,7 @@ from ...security.skill_scanner import SkillScanError
+ from ...utils.io_utils import rename_or_copy_directory
+ from ..inbox_store import append_event as append_inbox_event
+ from ..utils import check_upload_size, schedule_agent_reload
++from .market import wait_for_market_ready
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -1379,6 +1380,7 @@ async def start_install_from_hub(
+     request_body: HubInstallRequest,
+     request: Request,
+ ) -> HubInstallTask:
++    await wait_for_market_ready(request)
+     workspace_dir = await _request_workspace_dir(request)
+     task = HubInstallTask(
+         bundle_url=request_body.bundle_url,
+@@ -1650,7 +1652,9 @@ async def upload_skill_pool_zip(
+ @router.post("/pool/import")
+ async def import_skill_pool_from_hub(
+     body: HubInstallRequest,
++    request: Request,
+ ) -> dict[str, Any]:
++    await wait_for_market_ready(request)
+     try:
+         result = await import_pool_skill_from_hub(
+             bundle_url=body.bundle_url,
+diff --git a/src/qwenpaw/browser/control_link/playwright/adapter.py b/src/qwenpaw/browser/control_link/playwright/adapter.py
+index a5117eb9e1b2477bf1fea05cee82d5cfeda7df31..ce186d4f89b1d9b1538e0eb36cf5ff5f64046b81 100644
+--- a/src/qwenpaw/browser/control_link/playwright/adapter.py
++++ b/src/qwenpaw/browser/control_link/playwright/adapter.py
+@@ -12,13 +12,12 @@ import logging
+ import math
+ import pathlib
+ import time
+-from typing import Any, Callable, Mapping, cast
+-
+-from playwright.async_api import Page, async_playwright
++from types import ModuleType
++from typing import TYPE_CHECKING, Any, Callable, Mapping, cast
+ 
+ from ....config.context import get_current_workspace_dir
+ from ....constant import WORKING_DIR
+-from ....utils.io_utils import make_dirs_async
++from ....utils.io_utils import make_dirs_async, run_sync_io
+ from ...errors import BrowserError, ErrorCategory, ErrorCause, fatal as _fatal
+ from ...runtime.managed_playwright import ensure_managed_chromium
+ from ...sdk.contracts import LocatorStep
+@@ -32,10 +31,19 @@ from ..cdp_tree import (
+ from ..cdp_tree import merge_ax_dom as _merge_ax_dom
+ from ..cdp_verbs import persist_screenshot_async, wait_timeout_ms
+ 
++if TYPE_CHECKING:
++    from playwright.async_api import Page
++
+ _LIVE: list["PlaywrightControlLink"] = []
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _load_playwright() -> ModuleType:
++    from playwright import async_api
++
++    return async_api
++
++
+ def _rebuild_spec(raw: Any) -> tuple[LocatorStep, ...]:
+     return tuple(
+         LocatorStep(
+@@ -425,7 +433,8 @@ class PlaywrightControlLink:
+         if self._pw is None:
+             async with self._pw_lock:
+                 if self._pw is None:
+-                    self._pw = await async_playwright().start()
++                    api = await run_sync_io(_load_playwright)
++                    self._pw = await api.async_playwright().start()
+ 
+         launch_kwargs, context_kwargs = _build_launch_kwargs(params)
+         self._opening[owner] = context_kind
+diff --git a/src/qwenpaw/plugins/python_backend.py b/src/qwenpaw/plugins/python_backend.py
+index ef3e5f8ccc99cba0021852eb9ed8ae004324f689..072f5d5eec260900275961731caf99cd9e1aef6f 100644
+--- a/src/qwenpaw/plugins/python_backend.py
++++ b/src/qwenpaw/plugins/python_backend.py
+@@ -128,16 +128,59 @@ def _host_dependency_state():
+     return paths, tuple(loaded)
+ 
+ 
++class _PathResolver:
++    """Return ``str(Path(value).resolve())``, resolving each directory once.
++
++    Host observation resolves thousands of module files that share a few
++    hundred directories. On POSIX, resolving ``parent/name`` equals resolving
++    ``parent`` and appending ``name`` unless ``name`` is a symbolic link, so
++    one resolver per pass reuses directory results. Windows resolution also
++    canonicalizes case and junctions, so it always takes the full route.
++    """
++
++    def __init__(self):
++        self._directories = {}
++
++    def __call__(self, value):
++        text = os.fspath(value)
++        parent, name = os.path.split(text)
++        if (
++            os.name == "nt"
++            or not name
++            or not os.path.isabs(text)
++            or os.path.normpath(text) != text
++        ):
++            return str(Path(text).resolve())
++        directory = self._directories.get(parent)
++        if directory is None:
++            directory = str(Path(parent).resolve())
++            self._directories[parent] = directory
++        candidate = os.path.join(directory, name)
++        if os.path.islink(candidate):
++            return str(Path(candidate).resolve())
++        return candidate
++
++
++def _is_within(path, root):
++    """Return ``Path(path).is_relative_to(root)`` for resolved paths."""
++    if os.name == "nt":
++        return Path(path).is_relative_to(root)
++    path, root = str(path), str(root)
++    return path == root or path.startswith(root.rstrip("/") + "/")
++
++
+ def _host_file_witness(origin, locations=()):
+     values = []
+     for value in dict.fromkeys((origin, *locations)):
+         path = Path(value)
+         while not path.exists() and path.parent != path:
+             path = path.parent
++        # A parent symlink may have changed since module classification.
++        path = path.resolve()
+         stat = path.stat()
+         values.append(
+             (
+-                str(path.resolve()),
++                str(path),
+                 stat.st_dev,
+                 stat.st_ino,
+                 stat.st_size,
+@@ -154,27 +197,31 @@ def _capture_host_module_facts(code_root, loaded, known):
+     root = Path(code_root).resolve()
+     if len(loaded) > 16384:
+         raise ValueError("host module observation exceeds bound")
++    resolve = _PathResolver()
+     pending, facts = [], []
+     for name, identity, origin in loaded:
+         locations = tuple(map(str, identity[1]))
+         key = (name, id(identity[0]), origin, locations)
+         if key in known:
+             fact = known[key]
+-            if fact is not None and not Path(
++            if fact is not None and not _is_within(
+                 fact.file_witness[0][0],
+-            ).is_relative_to(root):
++                root,
++            ):
+                 facts.append(fact)
+         else:
+             pending.append((key, identity))
+     origins = tuple((key[0], key[2]) for key, _identity in pending)
+-    resolved = {origin: Path(origin).resolve() for _name, origin in origins}
++    resolved = {
++        origin: Path(resolve(Path(origin))) for _name, origin in origins
++    }
+     standard = _stdlib_modules(origins, resolved)
+     for key, identity in pending:
+         name, module_id, origin, locations = key
+         if name in standard:
+             known[key] = None
+             continue
+-        if resolved[origin].is_relative_to(root):
++        if _is_within(resolved[origin], root):
+             continue
+         fact = HostModuleFact(
+             name,
+@@ -714,11 +761,12 @@ class PythonBackend:
+             )
+             try:
+                 async with environment_observation(roots):
++                    pending = captured[1]
+                     for attempt in range(2):
+                         facts = await run_sync_io(
+                             _capture_host_module_facts,
+                             description.source_path,
+-                            captured[1],
++                            pending,
+                             known,
+                         )
+                         usage.record_host_modules(
+@@ -749,7 +797,8 @@ class PythonBackend:
+                         )
+                         if not tail:
+                             return
+-                        captured = (paths, tail)
++                        # Process only new imports, but compare full snapshots.
++                        captured, pending = after, tail
+                     # The tail is detached before yielding. Its first file witness
+                     # survives cancellation, removal and a subsequent disk upgrade.
+                     facts = _capture_host_module_facts(
+diff --git a/src/qwenpaw/providers/adapters/anthropic.py b/src/qwenpaw/providers/adapters/anthropic.py
+index b62caf95ae81adbc6a5b50749ae66c633cb00b40..4b8cfacf8a7973ade203a5546eedb9d9d5e32cac 100644
+--- a/src/qwenpaw/providers/adapters/anthropic.py
++++ b/src/qwenpaw/providers/adapters/anthropic.py
+@@ -2,15 +2,22 @@
+ """AgentScope Anthropic model with QwenPaw request policy."""
+ 
+ from datetime import datetime
++from types import ModuleType
+ from typing import Any, Dict
+ 
+-import anthropic
+ from agentscope.model import AnthropicChatModel
+ 
+ from .cache_policy import mark_stable_prefix
+ from .wire_protocol import anthropic_base_url
+ 
+ 
++def load_anthropic_sdk() -> ModuleType:
++    """Load the Anthropic SDK only when a native operation needs it."""
++    import anthropic
++
++    return anthropic
++
++
+ def resolve_parameters(
+     generate_kwargs: dict,
+     output_capacity: int | None,
+@@ -94,6 +101,7 @@ class AnthropicModel(AnthropicChatModel):
+         ):
+             return self._qp_cached_client
+ 
++        anthropic = load_anthropic_sdk()
+         client_kwargs: Dict[str, Any] = {
+             "base_url": anthropic_base_url(self.credential.base_url),
+         }
+diff --git a/src/qwenpaw/providers/anthropic_provider.py b/src/qwenpaw/providers/anthropic_provider.py
+index 5dfb5a237bd6b9c0c458e0d605a0a6f835c95e4d..80469b588444d96c40dbf4fdf76db1cc02e371a7 100644
+--- a/src/qwenpaw/providers/anthropic_provider.py
++++ b/src/qwenpaw/providers/anthropic_provider.py
+@@ -6,10 +6,9 @@ from __future__ import annotations
+ import json
+ import logging
+ import time
+-from typing import Any, ClassVar, Dict, List
++from typing import TYPE_CHECKING, Any, ClassVar, Dict, List
+ 
+ from agentscope.model import ChatModelBase
+-import anthropic
+ from pydantic import Field
+ 
+ from .model_info import release_date
+@@ -35,12 +34,16 @@ from .provider import (
+ from ..utils.logging import sanitize_log_value
+ from .adapters.anthropic import (
+     AnthropicModel as _AnthropicChatModelCompat,
++    load_anthropic_sdk,
+     strip_api_key_header,
+     resolve_parameters,
+ )
+ from .capping_formatter import _CappingAnthropicFormatter
+ from .capping_formatter import MAX_INLINE_MEDIA_BYTES
+ 
++if TYPE_CHECKING:
++    from anthropic import AsyncAnthropic
++
+ logger = logging.getLogger(__name__)
+ 
+ DASHSCOPE_BASE_URLS = (
+@@ -102,12 +105,14 @@ class AnthropicProvider(Provider):
+     def _get_strip_http_client(self) -> Any:
+         """Use the SDK's client type and strip API keys before sending."""
+         if self._strip_http_client is None:
++            anthropic = load_anthropic_sdk()
+             self._strip_http_client = anthropic.DefaultAsyncHttpxClient(
+                 event_hooks={f"request": [strip_api_key_header]},
+             )
+         return self._strip_http_client
+ 
+-    def _client(self, timeout: float = 5) -> anthropic.AsyncAnthropic:
++    def _client(self, timeout: float = 5) -> AsyncAnthropic:
++        anthropic = load_anthropic_sdk()
+         default_headers = self._build_default_headers()
+         if self.auth_mode == "auth_token":
+             return anthropic.AsyncAnthropic(
+@@ -126,7 +131,7 @@ class AnthropicProvider(Provider):
+ 
+     async def _close_client(
+         self,
+-        client: anthropic.AsyncAnthropic,
++        client: AsyncAnthropic,
+     ) -> None:
+         """Close one SDK client without closing a shared HTTP client."""
+         if self.auth_mode == "auth_token":
+@@ -193,6 +198,8 @@ class AnthropicProvider(Provider):
+         pass the connection test.
+         """
+         client = await run_sync_io(self._client, timeout=timeout)
++        anthropic = load_anthropic_sdk()
++
+         try:
+             await client.models.list()
+             return True, ""
+@@ -215,9 +222,10 @@ class AnthropicProvider(Provider):
+ 
+     async def _check_connection_via_messages(
+         self,
+-        client: anthropic.AsyncAnthropic,
++        client: AsyncAnthropic,
+     ) -> tuple[bool, str]:
+         """Fallback: check reachability via messages.create."""
++        anthropic = load_anthropic_sdk()
+         model = self.models[0].id if self.models else "claude-opus-4-5"
+         try:
+             await client.messages.create(
+@@ -280,6 +288,8 @@ class AnthropicProvider(Provider):
+             "stream": True,
+         }
+         client = await run_sync_io(self._client, timeout=timeout)
++        anthropic = load_anthropic_sdk()
++
+         try:
+             resp = await client.messages.create(**body)
+             try:
+@@ -485,6 +495,8 @@ class AnthropicProvider(Provider):
+         """
+         log_model = sanitize_log_value(model_id)
+         client = await run_sync_io(self._client, timeout=timeout)
++        anthropic = load_anthropic_sdk()
++
+         try:
+             resp = await client.messages.create(
+                 model=model_id,
+@@ -590,6 +602,8 @@ class AnthropicProvider(Provider):
+         )
+         start_time = time.monotonic()
+         client = await run_sync_io(self._client, timeout=timeout)
++        anthropic = load_anthropic_sdk()
++
+         try:
+             resp = await client.messages.create(
+                 model=model_id,
+diff --git a/src/qwenpaw/providers/gemini_provider.py b/src/qwenpaw/providers/gemini_provider.py
+index e0de4959b11b7fe489173eb06aaeff8d3b030807..0c9098846b1c5b584c996ef41ee959d4ec485791 100644
+--- a/src/qwenpaw/providers/gemini_provider.py
++++ b/src/qwenpaw/providers/gemini_provider.py
+@@ -7,12 +7,10 @@ from __future__ import annotations
+ import copy
+ import logging
+ import time
++from types import ModuleType
+ from typing import Any, List
+ 
+ from agentscope.model import ChatModelBase
+-from google import genai
+-from google.genai import errors as genai_errors
+-from google.genai import types as genai_types
+ from pydantic import Field
+ 
+ from qwenpaw.providers.multimodal_prober import (
+@@ -36,6 +34,13 @@ from .capping_formatter import MAX_INLINE_MEDIA_BYTES
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _load_genai() -> ModuleType:
++    """Load the Gemini SDK only when a native operation needs it."""
++    from google import genai
++
++    return genai
++
++
+ def resolve_thinking_config(config: dict, parameters=None) -> dict:
+     """Preserve server defaults unless thinking was explicitly configured."""
+     config = dict(config)
+@@ -207,10 +212,11 @@ class GeminiProvider(Provider):
+         return dict(self.custom_headers) if self.custom_headers else {}
+ 
+     def _client(self, timeout: float = 10) -> Any:
++        genai = _load_genai()
+         headers = self._build_default_headers() or None
+         return genai.Client(
+             api_key=self.api_key,
+-            http_options=genai_types.HttpOptions(
++            http_options=genai.types.HttpOptions(
+                 timeout=int(timeout * 1000),
+                 headers=headers,
+             ),
+@@ -259,6 +265,7 @@ class GeminiProvider(Provider):
+ 
+     async def check_connection(self, timeout: float = 10) -> tuple[bool, str]:
+         """Check if Google Gemini provider is reachable."""
++        genai = await run_sync_io(_load_genai)
+         client = None
+         response = None
+         try:
+@@ -268,7 +275,7 @@ class GeminiProvider(Provider):
+             async for _ in response:
+                 break
+             return True, ""
+-        except genai_errors.APIError:
++        except genai.errors.APIError:
+             return (
+                 False,
+                 "Failed to connect to Google Gemini API. "
+@@ -314,6 +321,7 @@ class GeminiProvider(Provider):
+                 message="Empty model ID",
+             )
+ 
++        genai = await run_sync_io(_load_genai)
+         client = None
+         response = None
+         try:
+@@ -325,7 +333,7 @@ class GeminiProvider(Provider):
+             async for _ in response:
+                 break
+             return ModelConnectionResult(success=True)
+-        except genai_errors.APIError as exc:
++        except genai.errors.APIError as exc:
+             status = getattr(exc, "code", None) or getattr(
+                 exc,
+                 "status_code",
+@@ -466,21 +474,22 @@ class GeminiProvider(Provider):
+             self.base_url,
+         )
+         start_time = time.monotonic()
++        genai = await run_sync_io(_load_genai)
+         client = await run_sync_io(self._client, timeout=timeout)
+         try:
+             image_bytes = base64.b64decode(_PROBE_IMAGE_B64)
+             response = await client.aio.models.generate_content(
+                 model=model_id,
+                 contents=[
+-                    genai_types.Part(
+-                        inline_data=genai_types.Blob(
++                    genai.types.Part(
++                        inline_data=genai.types.Blob(
+                             mime_type="image/png",
+                             data=image_bytes,
+                         ),
+                     ),
+-                    genai_types.Part(text=_IMAGE_PROBE_PROMPT),
++                    genai.types.Part(text=_IMAGE_PROBE_PROMPT),
+                 ],
+-                config=genai_types.GenerateContentConfig(
++                config=genai.types.GenerateContentConfig(
+                     max_output_tokens=20,
+                 ),
+             )
+@@ -490,7 +499,7 @@ class GeminiProvider(Provider):
+                 model_id,
+                 start_time,
+             )
+-        except genai_errors.APIError as e:
++        except genai.errors.APIError as e:
+             elapsed = time.monotonic() - start_time
+             logger.warning(
+                 "Image probe error: model=%s type=%s msg=%s %.2fs",
+@@ -530,25 +539,26 @@ class GeminiProvider(Provider):
+             self.base_url,
+         )
+         start_time = time.monotonic()
++        genai = await run_sync_io(_load_genai)
+         client = await run_sync_io(self._client, timeout=timeout)
+         try:
+             response = await client.aio.models.generate_content(
+                 model=model_id,
+                 contents=[
+-                    genai_types.Part(
+-                        file_data=genai_types.FileData(
++                    genai.types.Part(
++                        file_data=genai.types.FileData(
+                             file_uri=_PROBE_VIDEO_URL,
+                             mime_type="video/mp4",
+                         ),
+                     ),
+-                    genai_types.Part(
++                    genai.types.Part(
+                         text=(
+                             "Does this contain moving content? "
+                             "Reply with ONLY 'yes' or 'no', nothing else."
+                         ),
+                     ),
+                 ],
+-                config=genai_types.GenerateContentConfig(
++                config=genai.types.GenerateContentConfig(
+                     max_output_tokens=10,
+                 ),
+             )
+@@ -575,7 +585,7 @@ class GeminiProvider(Provider):
+                 elapsed,
+             )
+             return result
+-        except genai_errors.APIError as e:
++        except genai.errors.APIError as e:
+             elapsed = time.monotonic() - start_time
+             logger.warning(
+                 "Video probe error: model=%s type=%s msg=%s %.2fs",
+@@ -610,8 +620,9 @@ class _GeminiChatModelCompat:
+         default_headers = kwargs.pop("default_headers", None)
+         extra_config_kwargs = kwargs.pop("extra_config_kwargs", None) or {}
+         if default_headers:
++            genai = _load_genai()
+             client_kwargs = dict(kwargs.get("client_kwargs") or {})
+-            client_kwargs["http_options"] = genai_types.HttpOptions(
++            client_kwargs["http_options"] = genai.types.HttpOptions(
+                 headers=default_headers,
+             )
+             kwargs["client_kwargs"] = client_kwargs
+diff --git a/src/qwenpaw/providers/model_error_policy.py b/src/qwenpaw/providers/model_error_policy.py
+index afdb5c7f558b5a15c215df30836933677618023e..24b2dc06c5e85f18eda52145b1f3858e306c2e54 100644
+--- a/src/qwenpaw/providers/model_error_policy.py
++++ b/src/qwenpaw/providers/model_error_policy.py
+@@ -3,10 +3,10 @@
+ 
+ from __future__ import annotations
+ 
++import sys
+ from dataclasses import dataclass
+ from typing import Literal
+ 
+-import anthropic
+ import httpx
+ import openai
+ 
+@@ -27,10 +27,6 @@ ModelErrorKind = Literal[
+     "unknown",
+ ]
+ 
+-_SDK_RATE_LIMIT_ERRORS = (
+-    openai.RateLimitError,
+-    anthropic.RateLimitError,
+-)
+ _SDK_TRANSIENT_ERRORS = (
+     httpx.NetworkError,
+     httpx.TimeoutException,
+@@ -38,9 +34,6 @@ _SDK_TRANSIENT_ERRORS = (
+     openai.APIConnectionError,
+     openai.APITimeoutError,
+     openai.InternalServerError,
+-    anthropic.APIConnectionError,
+-    anthropic.APITimeoutError,
+-    anthropic.InternalServerError,
+ )
+ 
+ 
+@@ -64,14 +57,31 @@ def _provider_error_codes(exc: Exception) -> set[str]:
+     return codes
+ 
+ 
++def _is_anthropic_error(exc: Exception, *names: str) -> bool:
++    """Check SDK types without importing it for errors from other providers."""
++    sdk = sys.modules.get("anthropic")
++    # Another thread may still be importing the SDK and its error classes.
++    return sdk is not None and any(
++        isinstance(exc, vars(sdk).get(name, ())) for name in names
++    )
++
++
+ def _is_sdk_rate_limit(exc: Exception) -> bool:
+     """Return whether an installed SDK identifies a rate-limit error."""
+-    return isinstance(exc, _SDK_RATE_LIMIT_ERRORS)
++    return isinstance(exc, openai.RateLimitError) or _is_anthropic_error(
++        exc,
++        "RateLimitError",
++    )
+ 
+ 
+ def _is_sdk_transient(exc: Exception) -> bool:
+     """Return whether an installed SDK identifies a transient failure."""
+-    return isinstance(exc, _SDK_TRANSIENT_ERRORS)
++    return isinstance(exc, _SDK_TRANSIENT_ERRORS) or _is_anthropic_error(
++        exc,
++        "APIConnectionError",
++        "APITimeoutError",
++        "InternalServerError",
++    )
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+diff --git a/src/qwenpaw/tauri/entry.py b/src/qwenpaw/tauri/entry.py
+index ad1c5faee55ecfd257243ea84c0fbce1da083ca0..1b61e43f6ca5d27295241b85528a54a9738002f6 100644
+--- a/src/qwenpaw/tauri/entry.py
++++ b/src/qwenpaw/tauri/entry.py
+@@ -3,6 +3,7 @@
+ 
+ from __future__ import annotations
+ 
++import gc
+ import logging
+ import multiprocessing as mp
+ import os
+@@ -12,14 +13,26 @@ from collections.abc import Sequence
+ 
+ import click
+ 
+-from qwenpaw.shutdown import HTTP_DRAIN_SECONDS
+-from qwenpaw.tauri.backend_guard import BackendInstance
+-from qwenpaw.tauri.env import (
++# The packaged server starts without arguments. Batch collections while
++# importing its long-lived module graph, leaving workers and CLI calls alone.
++_STARTUP_GC = None
++if (
++    __name__ == "__main__"
++    and getattr(sys, "frozen", False)
++    and len(sys.argv) == 1
++):
++    _STARTUP_GC = gc.get_threshold()
++    if 0 < _STARTUP_GC[0] < 10_000:
++        gc.set_threshold(10_000, *_STARTUP_GC[1:])
++
++from qwenpaw.shutdown import HTTP_DRAIN_SECONDS  # noqa: E402
++from qwenpaw.tauri.backend_guard import BackendInstance  # noqa: E402
++from qwenpaw.tauri.env import (  # noqa: E402
+     DESKTOP_APP_ENV,
+     DESKTOP_CORS_ORIGINS_ENV,
+     ensure_desktop_cors_origins,
+ )
+-from qwenpaw.tauri.sidecar_logging import install_sidecar_logging
++from qwenpaw.tauri.sidecar_logging import install_sidecar_logging  # noqa: E402
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -365,6 +378,8 @@ def _run_backend_server(
+         fastapi_app.state.uvicorn_server = server
+         fastapi_app.state.runtime_instance = instance
+         fastapi_app.state.runtime_clients = {}
++        if _STARTUP_GC is not None:
++            gc.set_threshold(*_STARTUP_GC)
+         instance.publish(port)
+ 
+         server.run(sockets=[backend_socket])
+diff --git a/tests/unit/app/routers/test_skills_router.py b/tests/unit/app/routers/test_skills_router.py
+index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..8e6b7daae92a01bbc83e1a4215da939ff04b24b6 100644
+--- a/tests/unit/app/routers/test_skills_router.py
++++ b/tests/unit/app/routers/test_skills_router.py
+@@ -21,7 +21,7 @@ from pathlib import Path
+ from unittest.mock import AsyncMock, MagicMock, patch
+ 
+ import pytest
+-from fastapi import FastAPI
++from fastapi import FastAPI, HTTPException, Request
+ from fastapi.testclient import TestClient
+ 
+ from qwenpaw.app.routers import skills as skills_module
+@@ -90,8 +90,6 @@ def test_list_skills_returns_workspace_specs(client, patch_get_agent):
+ 
+ 
+ def test_list_skills_404_when_agent_lookup_fails(client):
+-    from fastapi import HTTPException
+-
+     with patch(
+         "qwenpaw.app.agent_context.get_agent_for_request",
+         new=AsyncMock(
+@@ -155,6 +153,34 @@ def test_list_pool_skills_returns_pool_specs(client):
+ # ---------------------------------------------------------------------------
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "handler",
++    [
++        skills_module.start_install_from_hub,
++        skills_module.import_skill_pool_from_hub,
++    ],
++)
++async def test_direct_install_waits_for_market_failure(app, handler):
++    app.state.market_ready = asyncio.Event()
++    request = Request({"type": "http", "app": app})
++    body = skills_module.HubInstallRequest(
++        bundle_url="https://example.invalid/skill",
++        provider_key="custom-hub",
++    )
++    with patch.object(skills_module, "import_pool_skill_from_hub") as fetch:
++        task = asyncio.create_task(handler(body, request))
++        await asyncio.sleep(0)
++        assert not task.done()
++        app.state.market_startup_failed = True
++        app.state.market_ready.set()
++        with pytest.raises(HTTPException) as exc:
++            await asyncio.wait_for(task, timeout=5)
++        assert exc.value.status_code == 503
++        fetch.assert_not_awaited()
++        assert not skills_module._hub_install_tasks
++
++
+ def test_start_install_registers_task_and_returns_id(
+     client,
+     patch_get_agent,
+diff --git a/tests/unit/app/test_console_static_security.py b/tests/unit/app/test_console_static_security.py
+index cc51cc48608072c76aea34d353eda5f7e7c43d1c..30fdc07778c56b1f6bb4d0b9afd822545281fa28 100644
+--- a/tests/unit/app/test_console_static_security.py
++++ b/tests/unit/app/test_console_static_security.py
+@@ -1,5 +1,5 @@
+ # -*- coding: utf-8 -*-
+-"""Console static serving enforces resolved filesystem containment."""
++"""Console static serving and startup route priority."""
+ from __future__ import annotations
+ 
+ import os
+@@ -8,49 +8,17 @@ import sys
+ import textwrap
+ 
+ 
+-def test_console_static_symlinks_stay_within_build(tmp_path):
+-    console = tmp_path / "console"
+-    console.mkdir()
+-    (console / "index.html").write_text("console index")
+-    public = console / "logo.svg"
+-    public.write_text("public logo")
+-    private = tmp_path / "auth.json"
+-    private.write_text("private credentials")
+-    (console / "public-link.svg").symlink_to(public)
+-    (console / "private-link.svg").symlink_to(private)
+-    (console / "directory").mkdir()
+-    (console / "loop.svg").symlink_to("loop.svg")
++def _run_with_console(tmp_path, script):
+     env = {
+         **os.environ,
+-        "QWENPAW_CONSOLE_STATIC_DIR": str(console),
++        "QWENPAW_CONSOLE_STATIC_DIR": str(tmp_path / "console"),
+         "QWENPAW_WORKING_DIR": str(tmp_path / "work"),
+         "QWENPAW_SECRET_DIR": str(tmp_path / "secrets"),
++        "QWENPAW_AUTH_ENABLED": "false",
+         "QWENPAW_TELEMETRY_DISABLED": "1",
+     }
+     result = subprocess.run(
+-        [
+-            sys.executable,
+-            "-c",
+-            textwrap.dedent(
+-                """
+-                from pathlib import Path
+-                from qwenpaw.app import _app
+-
+-                endpoint = next(
+-                    route.endpoint for route in _app.app.routes
+-                    if getattr(route, "name", None)
+-                    == "qwenpaw_console_spa_catchall"
+-                )
+-                root = Path(_app._CONSOLE_STATIC_DIR)
+-                for name in ("logo.svg", "public-link.svg"):
+-                    assert Path(endpoint(name).path).resolve() == root / "logo.svg"
+-                assert Path(endpoint("private-link.svg").path) == root / "index.html"
+-                for name in ("../auth.json", "missing.svg", "directory", "loop.svg"):
+-                    assert Path(endpoint(name).path) == root / "index.html"
+-
+-                """,
+-            ),
+-        ],
++        [sys.executable, "-c", textwrap.dedent(script)],
+         env=env,
+         capture_output=True,
+         text=True,
+@@ -58,3 +26,111 @@ def test_console_static_symlinks_stay_within_build(tmp_path):
+         check=False,
+     )
+     assert result.returncode == 0, result.stdout + result.stderr
++
++
++def test_console_static_symlinks_stay_within_build(tmp_path):
++    console = tmp_path / "console"
++    console.mkdir()
++    (console / "index.html").write_text("console index")
++    public = console / "logo.svg"
++    public.write_text("public logo")
++    private = tmp_path / "auth.json"
++    private.write_text("private credentials")
++    (console / "qwenpaw.png").symlink_to(public)
++    (console / "online.svg").symlink_to(private)
++    (console / "directory").mkdir()
++    (console / "loop.svg").symlink_to("loop.svg")
++
++    _run_with_console(
++        tmp_path,
++        """
++        from pathlib import Path
++        from qwenpaw.app import _app
++
++        endpoint = next(
++            route.endpoint for route in _app.app.routes
++            if getattr(route, "name", None) == "qwenpaw_console_spa_catchall"
++        )
++        root = Path(_app._CONSOLE_STATIC_DIR)
++        for name in ("logo.svg", "qwenpaw.png"):
++            assert Path(endpoint(name).path).resolve() == root / "logo.svg"
++        assert Path(endpoint("online.svg").path) == root / "index.html"
++        for name in ("../auth.json", "missing.svg", "directory", "loop.svg"):
++            assert Path(endpoint(name).path) == root / "index.html"
++
++        from fastapi.testclient import TestClient
++
++        # The two early routes must enforce the same containment as the SPA.
++        client = TestClient(_app.app)
++        assert client.get("/qwenpaw.png").text == "public logo"
++        assert client.get("/online.svg").text == "console index"
++        assert client.get("/loop.svg").text == "console index"
++        """,
++    )
++
++
++def test_startup_routes_skip_general_api_matching(tmp_path):
++    console = tmp_path / "console"
++    assets = console / "assets"
++    assets.mkdir(parents=True)
++    (assets / "entry.js").write_text("console.log('entry');")
++    (console / "qwenpaw.png").write_bytes(b"logo")
++    (console / "online.svg").write_text("<svg/>")
++    (console / "extra.svg").write_text("extra")
++
++    _run_with_console(
++        tmp_path,
++        """
++        import os
++        from pathlib import Path
++        from unittest.mock import patch
++
++        from fastapi.testclient import TestClient
++        from starlette.routing import NoMatchFound
++
++        # An unrelated, unreadable entry must not break startup.
++        extra = Path(os.environ["QWENPAW_CONSOLE_STATIC_DIR"]) / "extra.svg"
++        is_file = Path.is_file
++
++        def check_file(path):
++            if path == extra:
++                raise PermissionError(path)
++            return is_file(path)
++
++        with patch.object(Path, "is_file", check_file):
++            from qwenpaw.app._app import app
++
++        for route in app.routes:
++            try:
++                route.url_path_for("auth_status")
++            except NoMatchFound:
++                continue
++            break
++        else:
++            raise AssertionError("Expected the auth status route")
++
++        client = TestClient(app)
++        with patch.object(
++            route,
++            "matches",
++            side_effect=AssertionError("Startup routes should match first"),
++        ):
++            response = client.get("/assets/entry.js")
++            assert response.status_code == 200
++            assert response.text == "console.log('entry');"
++
++            response = client.get("/qwenpaw.png")
++            assert response.status_code == 200
++            assert response.content == b"logo"
++
++            response = client.get("/online.svg")
++            assert response.status_code == 200
++            assert response.text == "<svg/>"
++
++            response = client.get("/api/healthz")
++            assert response.status_code == 503
++            assert response.json()["status"] == "starting"
++
++        assert client.get("/extra.svg").text == "extra"
++        """,
++    )
+diff --git a/tests/unit/app/test_startup_imports.py b/tests/unit/app/test_startup_imports.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e535bc30b0be798b8090c280098f4853930f38b
+--- /dev/null
++++ b/tests/unit/app/test_startup_imports.py
+@@ -0,0 +1,47 @@
++# -*- coding: utf-8 -*-
++"""Keep unused SDKs off the HTTP application import path."""
++
++import os
++import subprocess
++import sys
++import textwrap
++
++
++def test_app_import_does_not_load_inactive_sdks(tmp_path):
++    env = {
++        **os.environ,
++        "QWENPAW_WORKING_DIR": str(tmp_path / "work"),
++        "QWENPAW_SECRET_DIR": str(tmp_path / "secrets"),
++        "QWENPAW_DEPENDENCY_STATE_DIR": str(tmp_path / "dependencies"),
++        "QWENPAW_RUNNING_IN_CONTAINER": "true",
++        "QWENPAW_TELEMETRY_DISABLED": "true",
++    }
++    result = subprocess.run(
++        [
++            sys.executable,
++            "-c",
++            textwrap.dedent(
++                """
++                import sys
++                from qwenpaw.app._app import app
++                from qwenpaw.browser.runtime.links import link_for
++                from qwenpaw.providers.model_error_policy import (
++                    classify_model_error,
++                )
++
++                assert app is not None
++                assert link_for("playwright") is not None
++                assert classify_model_error(RuntimeError()).kind == "unknown"
++                sdks = {"anthropic", "google.genai", "playwright.async_api"}
++                loaded = sdks.intersection(sys.modules)
++                assert not loaded, f"Unexpected SDK imports: {sorted(loaded)}"
++                """,
++            ),
++        ],
++        env=env,
++        capture_output=True,
++        text=True,
++        timeout=60,
++        check=False,
++    )
++    assert result.returncode == 0, result.stdout + result.stderr
+diff --git a/tests/unit/plugins/test_loader_dep_probing.py b/tests/unit/plugins/test_loader_dep_probing.py
+index 39c77eda731e981ec9392cd22d5280068bcb98a1..4d96190a6291b351df06dcb084ebe88c9a7275f3 100644
+--- a/tests/unit/plugins/test_loader_dep_probing.py
++++ b/tests/unit/plugins/test_loader_dep_probing.py
+@@ -1315,6 +1315,70 @@ def test_dependency_sites_classify_batch_once(tmp_path, monkeypatch):
+             )
+ 
+ 
++@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
++def test_host_file_witness_resolves_like_pathlib(tmp_path):
++    from qwenpaw.plugins import python_backend as backend
++
++    real = tmp_path / "real"
++    (real / "pkg").mkdir(parents=True)
++    (real / "pkg/mod.py").write_text("x = 1\n")
++    (real / "other.py").write_text("y = 2\n")
++    (tmp_path / "linked").symlink_to(real)
++    (real / "pkg/alias.py").symlink_to("../other.py")
++    (real / "pkg/dangling.py").symlink_to(tmp_path / "missing.py")
++    resolve = backend._PathResolver()
++    for spelling in (
++        real / "pkg/mod.py",
++        tmp_path / "linked/pkg/mod.py",
++        tmp_path / "linked/pkg/alias.py",
++        real / "pkg/dangling.py",
++        real / "pkg/absent.py",
++        f"{tmp_path}/linked/pkg/../other.py",
++        f"{tmp_path}//real/./pkg/mod.py",
++    ):
++        assert resolve(spelling) == str(Path(spelling).resolve())
++
++    witness = backend._host_file_witness(
++        str(tmp_path / "linked/pkg/alias.py"),
++        (str(tmp_path / "linked/pkg"), str(real / "pkg/absent.py")),
++    )
++    # A missing location is witnessed through its nearest existing parent.
++    assert [item[0] for item in witness] == [
++        str((real / "other.py").resolve()),
++        str((real / "pkg").resolve()),
++        str((real / "pkg").resolve()),
++    ]
++    assert backend._is_within(str(real / "pkg/mod.py"), real)
++    assert backend._is_within(str(real), real)
++    assert not backend._is_within(str(tmp_path / "realm/mod.py"), real)
++
++
++@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
++def test_host_file_witness_follows_switched_parent(tmp_path, monkeypatch):
++    from qwenpaw.plugins import python_backend as backend
++
++    for release in ("v1", "v2"):
++        (tmp_path / release).mkdir()
++        (tmp_path / release / "mod.py").write_text(release)
++    current = tmp_path / "current"
++    current.symlink_to(tmp_path / "v1")
++    origin = str(current / "mod.py")
++    loaded = [("mod", (SimpleNamespace(__file__=origin), ()), origin)]
++
++    def switch_release(*_args):
++        current.unlink()
++        current.symlink_to(tmp_path / "v2")
++        return set()
++
++    monkeypatch.setattr(backend, "_stdlib_modules", switch_release)
++    (fact,) = backend._capture_host_module_facts(
++        tmp_path / "plugin",
++        loaded,
++        {},
++    )
++    assert fact.file_witness == backend._host_file_witness(origin)
++
++
+ @pytest.mark.asyncio
+ async def test_host_observation_reuses_only_scoped_raw_inputs(
+     tmp_path,
+@@ -1533,9 +1597,9 @@ async def test_host_dependency_observation_recovers_concurrent_imports(
+                 usage,
+                 token,
+             )
+-        assert (
+-            len(imported) == 2 and len(usage.pending_host_observations()) == 1
+-        )
++        assert len(imported) == 2
++        ((_, pending),) = usage.pending_host_observations()
++        assert [fact.name for fact in pending.facts] == [names[2]]
+         # Pending work survives module removal and admission withdrawal.
+         for name in names:
+             sys.modules.pop(name, None)
+diff --git a/tests/unit/providers/test_anthropic_provider.py b/tests/unit/providers/test_anthropic_provider.py
+index 4c04b17ebb46727335a2038f2378b397d463da0d..0d4091390f25d81844c5a8059cd3d5fe8c6cb67e 100644
+--- a/tests/unit/providers/test_anthropic_provider.py
++++ b/tests/unit/providers/test_anthropic_provider.py
+@@ -6,6 +6,9 @@ import time
+ from types import SimpleNamespace
+ from unittest.mock import AsyncMock
+ 
++import anthropic
++import httpx
++
+ import qwenpaw.providers.anthropic_provider as anthropic_provider_module
+ from qwenpaw.providers.anthropic_provider import AnthropicProvider
+ 
+@@ -131,16 +134,14 @@ async def test_check_connection_api_error_returns_false(monkeypatch) -> None:
+ 
+     class FakeModels:
+         async def list(self):
+-            raise RuntimeError("boom")
++            raise anthropic.APIConnectionError(
++                message="boom",
++                request=httpx.Request("GET", provider.base_url),
++            )
+ 
+     close = AsyncMock()
+     fake_client = SimpleNamespace(models=FakeModels(), close=close)
+     monkeypatch.setattr(provider, "_client", lambda timeout=5: fake_client)
+-    monkeypatch.setattr(
+-        anthropic_provider_module.anthropic,
+-        "APIError",
+-        Exception,
+-    )
+ 
+     ok, msg = await provider.check_connection(timeout=1.0)
+ 
+@@ -329,15 +330,13 @@ async def test_check_model_connection_api_error_returns_false(
+     class FakeMessages:
+         async def create(self, **kwargs):
+             _ = kwargs
+-            raise RuntimeError("failed")
++            raise anthropic.APIConnectionError(
++                message="failed",
++                request=httpx.Request("POST", provider.base_url),
++            )
+ 
+     fake_client = SimpleNamespace(messages=FakeMessages())
+     monkeypatch.setattr(provider, "_client", lambda timeout=5: fake_client)
+-    monkeypatch.setattr(
+-        anthropic_provider_module.anthropic,
+-        "APIError",
+-        Exception,
+-    )
+ 
+     ok, msg = await provider.check_model_connection(
+         "claude-3-5-haiku",
+@@ -488,9 +487,7 @@ async def test_try_video_source_400_returns_none(
+ ) -> None:
+     provider = _make_provider()
+ 
+-    class Fake400Error(
+-        anthropic_provider_module.anthropic.APIError,
+-    ):
++    class Fake400Error(anthropic.APIError):
+         def __init__(self):
+             self.status_code = 400
+             self.message = "bad"
+diff --git a/tests/unit/providers/test_gemini_provider.py b/tests/unit/providers/test_gemini_provider.py
+index 14cd15eb11cf63b29a9d53600c124152693a7d03..2c2db0ebeeabb9d81dbbd5bc6cecb407a88afca3 100644
+--- a/tests/unit/providers/test_gemini_provider.py
++++ b/tests/unit/providers/test_gemini_provider.py
+@@ -7,6 +7,7 @@ import copy
+ from types import SimpleNamespace
+ 
+ import pytest
++from google import genai
+ from google.genai import errors as genai_errors
+ from google.genai import types as genai_types
+ 
+@@ -38,7 +39,7 @@ def test_chat_model_configures_persistent_client_headers(monkeypatch) -> None:
+         captured.append(kwargs)
+         return fake_client
+ 
+-    monkeypatch.setattr(gemini_provider_module.genai, "Client", create_client)
++    monkeypatch.setattr(genai, "Client", create_client)
+ 
+     model = _make_provider(
+         custom_headers={"X-QwenPaw-Test": "enabled"},
+@@ -65,7 +66,7 @@ async def test_summary_limit_is_adapted_without_mutating_thinking(
+         aio=SimpleNamespace(models=FakeModels()),
+     )
+     monkeypatch.setattr(
+-        gemini_provider_module.genai,
++        genai,
+         "Client",
+         lambda **kwargs: fake_client,
+     )
+@@ -115,7 +116,7 @@ async def test_summary_thinking_override_is_concurrency_safe(
+         aio=SimpleNamespace(models=FakeModels()),
+     )
+     monkeypatch.setattr(
+-        gemini_provider_module.genai,
++        genai,
+         "Client",
+         lambda **kwargs: fake_client,
+     )

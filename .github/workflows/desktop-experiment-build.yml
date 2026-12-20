@@ -1,4 +1,4 @@
-name: "Desktop experiment • package controlled Chat render and composer alternatives"
+name: "Desktop experiment • package upstream and PR 8804 for acceptance"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -7,16 +7,19 @@ permissions:
   contents: read
 jobs:
   build:
-    name: Package ${{ matrix.id }}
+    name: Package ${{ matrix.id }} ${{ matrix.variant }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {id: linux, os: ubuntu-24.04, suffix: 'linux-*.deb'}
-          - {id: windows, os: windows-latest, suffix: 'Windows-setup.exe'}
-          - {id: macos, os: macos-26-intel, suffix: 'macOS.zip'}
+          - {id: linux, os: ubuntu-24.04, suffix: 'linux-*.deb', variant: main}
+          - {id: linux, os: ubuntu-24.04, suffix: 'linux-*.deb', variant: pr}
+          - {id: windows, os: windows-latest, suffix: 'Windows-setup.exe', variant: main}
+          - {id: windows, os: windows-latest, suffix: 'Windows-setup.exe', variant: pr}
+          - {id: macos, os: macos-26-intel, suffix: 'macOS.zip', variant: main}
+          - {id: macos, os: macos-26-intel, suffix: 'macOS.zip', variant: pr}
     defaults:
       run:
         working-directory: q
@@ -36,7 +39,7 @@ jobs:
         with:
           path: q
           repository: agentscope-ai/QwenPaw
-          ref: f65222a16f2fb5e67b7c99c20ee54d2db9acbe37
+          ref: b00e36b07a8c96d7ec9053bf9efcf50ee7e7bde9
           persist-credentials: false
           submodules: recursive
       - uses: actions/setup-python@v5
@@ -44,12 +47,19 @@ jobs:
           python-version: '3.11'
       - name: Add benchmark instrumentation to temporary checkout
         run: |
-          test "$(git rev-parse HEAD)" = "f65222a16f2fb5e67b7c99c20ee54d2db9acbe37"
+          test "$(git rev-parse HEAD)" = "b00e36b07a8c96d7ec9053bf9efcf50ee7e7bde9"
           git log -1 --format='%H %s'
-          test "$(git hash-object src/qwenpaw/plugins/python_backend.py)" = 0ed9eccf372f756db9b12bc5bafe0b6448e388c4
-          QP_BUILD_UI=1 python ../benchmark/native_patch.py
+          expected=bfb99989a8acaabeff29fd05b1307dcf2a5f8e8e
+          if [ "${{ matrix.variant }}" = pr ]; then
+            git -C .. show HEAD:benchmark/acceptance.patch | git apply --index -
+            expected=561781f1f217bb1098c2dc7c45b8c29a67a98150
+          fi
+          echo "Product tree $(git write-tree)"
+          test "$(git write-tree)" = "$expected"
+          git diff --cached --check
+          git diff --cached --stat
+          python ../benchmark/native_patch.py
           git diff --stat
-          python -m compileall -q src/qwenpaw/_qp_trace.py
           git diff --check
           mkdir -p dist
       - if: runner.os == 'Linux'
@@ -121,7 +131,7 @@ jobs:
         if: failure()
         with:
           path: q/dist/diagnose-mac.tar
-          name: mac-intermediate
+          name: mac-intermediate-${{ matrix.variant }}
           retention-days: 1
           compression-level: 1
           if-no-files-found: ignore
@@ -129,7 +139,7 @@ jobs:
         run: python -c "import sys,hashlib; print(hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest(),sys.argv[1])" dist/QwenPaw-Tauri-*-${{ matrix.suffix }}
       - uses: actions/upload-artifact@v4
         with:
-          name: stage-probe-${{ matrix.id }}
+          name: accept-${{ matrix.id }}-${{ matrix.variant }}
           path: q/dist/QwenPaw-Tauri-*-${{ matrix.suffix }}
           compression-level: 0
           retention-days: 7
