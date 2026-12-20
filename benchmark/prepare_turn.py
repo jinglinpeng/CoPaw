@@ -344,6 +344,8 @@ class _RequestClock:
         verb = scope["method"]
         if path.endswith("/chats") and verb in ("POST", "OPTIONS"):
             label = "create"
+        elif path.endswith("/chats") and verb=="GET":
+            label = "list"
         elif "/chats/" in path and path.endswith("/thinking"):
             label = "view"
         elif path.endswith("/console/chat"):
@@ -396,6 +398,86 @@ market=sub(market,'        assert session.closed','''        assert session.clos
             except Exception as exc:
                 _qp_trace.mark('schemaIssue:'+type(exc).__name__)''')
 install('app/routers/market.py',market)
+
+
+# Time the actual registry loads, writes and catalog paths in worker threads.
+# Labels never contain chat IDs or content.
+ledger = r'''
+import time as _registry_time
+from qwenpaw import _qp_trace as _registry_probe
+
+def _registry_op(label):
+    def wrapper(func):
+        def observed(*args, **kwargs):
+            t = _registry_time.time_ns() // 1000000
+            c = _registry_time.thread_time_ns()
+            n = _registry_time.perf_counter_ns()
+            value = func(*args, **kwargs)
+            us = (_registry_time.perf_counter_ns() - n) // 1000
+            cpu = (_registry_time.thread_time_ns() - c) // 1000
+            if "reportSent" not in _registry_probe._samples:
+                _registry_probe._samples[f"ledger:{label}:{us}:{cpu}:{n}"] = t
+            return value
+        observed.__qualname__ = func.__qualname__
+        return observed
+    return wrapper
+'''
+
+path = "app/chats/repo/json_repo.py"
+src = read(path)
+src = sub(src, "logger = logging.getLogger(__name__)", ledger + '''
+_read = _registry_op("decode")(read_json)
+_validate = _registry_op("validate")(ChatsFile.model_validate)
+_encode = _registry_op("encode")(write_json_atomic)
+logger = logging.getLogger(__name__)
+''')
+src = sub(src, '        raw = read_json(self._path)', '        raw = _read(self._path)')
+src = sub(src, '        result = ChatsFile.model_validate(raw)', '        result = _validate(raw)')
+src = sub(src, '    def _load_sync(', '    @_registry_op("load")\n    def _load_sync(')
+src = sub(src, '    def _save_sync(', '    @_registry_op("save")\n    def _save_sync(')
+src = sub(src, '''        write_json_atomic(
+            self._path,
+            chats_file.model_dump(mode="json"),
+            sort_keys=True,''', '''        _encode(
+            self._path,
+            chats_file.model_dump(mode="json"),
+            indent=None if "c" in _registry_probe.trial else 2,
+            sort_keys=True,''')
+install(path,src)
+
+path = "app/chats/transcript_catalog.py"
+src = read(path)
+src = sub(src, "logger = logging.getLogger(__name__)", ledger+"\nlogger = logging.getLogger(__name__)")
+src = sub(src,'    def _rebuild_from_chats(', '    @_registry_op("rebuild")\n    def _rebuild_from_chats(')
+src = sub(src,'    def _chat_spec(', '    @_registry_op("spec")\n    def _chat_spec(')
+install(path,src)
+
+# Exercise only the default JSON repository under the original manager lock.
+# No persistent snapshot, no shared mutable state across requests.
+path = "app/chats/manager.py"
+src = read(path)
+start = src.index('    async def create_chat(self, spec: ChatSpec)')
+end = src.index('    async def _validate_group_id_locked',start)
+section = src[start:end]
+section = sub(section, '        async with self._lock:', '''        from qwenpaw import _qp_trace
+        async with self._lock:
+            one = await self._repo.load() if "r" in _qp_trace.trial else None''')
+section = section.replace('(await self._repo.load()).chats','(one if one is not None else await self._repo.load()).chats')
+section = sub(section,'            await self._validate_group_id_locked(spec.group_id)', '''            if one is None:
+                await self._validate_group_id_locked(spec.group_id)
+            elif spec.group_id not in {group.id for group in one.groups}:
+                raise ValueError(f"Unknown chat group: {spec.group_id}")''')
+section = sub(section,'            await self._repo.upsert_chat(spec)', '''            if one is None:
+                await self._repo.upsert_chat(spec)
+            else:
+                for index, old in enumerate(one.chats):
+                    if old.id == spec.id:
+                        one.chats[index] = spec
+                        break
+                else:
+                    one.chats.append(spec)
+                await self._repo.save(one)''')
+install(path,src[:start]+section+src[end:])
 
 path='tauri/entry.py'
 src=read(path)

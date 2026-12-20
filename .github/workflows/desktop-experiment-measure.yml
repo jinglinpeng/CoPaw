@@ -1,4 +1,4 @@
-name: "Desktop experiment • separate module loading from execution and HTTP from WebView scheduling"
+name: "Desktop experiment • scale the archived chat registry with a fixed empty sidebar"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,11 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50082650180, lane: layers}
+          - {id: windows, os: windows-latest, source: 50082650180, lane: catalog}
 
-          - {id: macos, os: macos-26-intel, source: 50082650180, lane: layers}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: catalog}
 
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: layers}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: catalog}
 
     env:
       PYTHONUTF8: '1'
