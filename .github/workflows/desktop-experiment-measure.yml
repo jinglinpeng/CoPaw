@@ -1,4 +1,4 @@
-name: "Desktop experiment • isolate chat rendering and confirm across independent machines • windows"
+name: "Desktop experiment • measure chat rendering on the signed Intel test app"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,8 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50565398866, lane: factorial}
-          - {id: windows, os: windows-latest, source: 50565398866, lane: replicate}
+
+          - {id: macos, os: macos-26-intel, source: 50565398866, lane: factorial}
+          - {id: macos, os: macos-26-intel, source: 50565398866, lane: replicate}
 
     env:
       PYTHONUTF8: '1'
@@ -52,15 +53,16 @@ jobs:
           python -m pip install httpx psutil
           python -m py_compile benchmark/native_runner.py
           node --check benchmark/native_window.js
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ matrix.source }}
-          name: stage-probe-${{ matrix.id }}
-          path: dist
-      - name: Verify archive identity
+      - name: Download and verify the immutable Actions artifact before extracting the Intel package
         shell: bash
-        run: python -c "import sys,hashlib; d=hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest();print(d,sys.argv[1]);assert d=={'Windows':'f9933df399fb503918bea4cb2478a5292e90262fea7ca8f160f883d981299970','macOS':'64b05fe65420fdc64d110fa9387fa17a1541018d2c88f5bea53e9d886856dbfa','Linux':'b77d9cf8f183040336359741c21bc77e87be002dc87a0a5f039f8e49197f12b3'}[sys.argv[2]]" dist/QwenPaw-Tauri-* "$RUNNER_OS"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17342596862/zip" > native-artifact.zip
+          echo '3737e0466c735026555aff7b7355946110f64bb3b6fb594bf45f393aab54cb8d  native-artifact.zip' | shasum -a 256 -c -
+          mkdir dist
+          unzip -q native-artifact.zip 'QwenPaw-Tauri-*-macOS.zip' -d dist
+          python -c "import sys,hashlib;print(hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest(),sys.argv[1])" dist/QwenPaw-Tauri-*-macOS.zip
       - name: Install Debian package with its declared dependencies
         if: runner.os == 'Linux'
         shell: bash
