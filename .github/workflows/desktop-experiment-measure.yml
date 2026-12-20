@@ -1,4 +1,4 @@
-name: "Desktop experiment • measure chat rendering on the signed Intel test app"
+name: "Desktop experiment • locate event loop stalls by callback and main thread stack"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,9 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - {id: windows, os: windows-latest, source: 50565398866, lane: loop}
 
-          - {id: macos, os: macos-26-intel, source: 50565398866, lane: factorial}
-          - {id: macos, os: macos-26-intel, source: 50565398866, lane: replicate}
+          - {id: macos, os: macos-26-intel, source: 50565398866, lane: loop}
+
+          - {id: linux, os: ubuntu-24.04, source: 50565398866, lane: loop}
 
     env:
       PYTHONUTF8: '1'
@@ -53,7 +55,19 @@ jobs:
           python -m pip install httpx psutil
           python -m py_compile benchmark/native_runner.py
           node --check benchmark/native_window.js
+      - uses: actions/download-artifact@v4
+        if: runner.os != 'macOS'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.source }}
+          name: stage-probe-${{ matrix.id }}
+          path: dist
+      - name: Verify archive identity
+        if: runner.os != 'macOS'
+        shell: bash
+        run: python -c "import sys,hashlib; d=hashlib.file_digest(open(sys.argv[1], 'rb'),'sha256').hexdigest();print(d,sys.argv[1]);assert d=={'Windows':'f9933df399fb503918bea4cb2478a5292e90262fea7ca8f160f883d981299970','Linux':'6afe5c4a26a9c8b9be881d8402afe84389b5d9ef23a863001d85c598cfa573ab'}[sys.argv[2]]" dist/QwenPaw-Tauri-* "$RUNNER_OS"
       - name: Download and verify the immutable Actions artifact before extracting the Intel package
+        if: runner.os == 'macOS'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

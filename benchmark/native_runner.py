@@ -945,6 +945,10 @@ def measure(i,v,kind):
                 for k in marks:
                     print('MOD_COUNT',v,k,len(data.get(k,())),flush=True)
                 snapshots[v]=data
+        loop_data = {k:v for k,v in p.items() if k.startswith(('maintrace:','slowcb:','routing:'))}
+        payload = json.dumps(loop_data,separators=(',',':'))
+        for pos in range(0,len(payload),6200):
+            print('RENDER',label,pos,payload[pos:pos+6200],flush=True)
         edge = {k:v for k,v in p.items() if k.startswith('edge_')}
         print('EDGE', label, json.dumps(edge,separators=(',',':')),flush=True)
         flow = []
@@ -1063,26 +1067,9 @@ def flags(mask):
 def combo(mask):
     return 'TQEX'+flags(mask)+'5'
 
-if PHASE=='replicate':
-    # A separate machine for verification of the smaller change, both
-    # without model prefetch and with the previously measured startup bundle.
-    arms=['TQEX','TQEXam','TQEXh5','TQEXham5']
-    design(arms,'now',8)
-    design(arms[:2],'typed',6)
-    traced=(arms[0],arms[-1])
-else:
-    arms=[combo(i) for i in range(16)]
-    order=[0,15,9,6,3,12,10,5,4,11,2,13,7,8,14,1]
-    for i,seq in enumerate((order,order[::-1]),1):
-        for j in seq:
-            run(i,arms[j],'now')
-    for i in range(3,9):
-        for j in ([15,0] if i%2 else [0,15]):
-            run(i,arms[j],'now')
-    for i in range(1,3):
-        for j in ([0,3,15,8] if i==1 else [8,15,3,0]):
-            run(i,'TQEXv'+flags(j)+'5','inspect')
-    traced=('TQEX5','TQEXamso5')
+arms=['TQEX','TQEXham5']
+design(arms,'now',4)
+traced=tuple(arms)
 snapshots={}
 schemas={}
 for i,v in enumerate(traced,1):
