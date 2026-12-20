@@ -1,4 +1,4 @@
-name: "Desktop experiment • scale the archived chat registry with a fixed empty sidebar"
+name: "Desktop experiment • test the packaged build hooks and first resource access"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,11 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50082650180, lane: catalog}
+          - {id: windows, os: windows-latest, source: 50082650180, lane: packaging}
 
-          - {id: macos, os: macos-26-intel, source: 50082650180, lane: catalog}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: packaging}
 
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: catalog}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: packaging}
 
     env:
       PYTHONUTF8: '1'
@@ -200,6 +200,40 @@ jobs:
           add("stage_clock", "import sys,time\nsys._qp_start=[('firstHook', time.time_ns()//1000000)]")
           for hook in hooks:
               src=next((p/(hook+'.py')).read_text(encoding='utf8') for p in rthdirs if (p/(hook+'.py')).is_file())
+              # The original runtime hook imports setuptools only to choose
+              # its pre-60 vs 60+ default. Confirm the installed version
+              # again inside the same backend after the timed probes.
+              if hook == 'pyi_rth_setuptools':
+                  assert 'setuptools' in pyz.toc and '_distutils_hack' in pyz.toc
+                  major="setuptools_major = int(setuptools.__version__.split('.')[0])"
+                  assert src.count(major)==1 and src.count('        import setuptools\n')==1
+                  alt=src.replace('        import setuptools\n','').replace(major,'setuptools_major = 60')
+                  src=('import os\nif "s" in os.environ.get("QP_TRIAL",""):\n'
+                       +textwrap.indent(alt,'    ')+'\nelse:\n'+textwrap.indent(src,'    '))
+              elif hook == 'pyi_rth_pkgres':
+                  # Diagnostic only. Run the same hook as soon as the frozen
+                  # module finishes loading, still inside the import lock.
+                  assert 'pkg_resources' in pyz.toc
+                  tail='\n_pyi_rthook()\ndel _pyi_rthook'
+                  assert src.count(tail)==1
+                  src=src.replace(tail,'\n'+textwrap.dedent("""
+                      import os, sys, pyimod02_importers
+                      if "p" in os.environ.get("QP_TRIAL","") and "pkg_resources" not in sys.modules:
+                          def _arm_first_resources(cls, register):
+                              execute=cls.exec_module
+                              def on_load(self, module):
+                                  if module.__name__ != "pkg_resources":
+                                      return execute(self, module)
+                                  execute(self, module)
+                                  cls.exec_module=execute
+                                  register()
+                              cls.exec_module=on_load
+                          _arm_first_resources(pyimod02_importers.PyiFrozenLoader, _pyi_rthook)
+                          del _arm_first_resources
+                      else:
+                          _pyi_rthook()
+                      del _pyi_rthook
+                  """))
               add(hook,src)
               stage = hook.removeprefix("pyi_rth_")
               add("clock_"+stage, f"import sys,time\nsys._qp_start.append(('hook_{stage}',time.time_ns()//1000000))")
