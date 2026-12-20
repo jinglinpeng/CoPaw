@@ -945,7 +945,7 @@ def measure(i,v,kind):
                 for k in marks:
                     print('MOD_COUNT',v,k,len(data.get(k,())),flush=True)
                 snapshots[v]=data
-        loop_data = {k:v for k,v in p.items() if k.startswith(('maintrace:','slowcb:','routing:'))}
+        loop_data = {k:v for k,v in p.items() if k.startswith(('access:','routing:'))}
         payload = json.dumps(loop_data,separators=(',',':'))
         for pos in range(0,len(payload),6200):
             print('RENDER',label,pos,payload[pos:pos+6200],flush=True)
@@ -1067,8 +1067,11 @@ def flags(mask):
 def combo(mask):
     return 'TQEX'+flags(mask)+'5'
 
-arms=['TQEX','TQEXham5']
-design(arms,'now',4)
+arms=['TQEXham5','TQEXhamw5']
+design(arms,'now',6)
+for i in range(1,5):
+    for v in (['TQEXam','TQEXamw'] if i%2 else ['TQEXamw','TQEXam']):
+        run(i,v,'now')
 traced=tuple(arms)
 snapshots={}
 schemas={}

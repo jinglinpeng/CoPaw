@@ -1,4 +1,4 @@
-name: "Desktop experiment • locate event loop stalls by callback and main thread stack"
+name: "Desktop experiment • isolate first SDK resource access without changing model discovery"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,11 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50565398866, lane: loop}
+          - {id: windows, os: windows-latest, source: 50565398866, lane: resource}
 
-          - {id: macos, os: macos-26-intel, source: 50565398866, lane: loop}
+          - {id: macos, os: macos-26-intel, source: 50565398866, lane: resource}
 
-          - {id: linux, os: ubuntu-24.04, source: 50565398866, lane: loop}
+          - {id: linux, os: ubuntu-24.04, source: 50565398866, lane: resource}
 
     env:
       PYTHONUTF8: '1'

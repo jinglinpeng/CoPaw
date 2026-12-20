@@ -317,6 +317,29 @@ for key in ['mcp','mcp_oauth','mcp_plugin','tools','plugins','checkpoints']:
     old=f'from .{key} import router as {key}_router'
     src=sub(src,old,'from . import '+key+'_router')
 install(path,src)
+# Measure first access to the SDK resource without changing the HTTP client,
+# request parameters, credentials, retry policy or cleanup.
+resource_path="providers/openai_provider.py"
+provider=read(resource_path)
+line='            payload = await client.models.list(timeout=timeout)'
+assert provider.count(line)==2
+replacement='''            from qwenpaw import _qp_trace as _res
+            import sys as _sys
+            import time as _rt
+            def get_models():
+                start=_rt.time_ns()//1000000
+                before=set(_sys.modules)
+                view=client.models
+                end=_rt.time_ns()//1000000
+                fresh=[k for k in set(_sys.modules)-before if k.startswith("openai.")]
+                name=self.id if self.id in ("ollama","lmstudio") else "other"
+                groups=sum(k.startswith('openai.resources.') for k in fresh)
+                _res._samples[f"access:{name}:{end-start}:{len(fresh)}:{groups}"]=start
+                return view
+            models=await run_sync_io(get_models) if "w" in _res.trial else get_models()
+            payload = await models.list(timeout=timeout)'''
+install(resource_path,provider.replace(line,replacement))
+
 path='app/_app.py'
 src=read(path)
 src=sub(src,'app.include_router(api_router, prefix="/api")','''if 'K' in _qp.trial:
@@ -333,49 +356,6 @@ if 'P' in _qp.trial:
 
 # The same outer ASGI timer in every arm. Record only known routes and no bodies.
 src += '''
-
-# Record slow loop callbacks and sample only their owner thread. No arguments,
-# user payloads, local variables or absolute paths are collected.
-import asyncio as _event
-import time as _wall
-import sys as _runtime
-import threading as _thread
-_original = _event.Handle._run
-def _timed_callback(handle):
-    if "reportSent" in _qp._samples:
-        return _original(handle)
-    before=_wall.perf_counter_ns()
-    cpu=_wall.thread_time_ns()
-    try:
-        return _original(handle)
-    finally:
-        elapsed=(_wall.perf_counter_ns()-before)//1000
-        if elapsed>=18000:
-            used=(_wall.thread_time_ns()-cpu)//1000
-            at=_wall.time_ns()//1000000-elapsed//1000
-            cb=getattr(handle,"_callback",None)
-            owner=getattr(cb,"__self__",None)
-            target=owner.get_coro() if isinstance(owner,_event.Task) else cb
-            name=getattr(target,"__qualname__",type(target).__name__)
-            _qp._samples[f"slowcb:{elapsed}:{used}:{name}:{before}"]=at
-
-def _pulse_thread(tid):
-    for j in range(700):
-        if "reportSent" in _qp._samples:
-            break
-        ptr=_runtime._current_frames().get(tid)
-        if ptr is None: break
-        instant=_wall.time_ns()//1000000
-        names=[]
-        while ptr is not None and len(names)<14:
-            mod=ptr.f_globals.get("__name__","?").split(".")[-1]
-            names.append(f"{mod}.{ptr.f_code.co_name}@{ptr.f_lineno}")
-            ptr=ptr.f_back
-        _qp._samples["maintrace:"+str(j)+":"+"|".join(names)]=instant
-        _wall.sleep(0.010)
-
-_event.Handle._run=_timed_callback
-
 class _RequestClock:
     def __init__(self, app):
         self.app = app
@@ -401,7 +381,6 @@ class _RequestClock:
                 _qp._samples[f"sent:{idx}"] = nano()//1000000
         send = reply
         if idx == 1:
-            _thread.Thread(target=_pulse_thread,args=(_thread.get_ident(),),daemon=True).start()
             import asyncio as aio
             loop = aio.get_running_loop()
             def beat(n=0):
