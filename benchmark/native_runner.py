@@ -575,6 +575,8 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                         for part in segment[4]:
                             part[0]-=start
             if not prime:
+                v = perf.get('visual',{})
+                assert v.get('log') and any(x[0]=='page' for x in v['log']), 'no page measurements'
                 ui = perf.pop('ui',None)
                 if ui:
                     payload = json.dumps(ui,separators=(',',':'))
@@ -945,6 +947,14 @@ def measure(i,v,kind):
                 snapshots[v]=data
         edge = {k:v for k,v in p.items() if k.startswith('edge_')}
         print('EDGE', label, json.dumps(edge,separators=(',',':')),flush=True)
+        flow = []
+        for k, at in p.items():
+            if k.startswith('wire:') and at <= t['reply']:
+                _,idx,channel,verb,path = k.split(':',4)
+                flow.append([int(channel),verb,path,at,p.get('sent:'+idx)])
+        beats = sorted(v for k,v in p.items() if k.startswith('tick:') and v<=t['reply'])
+        gaps = [[a,b] for a,b in zip(beats, beats[1:]) if b-a>45]
+        print('FLOW',label,json.dumps(dict(server=flow, ui=[q for q in net if q[2]<=t['reply']], gaps=gaps),separators=(',',':')),flush=True)
         records=next(k.split(':') for k in p if k.startswith('loaded:'))
         row.update(hits=int(records[1]), calls=int(records[2]), codeMS=int(records[3])/1000)
         for k in ('alloc','configView'):
@@ -1045,16 +1055,37 @@ for method in ('zip','raw'):
     archives[method]=(str(file.resolve()), hashlib.sha256(data).hexdigest())
     print('STARTUP_SET',method,len(packed),len(data),archives[method][1],flush=True)
 del packed, data
-arms=['TQEX5','TQEXj5','TQEXb5']
-for i,order in enumerate([[0,1,2],[2,1,0],[1,2,0],[0,2,1],[2,0,1],[1,0,2]],1):
-    for j in order:
-        run(i,arms[j],'now')
-    if i%2==0:
-        for k in range(3):
-            run(i//2,arms[(i//2+k)%3].replace("X","Xv"),'inspect')
+# Paired complete 2^4 matrix. Reverse the order in block 2.
+# Confirm the combined change separately with AB/BA pairs.
+def flags(mask):
+    return ''.join(x for i,x in enumerate('amso') if mask & (1<<i))
+
+def combo(mask):
+    return 'TQEX'+flags(mask)+'5'
+
+if PHASE=='replicate':
+    # A separate machine for verification of the smaller change, both
+    # without model prefetch and with the previously measured startup bundle.
+    arms=['TQEX','TQEXam','TQEXh5','TQEXham5']
+    design(arms,'now',8)
+    design(arms[:2],'typed',6)
+    traced=(arms[0],arms[-1])
+else:
+    arms=[combo(i) for i in range(16)]
+    order=[0,15,9,6,3,12,10,5,4,11,2,13,7,8,14,1]
+    for i,seq in enumerate((order,order[::-1]),1):
+        for j in seq:
+            run(i,arms[j],'now')
+    for i in range(3,9):
+        for j in ([15,0] if i%2 else [0,15]):
+            run(i,arms[j],'now')
+    for i in range(1,3):
+        for j in ([0,3,15,8] if i==1 else [8,15,3,0]):
+            run(i,'TQEXv'+flags(j)+'5','inspect')
+    traced=('TQEX5','TQEXamso5')
 snapshots={}
 schemas={}
-for i,v in enumerate(('TQEX5','TQEXb5'),1):
+for i,v in enumerate(traced,1):
     run(i,v,'trace')
     data=snapshots.get(v,{})
     for stage in ('env','publish','agents','post','beforeQuery','after'):
@@ -1069,7 +1100,7 @@ for i,v in enumerate(('TQEX5','TQEXb5'),1):
         groups[group]=groups.get(group,0)+int(fields[1])
     print('ORIGINS',v,json.dumps(sorted(groups.items(),key=lambda item:-item[1])[:35]),flush=True)
 for stage in ('publish','beforeQuery','after'):
-    left,right=[set(snapshots.get(v,{}).get(stage,())) for v in ('TQEX5','TQEXb5')]
+    left,right=[set(snapshots.get(v,{}).get(stage,())) for v in traced]
     print('EQUAL_SET',stage,len(left),len(right),sorted(left-right)[:20],sorted(right-left)[:20],flush=True)
 print('API_PATHS',json.dumps([len(s['paths']) for s in schemas.values()]),flush=True)
 assert len(schemas)==2 and len({tuple(sorted(s['paths'])) for s in schemas.values()})==1

@@ -53,6 +53,41 @@
   }
 
 
+
+  const visual={log:[],shape:[]};
+  window.__qpProfiler=!cfg.init && cfg.lane.includes('v');
+  const firstClock=performance.now();
+  window.__qpUiTrial={flags:cfg.lane,note(kind){
+    if(finished || visual.log.length>400)return;
+    const phase=(!t.input?'before':!t.send?'input':!t.created?'alloc':!t.checked?'render':!t.finalPost?'gate':'reply');
+    visual.log.push([kind,phase,Math.round((performance.now()-firstClock)*10)/10]);
+  }};
+  function shape(){
+    const bottom=document.querySelector('[class$="-sender-content-bottom"]');
+    if(!bottom)return null;
+    const items=Array.from(bottom.querySelectorAll('[data-composer-responsive-item]'));
+    return [bottom.clientWidth,bottom.dataset.composerOverflow,items.map(x=>[x.dataset.composerResponsiveItem,x.dataset.composerResizing,Math.round(x.getBoundingClientRect().width)]),!!has(cfg.input),!!has(cfg.button)];
+  }
+  const paint=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+  async function testToolbar(){
+    visual.shape.push(shape());
+    if(!window.__qpProfiler)return;
+    const bottom=document.querySelector('[class$="-sender-content-bottom"]');
+    if(!bottom)return;
+    const old=bottom.getAttribute('style');
+    try{
+      bottom.style.setProperty('width','137px','important');
+      bottom.style.setProperty('max-width','137px','important');
+      await paint();
+      visual.shape.push(shape());
+    }finally{
+      if(old===null)bottom.removeAttribute('style');else bottom.setAttribute('style',old);
+    }
+    await paint();
+    visual.shape.push(shape());
+    visual.replyStillVisible=query('.qwenpaw-bubble.qwenpaw-bubble-start').some(el=>visible(el)&&el.innerText.includes(cfg.reply));
+  }
+
   const ui = {renders:[],tasks:[],reads:{},slow:[],errors:0};
   if(!cfg.init && cfg.lane.includes('j'))cfg.pause=1000;
   if(!cfg.init && cfg.lane.includes('v')) {
@@ -112,7 +147,7 @@
       }
       return arr.slice(0,15);
     };
-    window.__REACT_DEVTOOLS_GLOBAL_HOOK__={supportsFiber:true,checkDCE(){},inject(r){ui.version=r.version;return 1},
+    window.__REACT_DEVTOOLS_GLOBAL_HOOK__={supportsFiber:true,checkDCE(){},inject(r){ui.version=r.version;ui.bundle=r.bundleType;return 1},
       onCommitFiberUnmount(){},onPostCommitFiberRoot(){},
       onCommitFiberRoot(_,root){
         if(!live()||ui.renders.length>=110)return;
@@ -138,7 +173,7 @@
             if(types[id][3]||types[id][1]>20000||f.memoizedProps?.options?.sender){
               const dif=a?changes(f.memoizedState,a.memoizedState):[];
               const attrs=Object.keys(f.memoizedProps||{}).filter(k=>!Object.is(f.memoizedProps[k],a?.memoizedProps?.[k])).slice(0,5);
-              anchors.push([id,attrs,dif]);totals[id][2]++;
+              anchors.push([id,attrs,dif,round(f.actualDuration||0)]);totals[id][2]++;
             }
           }
           if(a && a.child===f.child)return;
@@ -147,7 +182,7 @@
         try{
           visit(root.current);
           const top=[...counts].sort((x,y)=>y[1]-x[1]).slice(0,4);
-          ui.renders.push([at,task,phase(),work,mounts,host,round(ms()-start),top,anchors.slice(0,6)]);
+          ui.renders.push([at,task,phase(),work,mounts,host,round(ms()-start),top,anchors.slice(0,6),round(root.current.actualDuration||0)]);
         }catch{ui.errors++}
       }};
     ui.finish=()=>{
@@ -246,6 +281,8 @@
       const perf = {spans, loaf, longAvailable: supported.includes('longtask'),
         framesAvailable: supported.includes('long-animation-frame')};
       if(ui.finish){ui.finish();perf.ui=ui;}
+      try{await testToolbar()}catch{visual.issue=true}
+      perf.visual=visual;
       await report({...snapshot(),complete:true,error,requests,long,perf,resources:resources.length,
         scripts:resources.filter(e=>e.name.split('?')[0].endsWith('.js')).length});
     } finally {

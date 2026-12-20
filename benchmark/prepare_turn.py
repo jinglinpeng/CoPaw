@@ -336,12 +336,35 @@ src += '''
 class _RequestClock:
     def __init__(self, app):
         self.app = app
+        self.seq = 0
+        self.channels = {}
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or "reportSent" in _qp._samples:
             return await self.app(scope, receive, send)
         path = scope.get("path", "").rstrip("/")
         verb = scope["method"]
+        from time import time_ns as nano
+        import re as pattern
+        self.seq += 1
+        idx = self.seq
+        channel = self.channels.setdefault(str(scope.get("client")), len(self.channels))
+        clean = pattern.sub(r"[a-zA-Z0-9_-]{18,}", "_", path)[:90]
+        _qp._samples[f"wire:{idx}:{channel}:{verb}:{clean}"] = nano()//1000000
+        original = send
+        async def reply(message):
+            await original(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                _qp._samples[f"sent:{idx}"] = nano()//1000000
+        send = reply
+        if idx == 1 and "v" in _qp.trial:
+            import asyncio as aio
+            loop = aio.get_running_loop()
+            def beat(n=0):
+                if n < 900 and "reportSent" not in _qp._samples:
+                    _qp._samples[f"tick:{n}"] = nano()//1000000
+                    loop.call_later(0.020, beat, n+1)
+            beat()
         if path.endswith("/chats") and verb in ("POST", "OPTIONS"):
             label = "create"
         elif "/chats/" in path and path.endswith("/thinking"):
