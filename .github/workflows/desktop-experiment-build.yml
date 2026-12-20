@@ -1,4 +1,4 @@
-name: "Desktop experiment • build first screen and import trials 1"
+name: "Desktop experiment • package controlled Chat render and composer alternatives"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -47,7 +47,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "f65222a16f2fb5e67b7c99c20ee54d2db9acbe37"
           git log -1 --format='%H %s'
           test "$(git hash-object src/qwenpaw/plugins/python_backend.py)" = 0ed9eccf372f756db9b12bc5bafe0b6448e388c4
-          python ../benchmark/native_patch.py
+          QP_BUILD_UI=1 python ../benchmark/native_patch.py
           git diff --stat
           python -m compileall -q src/qwenpaw/_qp_trace.py
           git diff --check
