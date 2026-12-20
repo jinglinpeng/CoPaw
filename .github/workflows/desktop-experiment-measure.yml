@@ -1,4 +1,4 @@
-name: "Desktop experiment • reuse the original archive handle and verify single-chat lookups"
+name: "Desktop experiment • compression level zero versus same packaged module bytecode"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,11 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50082650180, lane: reuse}
+          - {id: windows, os: windows-latest, source: 50082650180, lane: pyz}
 
-          - {id: macos, os: macos-26-intel, source: 50082650180, lane: reuse}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: pyz}
 
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: reuse}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: pyz}
 
     env:
       PYTHONUTF8: '1'
@@ -208,6 +208,39 @@ jobs:
           deps=PYZ([]).dependencies
           exe=EXE([(name,str(pyzpath),'PYZ')],deps,scripts,[],name='qwenpaw-backend',debug=False,exclude_binaries=True,upx=False,strip=False,console=PLATFORM!='Windows')
           shutil.copy2(exe.name,lab/Path(exe.name).name)
+          # Match the writer's PYZ compression level 0, byte for byte per
+          # module after inflation. Keep the bootloader and script settings.
+          import zlib,struct,marshal,hashlib
+          data=pyzpath.read_bytes()
+          old=marshal.loads(data[struct.unpack("!i",data[8:12])[0]:])
+          assert dict(old)==dict(pyz.toc)
+          test=lab/"level0.pyz"
+          table=[]
+          with test.open("wb") as dest:
+              dest.write(data[:17])
+              for key,(tag,offset,size) in pyz.toc.items():
+                  if not size:
+                      table.append((key,(tag,dest.tell(),0)))
+                      continue
+                  raw=zlib.decompress(data[offset:offset+size])
+                  plain=zlib.compress(raw,0)
+                  assert zlib.decompress(plain)==raw
+                  table.append((key,(tag,dest.tell(),len(plain))))
+                  dest.write(plain)
+              position=dest.tell()
+              dest.write(marshal.dumps(table))
+              dest.seek(8)
+              dest.write(struct.pack("!i",position))
+          alt=EXE([(name,str(test),'PYZ')],deps,scripts,[],name='level0-backend',debug=False,exclude_binaries=True,upx=False,strip=False,console=PLATFORM!='Windows')
+          shutil.copy2(alt.name,lab/Path(alt.name).name)
+          built=CArchiveReader(str(alt.name))
+          assert hashlib.sha256(built.extract(next(k for k,v in built.toc.items() if v[-1]==PKG_ITEM_PYZ))).digest()==hashlib.sha256(test.read_bytes()).digest()
+          assert pyz.toc['qwenpaw'][2]!=dict(table)['qwenpaw'][2]
+          info=[]
+          for tof,source,binpath in [(pyz.toc,pyzpath,exe.name),(dict(table),test,alt.name)]:
+              info.append(dict(entry=tof['qwenpaw'][2],total=source.stat().st_size,side=Path(binpath).stat().st_size,
+                  modules=len(tof),sha=hashlib.sha256(source.read_bytes()).hexdigest()))
+          (lab/'size.json').write_text(json.dumps(info),encoding='utf8')
           print('DIAGNOSTIC_READY',Path(exe.name).name,flush=True)
           PY
           "$exe" -m PyInstaller --noconfirm --clean boot.spec

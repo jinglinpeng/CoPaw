@@ -344,8 +344,6 @@ class _RequestClock:
         verb = scope["method"]
         if path.endswith("/chats") and verb in ("POST", "OPTIONS"):
             label = "create"
-        elif path.endswith("/chats") and verb=="GET":
-            label = "list"
         elif "/chats/" in path and path.endswith("/thinking"):
             label = "view"
         elif path.endswith("/console/chat"):
@@ -383,41 +381,6 @@ market=sub(market,'        assert session.closed','''        assert session.clos
                 _qp_trace.mark(k+':'+str(v))
         _qp_trace.mark('afterMod:'+str(len(sys.modules)))
         _qp_trace.membership("after")
-        # Check private copy isolation, a same-length externally replaced
-        # document, a conflicting storage ID and recovery after corruption.
-        if "d" in _qp_trace.trial:
-            from ..chats.repo.json_repo import JsonChatRepository
-            import tempfile
-            from pathlib import Path
-            import json
-            with tempfile.TemporaryDirectory() as tmp:
-                file=Path(tmp)/"chats.json"
-                record=dict(id="alpha",storage_id="store",session_id="a",user_id="u",name="One",meta={"ids":[1]})
-                file.write_text(json.dumps({"chats":[record]}),encoding="utf8")
-                repo=JsonChatRepository(file)
-                first=await repo.get_chat("alpha")
-                first.meta["ids"].append(2)
-                again=await repo.get_chat("alpha")
-                assert again.meta["ids"]==[1] and again.name=="One"
-                previous=file.stat()
-                record["name"]="Two"
-                file.write_text(json.dumps({"chats":[record]}),encoding="utf8")
-                _qp_trace.os.utime(file,ns=(previous.st_atime_ns,previous.st_mtime_ns))
-                assert file.stat().st_size==previous.st_size
-                assert (await repo.get_chat("alpha")).name=="Two"
-                assert (await repo.get_chat("missing")) is None
-                file.write_text(json.dumps({"chats":[record,dict(record,id="beta",session_id="b")]}),encoding="utf8")
-                try:
-                    await repo.get_chat("alpha")
-                except ValueError as exc:
-                    assert "duplicate chat storage_id" in str(exc)
-                else:
-                    raise AssertionError("missed identity conflict")
-                file.unlink()
-                assert (await repo.get_chat("alpha")) is None
-                file.write_text(json.dumps({"chats":[dict(record,name="New")]}),encoding="utf8")
-                assert (await repo.get_chat("alpha")).name=="New"
-                _qp_trace.mark("privateCopyOK")
         from . import _pending_groups,load_for
         _qp_trace.mark('remaining:'+str(len(_pending_groups)))
         if _qp_trace.os.getenv("QP_MAP")=="1":
@@ -433,140 +396,6 @@ market=sub(market,'        assert session.closed','''        assert session.clos
             except Exception as exc:
                 _qp_trace.mark('schemaIssue:'+type(exc).__name__)''')
 install('app/routers/market.py',market)
-
-
-# Time the actual registry loads, writes and catalog paths in worker threads.
-# Labels never contain chat IDs or content.
-ledger = r'''
-import time as _registry_time
-from qwenpaw import _qp_trace as _registry_probe
-
-def _registry_op(label):
-    def wrapper(func):
-        def observed(*args, **kwargs):
-            t = _registry_time.time_ns() // 1000000
-            c = _registry_time.thread_time_ns()
-            n = _registry_time.perf_counter_ns()
-            value = func(*args, **kwargs)
-            us = (_registry_time.perf_counter_ns() - n) // 1000
-            cpu = (_registry_time.thread_time_ns() - c) // 1000
-            if "reportSent" not in _registry_probe._samples:
-                _registry_probe._samples[f"ledger:{label}:{us}:{cpu}:{n}"] = t
-            return value
-        observed.__qualname__ = func.__qualname__
-        return observed
-    return wrapper
-'''
-
-path = "app/chats/repo/json_repo.py"
-src = read(path)
-src = sub(src, "logger = logging.getLogger(__name__)", ledger + '''
-_read = _registry_op("decode")(read_json)
-_validate = _registry_op("validate")(ChatsFile.model_validate)
-_encode = _registry_op("encode")(write_json_atomic)
-logger = logging.getLogger(__name__)
-''')
-src = sub(src, '        raw = read_json(self._path)', '        raw = _read(self._path)')
-src = sub(src, '        result = ChatsFile.model_validate(raw)', '        result = _validate(raw)')
-src = sub(src, '    def _load_sync(', '    @_registry_op("load")\n    def _load_sync(')
-src = sub(src, '    def _save_sync(', '    @_registry_op("save")\n    def _save_sync(')
-src = sub(src, '''        write_json_atomic(
-            self._path,
-            chats_file.model_dump(mode="json"),
-            sort_keys=True,''', '''        _encode(
-            self._path,
-            chats_file.model_dump(mode="json"),
-            indent=None if "c" in _registry_probe.trial else 2,
-            sort_keys=True,''')
-# Record the requesting coroutine before offloading to the worker. No request data.
-src = sub(src, "        return await run_sync_io(self._load_sync)", '''        _origin("read")
-        return await run_sync_io(self._load_sync)''')
-src = sub(src, "        await run_sync_io(self._save_sync, chats_file)", '''        _origin("write")
-        await run_sync_io(self._save_sync, chats_file)''')
-src = sub(src, 'class JsonChatRepository(BaseChatRepository):', '''
-def _origin(which):
-    if "reportSent" in _registry_probe._samples:
-        return
-    import sys
-    frame = sys._getframe(2)
-    stack = []
-    for _ in range(5):
-        if frame is None or not frame.f_globals.get("__name__", "").startswith("qwenpaw"):
-            break
-        stack.append(frame.f_code.co_qualname)
-        frame = frame.f_back
-    ns = _registry_time.perf_counter_ns()
-    _registry_probe._samples[f"ledger:{which}+{'+'.join(stack)}:0:0:{ns}"] = _registry_time.time_ns()//1000000
-
-class JsonChatRepository(BaseChatRepository):''')
-# Limit reuse to returning a SINGLE chat by ID. Full loads, saves, recovery
-# and explicit identity checks follow the stock implementation. The cache
-# contains one private object that never escapes. Never key it by mtime.
-src = sub(src, '    @_registry_op("load")', '''    async def get_chat(self, chat_id):
-        if "d" not in _registry_probe.trial:
-            return await super().get_chat(chat_id)
-        _origin("point")
-        return await run_sync_io(self._one, chat_id)
-
-    @_registry_op("point")
-    def _one(self, chat_id):
-        cf = self._load_sync(point=True)
-        for item in cf.chats:
-            if item.id == chat_id:
-                return item.model_copy(deep=True)
-        return None
-
-    @_registry_op("load")''')
-src = sub(src, '*, verify_bindings: bool = False', '*, verify_bindings: bool = False, point: bool = False')
-src = sub(src, '        raw = _read(self._path)', '''        if point and not verify_bindings:
-            body = self._path.read_bytes()
-            saved = getattr(self, "_last_point", None)
-            if saved is not None and saved[0] == body:
-                _registry_probe._samples["ledger:hit:0:0:"+str(_registry_time.perf_counter_ns())] = _registry_time.time_ns()//1000000
-                return saved[1]
-            raw = json.loads(body.decode("utf-8"))
-        else:
-            raw = _read(self._path)''')
-src = sub(src, '        return result\n\n    def _recover_catalog_bindings', '''        if point and not verify_bindings and not changed:
-            self._last_point = (body, result)
-        return result
-
-    def _recover_catalog_bindings''')
-install(path,src)
-
-path = "app/chats/transcript_catalog.py"
-src = read(path)
-src = sub(src, "logger = logging.getLogger(__name__)", ledger+"\nlogger = logging.getLogger(__name__)")
-src = sub(src,'    def _rebuild_from_chats(', '    @_registry_op("rebuild")\n    def _rebuild_from_chats(')
-src = sub(src,'    def _chat_spec(', '    @_registry_op("spec")\n    def _chat_spec(')
-install(path,src)
-
-# Exercise only the default JSON repository under the original manager lock.
-# No persistent snapshot, no shared mutable state across requests.
-path = "app/chats/manager.py"
-src = read(path)
-start = src.index('    async def create_chat(self, spec: ChatSpec)')
-end = src.index('    async def _validate_group_id_locked',start)
-section = src[start:end]
-section = sub(section, '        async with self._lock:', '''        from qwenpaw import _qp_trace
-        async with self._lock:
-            one = await self._repo.load() if "r" in _qp_trace.trial else None''')
-section = section.replace('(await self._repo.load()).chats','(one if one is not None else await self._repo.load()).chats')
-section = sub(section,'            await self._validate_group_id_locked(spec.group_id)', '''            if one is None:
-                await self._validate_group_id_locked(spec.group_id)
-            elif spec.group_id not in {group.id for group in one.groups}:
-                raise ValueError(f"Unknown chat group: {spec.group_id}")''')
-section = sub(section,'            await self._repo.upsert_chat(spec)', '''            if one is None:
-                await self._repo.upsert_chat(spec)
-            else:
-                for index, old in enumerate(one.chats):
-                    if old.id == spec.id:
-                        one.chats[index] = spec
-                        break
-                else:
-                    one.chats.append(spec)
-                await self._repo.save(one)''')
-install(path,src[:start]+section+src[end:])
 
 path='tauri/entry.py'
 src=read(path)
@@ -622,8 +451,9 @@ def _normal_code(self,fullname):
 _loader.get_code=_bench_code
 from qwenpaw import _qp_trace as probe''')
 src = sub(src, '        probe.mark("publish")', '''        import sys as _boot_sys
+        import pyimod02_importers as _imp
         _boot_sys._release_probe()
-        probe.point("reader:"+str(_boot_sys._reader_calls)+":"+str(int(_boot_sys._reader_closed)))
+        probe.point("reader:"+str(_boot_sys._reader_calls)+":"+str(int(_boot_sys._reader_closed))+":"+str(_imp.pyz_archive.toc["qwenpaw"][2]))
         _packed.clear()
         _clock("bundleDone")
         for _key,_time in _startup_pts:

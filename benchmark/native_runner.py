@@ -691,7 +691,10 @@ def setup():
 
 def configure(v, verify=False):
     ENV['QP_TRIAL']=v
-    ENV['QP_LAYOUT']=''
+    layout = "list" if v=="TQE" else "raw" if "h" in v else "zip" if "z" in v else ""
+    ENV['QP_LAYOUT']=layout
+    if layout in ("raw","zip"):
+        ENV['QP_BENCH_BUNDLE'], ENV['QP_BENCH_SHA'] = archives[layout]
     ENV['QP_SCAN_MODE']='verify' if verify else 'fast' if 'S' in v else 'base'
     ENV['QP_OVERLAP']='1' if 'M' in v else '0'
     return 'B' if 'E' in v else 'A'
@@ -707,14 +710,34 @@ def problem(label,key,detail):
 def read_last():
     return json.loads(read_lines(OUT/'samples.jsonl')[-1])
 
+def select_backend(plain):
+    # The driver never touches a developer's installation. The workflow
+    # restores the original runner executable even when a probe fails.
+    assert os.environ.get('GITHUB_ACTIONS')=='true'
+    target=Path(Path('backend.txt').read_text(encoding='utf8'))
+    assert target.name in ('qwenpaw-backend','qwenpaw-backend.exe')
+    assert Path(str(target)+'.stock').is_file()
+    src=Path('probe')/(('level0-backend' if plain else 'qwenpaw-backend')+target.suffix)
+    assert src.stat().st_size==info[int(plain)]['side']
+    if PLATFORM=='Linux':
+        subprocess.run(['sudo','install','-m755',str(src),str(target)],check=True)
+    else:
+        tmp=target.with_name('temporary-qp-benchmark'+target.suffix)
+        shutil.copy2(src,tmp)
+        for i in range(60):
+            try:
+                tmp.replace(target)
+                break
+            except PermissionError:
+                if i==59: raise
+                time.sleep(.1)
+    assert target.stat().st_size==src.stat().st_size
+
 def measure(i,v,kind):
     label=f'{kind}-{i}-{v}'
     restore()
+    select_backend('u' in v)
     variant=configure(v,kind=='verify')
-    count=1000 if 'l' in v else 200 if 'm' in v else 0
-    if kind!='cal':
-        assert registry.is_relative_to(WORK) and WORK.is_relative_to(ROOT)
-        registry.write_bytes(fixtures[count])
     ENV['QP_OBJECTS']='0'
     ENV['QP_MAP']='1' if kind=='trace' else '0'
     (TRACE/'contract.json').unlink(missing_ok=True)
@@ -915,6 +938,14 @@ def measure(i,v,kind):
         row.update(ckScheduled=p.get('ckScheduled'),ckReady=p.get('ckReady'),beforeClient=t.get('beforeClient'),clientDone=t.get('afterProbes'),
             lateAio=number('lateState'),firstUse=number('firstUse')/1000,ckInit=int('ckBegin' in p))
         ensure(row['firstUse']>0,'client')
+        reads=next(k.split(':')[1:] for k in p if k.startswith('reader:'))
+        row['borrows']=int(reads[0])
+        row['released']=int(reads[1])
+        level=info[int('u' in v)]
+        row['archiveBytes']=level['total']
+        row['backendBytes']=level['side']
+        ensure(int(reads[2])==level['entry'],'entry',reads)
+        ensure(row['released']==1 and ('f' in v)==(row['borrows']>1500),'handle',reads)
         for stage in ['env','publish','agents','post','beforeQuery','phaseTwo']:
             row['count_'+stage]=next((int(k.split(':')[-1]) for k in p if k.startswith('nmod:'+stage+':')),None)
         row['slots']=next((int(k.split(':')[1]) for k in p if k.startswith('remaining:')),None)
@@ -939,34 +970,6 @@ def measure(i,v,kind):
                 for k in marks:
                     print('MOD_COUNT',v,k,len(data.get(k,())),flush=True)
                 snapshots[v]=data
-        ledger = {k:v for k,v in p.items() if k.startswith('ledger:')}
-        print('LEDGER',label,json.dumps(ledger,separators=(',',':')),flush=True)
-        reads=next(k.split(':')[1:] for k in p if k.startswith('reader:'))
-        row['borrows']=int(reads[0])
-        row['released']=int(reads[1])
-        row['privateCopyOK']=int("privateCopyOK" in p)
-        ensure(row['released']==1 and ('f' in v)==(row['borrows']>1500),'handle',reads)
-        ensure(('d' in v)==bool(row['privateCopyOK']),'isolation')
-        row['catalogSize']=count
-        row['catalogBytes']=len(fixtures[count]) if kind!='cal' else None
-        if kind!='cal':
-            after=json.loads(registry.read_text(encoding='utf-8'))
-            old=[entry for entry in after['chats'] if entry.get('archived_at')]
-            new=[entry for entry in after['chats'] if not entry.get('archived_at')]
-            row['kept']=int(old==synthetic[:count])
-            row['remaining']=len(new)
-            row['savedBytes']=registry.stat().st_size
-            ensure(row['kept']==1 and row['remaining']==1,'registry', [len(old),len(new),
-                [k for k,vv in old[0].items() if synthetic[0].get(k)!=vv] if old else []])
-            ensure(bool(ledger),'counter')
-            expected = 1 if 'r' in v else 3
-            loads = sum(k.startswith("ledger:load:") and
-                        p['edge_db_start'] <= stamp <= p['edge_db_done']
-                        for k,stamp in ledger.items())
-            row["inCreateLoads"] = loads
-            print('SAMPLES',label,count,loads,expected,flush=True)
-        else:
-            row.update(kept=None,remaining=None,savedBytes=None,inCreateLoads=None)
         edge = {k:v for k,v in p.items() if k.startswith('edge_')}
         print('EDGE', label, json.dumps(edge,separators=(',',':')),flush=True)
         records=next(k.split(':') for k in p if k.startswith('loaded:'))
@@ -1033,6 +1036,8 @@ def calibrate(tag):
         total=sum(((x*17)%509)^x for x in range(1200000))
         runtimes.append(round((time.perf_counter_ns()-before)/1e6,2))
     print('INTERPRETER',json.dumps([tag,total,runtimes]),flush=True)
+info=json.loads(Path('probe/size.json').read_text(encoding='utf8'))
+print('CONTROL',json.dumps(info),flush=True)
 calibrate('before')
 setup()
 run(0,'TQE','cal')
@@ -1044,36 +1049,56 @@ for path in HOME.rglob("shadow.git"):
         shutil.copytree(path.parent,dst,symlinks=True,dirs_exist_ok=True)
 print('EXISTING_REPOS',len(list(FIX.rglob('shadow.git'))),flush=True)
 assert len(list(FIX.rglob('shadow.git')))==1
-
-# Keep the new-chat path constant. Only vary the stored registry, keeping
-# previous rows off the visible active list. Never read an end-user profile.
-import uuid
+# Use the exact compressed entries already in the verified installation.
+# The calibration run contributes names only, never compiled user code.
 import hashlib
-registry = WORK/'workspaces'/'default'/'chats.json'
-assert registry.exists(), [str(p.relative_to(WORK)) for p in WORK.rglob('chats.json')]
-real = json.loads(registry.read_text(encoding='utf-8'))
-template = next(r for r in real['chats'] if r['channel']=='console' and r['user_id']=='default')
-synthetic = []
-for i in range(1000):
-    identity = str(uuid.UUID(int=10000+i, version=4))
-    stamp = f'2026-01-{1+i//60:02}T10:{i%60:02}:00Z'
-    synthetic.append(dict(template,id=identity,storage_id=identity,session_id='history-'+str(i),
-        meta={},name='Scope / '+str(i),fork_name_root_id=None,status='idle',archived_at=stamp,archived=True,
-        updated_at=stamp,created_at=stamp,last_finished_at=None))
-fixtures = {}
-for n in (0,200,1000):
-    raw = json.dumps(dict(real,chats=synthetic[:n]),sort_keys=True,ensure_ascii=False,indent=2).encode()
-    fixtures[n]=raw
-    print("CACHE_FIXTURE", n, len(raw), hashlib.sha256(raw).hexdigest(),flush=True)
-
-arms=['TQEX5','TQEXf5','TQEXfPK5','TQEXl5','TQEXld5','TQEXldrc5']
-design(arms, 'now', 6)
+import marshal
+import zlib
+lab = Path('probe')
+pyz_name, toc = json.loads((lab/'layout.json').read_text(encoding='utf8'))
+selected = (TRACE/'modules-used.txt').read_text(encoding='utf8').splitlines()
+packed = {}
+with (lab/pyz_name).open('rb') as file:
+    for name in selected:
+        if name not in toc or toc[name][0] not in (0, 1):
+            continue
+        _, offset, size = toc[name]
+        file.seek(offset)
+        packed[name] = file.read(size)
+assert len(packed)>1500
+archives = {}
+for method in ('zip','raw'):
+    data=marshal.dumps(packed if method=='zip' else {k:zlib.decompress(b) for k,b in packed.items()})
+    file=lab/('first-import-'+method)
+    file.write_bytes(data)
+    archives[method]=(str(file.resolve()), hashlib.sha256(data).hexdigest())
+    print('STARTUP_SET',method,len(packed),len(data),archives[method][1],flush=True)
+del packed, data
+arms=['TQEX5','TQEXu5','TQEXf5','TQEXfu5']
+orders=[[0,1,3,2],[1,2,0,3],[2,3,1,0],[3,0,2,1],[0,2,3,1],[1,3,2,0]]
+for i,order in enumerate(orders,1):
+    for j in order:
+        if j==3 and i%2==0:run(i,'TQEXfuPK5','now')
+        run(i,arms[j],'now')
+        if j==3 and i%2:run(i,'TQEXfuPK5','now')
 snapshots={}
 schemas={}
-for i,v in enumerate(('TQEX5','TQEXf5'),1):
+for i,v in enumerate(('TQEX5','TQEXfu5'),1):
     run(i,v,'trace')
+    data=snapshots.get(v,{})
+    for stage in ('env','publish','agents','post','beforeQuery','after'):
+        print('COVERAGE',v,stage,len(data.get(stage,())),flush=True)
+    src=next(OUT.glob('trace-*-'+v+'-imports.tsv'))
+    groups={}
+    for line in read_lines(src)[2:]:
+        fields=line.split('\t')
+        if len(fields)<3:continue
+        name=fields[0]
+        group='.'.join(name.split('.')[:2]) if name.startswith('qwenpaw.') else name.split('.')[0]
+        groups[group]=groups.get(group,0)+int(fields[1])
+    print('ORIGINS',v,json.dumps(sorted(groups.items(),key=lambda item:-item[1])[:35]),flush=True)
 for stage in ('publish','beforeQuery','after'):
-    left,right=[set(snapshots.get(v,{}).get(stage,())) for v in ('TQEX5','TQEXf5')]
+    left,right=[set(snapshots.get(v,{}).get(stage,())) for v in ('TQEX5','TQEXfu5')]
     print('EQUAL_SET',stage,len(left),len(right),sorted(left-right)[:20],sorted(right-left)[:20],flush=True)
 print('API_PATHS',json.dumps([len(s['paths']) for s in schemas.values()]),flush=True)
 assert len(schemas)==2 and len({tuple(sorted(s['paths'])) for s in schemas.values()})==1
