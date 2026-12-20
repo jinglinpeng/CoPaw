@@ -24,8 +24,79 @@
     try {await post();} catch {await new Promise(r=>setTimeout(r,100));await post();}
   };
   const nativeFetch = window.fetch;
+  // Same two local JSON requests. Measure delivery to JS with a single
+  // callback as a diagnostic. Streaming and unrelated calls stay on fetch.
+  const edges = [], spans = [], loaf = [];
+  const modeXHR = !cfg.init && cfg.lane.includes('x');
+  const supported = window.PerformanceObserver?.supportedEntryTypes || [];
+  const originMs = performance.timeOrigin || Date.now() - performance.now();
+  const epoch = t => Math.round(originMs + t);
+  if (!cfg.init && supported.includes('longtask')) {
+    new PerformanceObserver(list => {
+      for (const e of list.getEntries()) spans.push([epoch(e.startTime), Math.round(e.duration)]);
+    }).observe({entryTypes: ['longtask']});
+  }
+  if (!cfg.init && supported.includes('long-animation-frame')) {
+    new PerformanceObserver(list => {
+      for (const e of list.getEntries()) {
+        const parts = Array.from(e.scripts || []).map(s => [
+          epoch(s.startTime), Math.round(s.duration), s.invokerType,
+          Math.round(s.forcedStyleAndLayoutDuration || 0),
+          (s.sourceURL || '').split('?')[0].split('/').pop().slice(0,60),
+          (s.sourceFunctionName || '').slice(0,50), s.sourceCharPosition
+        ]);
+        loaf.push([epoch(e.startTime), Math.round(e.duration),
+          e.renderStart ? epoch(e.renderStart) : 0,
+          e.styleAndLayoutStart ? epoch(e.styleAndLayoutStart) : 0, parts]);
+      }
+    }).observe({entryTypes: ['long-animation-frame']});
+  }
+
+  function jsonCall(url, opts, key) {
+    return new Promise((resolve, reject) => {
+      const request = new XMLHttpRequest();
+      const cancel = () => request.abort();
+      const signal = opts.signal;
+      if (signal?.aborted) return reject(new DOMException('Aborted', 'AbortError'));
+      request.open(opts.method || 'GET', url, true);
+      request.withCredentials = opts.credentials === 'include';
+      new Headers(opts.headers).forEach((val, name) => request.setRequestHeader(name, val));
+      request.onload = () => {
+        try {
+          const result = new Response(request.responseText, {
+            status: request.status,
+            headers: {'content-type': request.getResponseHeader('Content-Type') || ''}
+          });
+          result.json = async () => JSON.parse(request.responseText);
+          t[key+'Load'] = Date.now();
+          resolve(result);
+        } catch (e) { reject(e); }
+      };
+      request.onerror = () => reject(new TypeError('local JSON request failed'));
+      request.onabort = () => reject(new DOMException('Aborted', 'AbortError'));
+      request.onloadend = () => signal?.removeEventListener('abort', cancel);
+      signal?.addEventListener('abort', cancel, {once: true});
+      request.send(opts.body || null);
+    });
+  }
+
+  function measuredCall(url, opts) {
+    if (t.send && !t.finalPost && typeof url === 'string' && opts) {
+      const path = new URL(url, location.href).pathname.replace(/\/+$/, '');
+      const action = opts.method || 'GET';
+      const key = action === 'POST' && path.endsWith('/api/chats') ? 'alloc'
+          : action === 'GET' && path.endsWith('/thinking') ? 'configView' : null;
+      if (key && !t[key+'Issue']) {
+        t[key+'Issue'] = Date.now();
+        edges.push([key, url]);
+        if (modeXHR) return jsonCall(url, opts, key);
+      }
+    }
+    return nativeFetch.call(window, url, opts);
+  }
+
   window.fetch = function(url, opts){
-    const started=Date.now(), result=nativeFetch.apply(this,arguments);
+    const started=Date.now(), result=measuredCall(url, opts);
     try {
       const path=new URL(typeof url==='string'?url:(url.url||String(url)),location.href).pathname;
       if (path.includes('/api/') && requests.length<100) {
@@ -59,7 +130,17 @@
       const state=await invoke('agent_host_state');
       port = state.port;
       const resources=performance.getEntriesByType('resource');
-      await report({...snapshot(),complete:true,error,requests,long,resources:resources.length,
+      for (const [key,url] of edges) {
+        const candidates = resources.filter(e => e.name === url);
+        const e = candidates.sort((a,b) =>
+          Math.abs(epoch(a.startTime)-t[key+'Issue'])-Math.abs(epoch(b.startTime)-t[key+'Issue']))[0];
+        if (!e || Math.abs(epoch(e.startTime)-t[key+'Issue'])>25) continue;
+        t[key+'Begin'] = epoch(e.startTime);
+        t[key+'End'] = epoch(e.responseEnd);
+      }
+      const perf = {spans, loaf, longAvailable: supported.includes('longtask'),
+        framesAvailable: supported.includes('long-animation-frame')};
+      await report({...snapshot(),complete:true,error,requests,long,perf,resources:resources.length,
         scripts:resources.filter(e=>e.name.split('?')[0].endsWith('.js')).length});
     } finally {
       setTimeout(quit,cfg.init?850:650);

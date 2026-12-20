@@ -67,8 +67,10 @@ api=sub(api,'async def create_chat(\n    request: ChatSpec,','''async def create
     request: ChatSpec,
     background_tasks: BackgroundTasks,
     workspace=Depends(get_workspace),''')
-api=sub(api,'        return await mgr.create_chat(spec)','''        created = await mgr.create_chat(spec)
-        from qwenpaw import _qp_trace as clock
+api=sub(api,'        return await mgr.create_chat(spec)','''        from qwenpaw import _qp_trace as clock
+        clock.point("edge_db_start")
+        created = await mgr.create_chat(spec)
+        clock.point("edge_db_done")
         if "I" in clock.trial and request.channel=="console":
             async def prime():
                 clock.point("ckScheduled")
@@ -79,6 +81,13 @@ api=sub(api,'        return await mgr.create_chat(spec)','''        created = aw
                     clock.point("ckFailed")
             background_tasks.add_task(prime)
         return created''')
+api = sub(api, '    """Read the session override and effective model-specific setting."""', '''    from qwenpaw import _qp_trace as clock
+    clock.point("edge_view_handler")''')
+api = api.replace('    return await thinking_view(\n        workspace,\n        model_override=session_model(chat.meta),',
+          '''    clock.point("edge_view_found")
+    return await thinking_view(
+        workspace,
+        model_override=session_model(chat.meta),''', 1)
 modules['qwenpaw.app.chats.api']=script(api,path)
 path='app/channels/ingress.py'
 ing=sub(read(path),'\nimport aiohttp\n','''
@@ -321,6 +330,48 @@ src=sub(src,'register_exception_handlers(app)','''register_exception_handlers(ap
 if 'P' in _qp.trial:
     from .routers import SelectGroups
     app.add_middleware(SelectGroups)''')
+
+# The same outer ASGI timer in every arm. Record only known routes and no bodies.
+src += '''
+class _RequestClock:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or "reportSent" in _qp._samples:
+            return await self.app(scope, receive, send)
+        path = scope.get("path", "").rstrip("/")
+        verb = scope["method"]
+        if path.endswith("/chats") and verb in ("POST", "OPTIONS"):
+            label = "create"
+        elif "/chats/" in path and path.endswith("/thinking"):
+            label = "view"
+        elif path.endswith("/console/chat"):
+            label = "submit"
+        elif path.endswith("/auth/status"):
+            label = "auth"
+        elif path.endswith("/thinking-default"):
+            label = "default"
+        elif path.endswith("/model-info"):
+            label = "info"
+        else:
+            return await self.app(scope, receive, send)
+        key = "edge_" + label + "_" + verb
+        if key in _qp._samples:
+            return await self.app(scope, receive, send)
+        _qp.point(key)
+
+        async def observed(message):
+            kind = message["type"]
+            if kind == "http.response.start":
+                _qp.point(key + "_start")
+            await send(message)
+            if kind == "http.response.body" and not message.get("more_body", False):
+                _qp.point(key + "_done")
+        return await self.app(scope, receive, observed)
+
+app.add_middleware(_RequestClock)
+'''
 install(path,src)
 
 # Fingerprint the complete names & API contract after all timed probes.
@@ -353,12 +404,61 @@ import marshal
 _test_modules='''+repr(modules)+'''
 _loader=type(click.__loader__)
 _saved_get_code=_loader.get_code
+import time as _startup_clock
+from hashlib import sha256 as _digest
+_startup_pts = getattr(sys, "_qp_start", [])
+def _clock(label):
+    _startup_pts.append((label, _startup_clock.time_ns()//1000000))
+
+# Disposable diagnostic runner only. Data is produced exclusively from the
+# pinned archive in the measurement job. Never load from the user profile.
+_mode = os.environ.get("QP_LAYOUT", "") if os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("QP_TEST_WINDOW")=="1" else ""
+_records = {}
+_packed = {}
+_hits = 0
+_spent_ns = 0
+_calls = 0
+_clock("bundleStart")
+if _mode in ("raw", "zip"):
+    with open(os.environ["QP_BENCH_BUNDLE"],"rb") as _stream:
+        _image = _stream.read()
+    if _digest(_image).hexdigest()!=os.environ["QP_BENCH_SHA"]:
+        raise RuntimeError("Diagnostic input mismatch")
+    _packed = marshal.loads(_image)
+    del _image
+    if _mode=="zip":
+        import zlib as _inflate
+_clock("bundleEnd")
 def _bench_code(self,fullname):
+    global _hits,_spent_ns,_calls
+    tic = _startup_clock.perf_counter_ns()
+    try:
+        if _mode=="list" and fullname not in _test_modules:
+            _records[fullname] = None
+        if _packed and fullname in _packed:
+            _hits += 1
+            buf = _packed.pop(fullname)
+            return marshal.loads(_inflate.decompress(buf) if _mode=="zip" else buf)
+        return _normal_code(self,fullname)
+    finally:
+        _calls += 1
+        _spent_ns += _startup_clock.perf_counter_ns()-tic
+
+def _normal_code(self,fullname):
     if fullname in _test_modules:
         return marshal.loads(_test_modules[fullname])
     return _saved_get_code(self,fullname)
 _loader.get_code=_bench_code
 from qwenpaw import _qp_trace as probe''')
+src = sub(src, '        probe.mark("publish")', '''        _packed.clear()
+        _clock("bundleDone")
+        for _key,_time in _startup_pts:
+            probe._samples["edge_"+_key] = _time
+        probe.point("loaded:"+str(_hits)+":"+str(_calls)+":"+str(_spent_ns//1000))
+        if _mode=="list":
+            with open(os.path.join(probe._root,"modules-used.txt"),"w",encoding="utf-8") as _out:
+                _out.write(chr(10).join(_records))
+        probe.mark("publish")''')
 # Leave the test loader in place until the last instrumented import.
 ast.parse(src)
 Path("check_app.py").write_text(src,encoding="utf-8")

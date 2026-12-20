@@ -565,6 +565,17 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                 t['windowBorn']=round(psutil.Process(proc.pid).create_time()*1000)-start
             if not previous:
                 t['published']=RUNTIME.stat().st_mtime_ns//1000000-start
+            perf = record.get('perf', {})
+            for key in ('spans','loaf'):
+                for segment in perf.get(key, []):
+                    segment[0] -= start
+                    if key=='loaf':
+                        if segment[2]:segment[2]-=start
+                        if segment[3]:segment[3]-=start
+                        for part in segment[4]:
+                            part[0]-=start
+            if not prime:
+                print('PERF',label,json.dumps(perf,separators=(',',':')),flush=True)
             reqs = [[a,b,c-start]+([end[0]-start,end[1]] if end else []) for a,b,c,*end in record['requests']]
             if not prime and not history:
                 assert len(model.requests)==(2 if double or PHASE=="skill-check" else 1),model.requests
@@ -680,6 +691,10 @@ def setup():
 
 def configure(v, verify=False):
     ENV['QP_TRIAL']=v
+    layout = "list" if v=="TQE" else "raw" if "h" in v else "zip" if "z" in v else ""
+    ENV['QP_LAYOUT']=layout
+    if layout in ("raw","zip"):
+        ENV['QP_BENCH_BUNDLE'], ENV['QP_BENCH_SHA'] = archives[layout]
     ENV['QP_SCAN_MODE']='verify' if verify else 'fast' if 'S' in v else 'base'
     ENV['QP_OVERLAP']='1' if 'M' in v else '0'
     return 'B' if 'E' in v else 'A'
@@ -923,6 +938,18 @@ def measure(i,v,kind):
                 for k in marks:
                     print('MOD_COUNT',v,k,len(data.get(k,())),flush=True)
                 snapshots[v]=data
+        edge = {k:v for k,v in p.items() if k.startswith('edge_')}
+        print('EDGE', label, json.dumps(edge,separators=(',',':')),flush=True)
+        records=next(k.split(':') for k in p if k.startswith('loaded:'))
+        row.update(hits=int(records[1]), calls=int(records[2]), codeMS=int(records[3])/1000)
+        for k in ('alloc','configView'):
+            for suffix in ('Issue','Begin','End','Load'):
+                row[k+suffix] = t.get(k+suffix)
+        xr=bool(row['configViewLoad'] and row['allocLoad'])
+        ensure(xr==('x' in v),'delivery',list((row['configViewLoad'],row['allocLoad'])))
+        ensure(('h' in v or 'z' in v)==(row['hits']>1500),'layout',row['hits'])
+        ensure('edge_create_POST' in edge and 'edge_view_GET' in edge and 'edge_submit_POST' in edge,'asgi')
+        ensure('edge_firstHook' in edge and 'edge_bundleEnd' in edge,'boot')
         if not rows:print('FIELDS',json.dumps(list(row)),flush=True)
         rows.append(row)
         print('COLDROW',json.dumps(list(row.values()),separators=(',',':')),flush=True)
@@ -988,57 +1015,59 @@ for path in HOME.rglob("shadow.git"):
         shutil.copytree(path.parent,dst,symlinks=True,dirs_exist_ok=True)
 print('EXISTING_REPOS',len(list(FIX.rglob('shadow.git'))),flush=True)
 assert len(list(FIX.rglob('shadow.git')))==1
-arms=['TQEX5','TQEXP5','TQEXPK5']
-for i,perm in enumerate(itertools.permutations(arms),1):
-    for v in perm:run(i,v,'now')
+# Use the exact compressed entries already in the verified installation.
+# The calibration run contributes names only, never compiled user code.
+import hashlib
+import marshal
+import zlib
+lab = Path('probe')
+pyz_name, toc = json.loads((lab/'layout.json').read_text(encoding='utf8'))
+selected = (TRACE/'modules-used.txt').read_text(encoding='utf8').splitlines()
+packed = {}
+with (lab/pyz_name).open('rb') as file:
+    for name in selected:
+        if name not in toc or toc[name][0] not in (0, 1):
+            continue
+        _, offset, size = toc[name]
+        file.seek(offset)
+        packed[name] = file.read(size)
+assert len(packed)>1500
+archives = {}
+for method in ('zip','raw'):
+    data=marshal.dumps(packed if method=='zip' else {k:zlib.decompress(b) for k,b in packed.items()})
+    file=lab/('first-import-'+method)
+    file.write_bytes(data)
+    archives[method]=(str(file.resolve()), hashlib.sha256(data).hexdigest())
+    print('STARTUP_SET',method,len(packed),len(data),archives[method][1],flush=True)
+del packed, data
+arms=['TQEX5','TQEXh5','TQEXx5','TQEXhx5']
+orders=[[0,1,3,2],[1,2,0,3],[2,3,1,0],[3,0,2,1],[0,2,3,1],[1,3,2,0]]
+for i,order in enumerate(orders,1):
+    for j in order:
+        if j==0 and i%2==0:run(i,'TQEXz5','now')
+        run(i,arms[j],'now')
+        if j==0 and i%2:run(i,'TQEXz5','now')
 snapshots={}
 schemas={}
-for i,v in enumerate(('TQEX5','TQEX5','TQEXP5','TQEXPK5','TQEXZ5'),1):run(i,v,'trace')
-import hashlib
-def canonical(o):return json.dumps(o,separators=(',',':'),sort_keys=True)
-def analyze(a,b,path,out):
-    if type(a)!=type(b):
-        out.append([path,"type"])
-    elif isinstance(a,dict):
-        for k in sorted(set(a)|set(b)):
-            here=path+'/'+str(k)
-            if k not in a or k not in b:out.append([here,"added" if k in b else "missing"])
-            else:analyze(a[k],b[k],here,out)
-    elif isinstance(a,list):
-        if a!=b:
-            if sorted(map(canonical,a))==sorted(map(canonical,b)):out.append([path,"reordered"])
-            elif len(a)!=len(b):out.append([path,'length'])
-            else:
-                for i,x in enumerate(a):analyze(x,b[i],path+'/'+str(i),out)
-    elif a!=b:
-        out.append([path,"value"])
-if len(schemas)==5:
-    a=next(iter(schemas.values()))
-    result={}
-    for label,new in schemas.items():
-        diff=[]
-        analyze(a,new,"",diff)
-        result[label]=diff
-        print("CONTRACT",label,len(diff),json.dumps(diff[:10]),flush=True)
-    (OUT/'schema-comparison.json').write_text(json.dumps(result,indent=2),encoding='utf8')
-    for diff in sorted(set(map(tuple,itertools.chain.from_iterable(result.values())))):
-        print('VARIES',json.dumps(diff),flush=True)
-else:print("MISSING_SCHEMA",list(schemas),flush=True)
-for variant in ['TQEXP5','TQEXPK5','TQEXZ5']:
-    for key in ['env','publish','agents','post','beforeQuery','phaseTwo','after']:
-        a=set(snapshots.get('TQEX5',{}).get(key,()))
-        b=set(snapshots.get(variant,{}).get(key,()))
-        print('MOD_DIFF',variant,key,len(a-b),len(b-a),flush=True)
-    if variant=='TQEXPK5':
-        before=set(snapshots.get('TQEX5',{}).get('publish',()))
-        after=set(snapshots.get(variant,{}).get('publish',()))
-        for name in sorted(before-after):
-            print('LIFETIME',name,' '.join(k for k in ('agents','post','beforeQuery','phaseTwo','after') if name in snapshots[variant].get(k,())),flush=True)
-for name in ('TQEX5','TQEXP5','TQEXPK5','TQEXZ5'):
-    p=next(OUT.glob('trace-*-'+name+'-imports.tsv'),None)
-    if p:
-        src=[l.split('\t') for l in read_lines(p)[2:]]
-        print('COST_GROUP',name,json.dumps({key:round(sum(int(f[1]) for f in src if len(f)>2 and f[0].startswith(key)),1) for key in ('markdown_it','mdurl','linkify_it','qwenpaw.app.routers.','qwenpaw.app.community','qwenpaw.pawapp','qwenpaw.app.mcp','qwenpaw.backup')}),flush=True)
+for i,v in enumerate(('TQEX5','TQEXh5'),1):
+    run(i,v,'trace')
+    data=snapshots.get(v,{})
+    for stage in ('env','publish','agents','post','beforeQuery','after'):
+        print('COVERAGE',v,stage,len(data.get(stage,())),flush=True)
+    src=next(OUT.glob('trace-*-'+v+'-imports.tsv'))
+    groups={}
+    for line in read_lines(src)[2:]:
+        fields=line.split('\t')
+        if len(fields)<3:continue
+        name=fields[0]
+        group='.'.join(name.split('.')[:2]) if name.startswith('qwenpaw.') else name.split('.')[0]
+        groups[group]=groups.get(group,0)+int(fields[1])
+    print('ORIGINS',v,json.dumps(sorted(groups.items(),key=lambda item:-item[1])[:35]),flush=True)
+for stage in ('publish','beforeQuery','after'):
+    left,right=[set(snapshots.get(v,{}).get(stage,())) for v in ('TQEX5','TQEXh5')]
+    print('EQUAL_SET',stage,len(left),len(right),sorted(left-right)[:20],sorted(right-left)[:20],flush=True)
+print('API_PATHS',json.dumps([len(s['paths']) for s in schemas.values()]),flush=True)
+assert len(schemas)==2 and len({tuple(sorted(s['paths'])) for s in schemas.values()})==1
 calibrate('after')
 assert all(not a['ckInit'] for a in rows if a['kind']!='cal')
 print('FINAL_ISSUES',json.dumps(errors),flush=True)
