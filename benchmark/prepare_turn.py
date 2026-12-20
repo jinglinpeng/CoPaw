@@ -450,11 +450,7 @@ def _normal_code(self,fullname):
     return _saved_get_code(self,fullname)
 _loader.get_code=_bench_code
 from qwenpaw import _qp_trace as probe''')
-src = sub(src, '        probe.mark("publish")', '''        import sys as _boot_sys
-        import pyimod02_importers as _imp
-        _boot_sys._release_probe()
-        probe.point("reader:"+str(_boot_sys._reader_calls)+":"+str(int(_boot_sys._reader_closed))+":"+str(_imp.pyz_archive.toc["qwenpaw"][2]))
-        _packed.clear()
+src = sub(src, '        probe.mark("publish")', '''        _packed.clear()
         _clock("bundleDone")
         for _key,_time in _startup_pts:
             probe._samples["edge_"+_key] = _time

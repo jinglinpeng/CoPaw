@@ -575,6 +575,11 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None, do
                         for part in segment[4]:
                             part[0]-=start
             if not prime:
+                ui = perf.pop('ui',None)
+                if ui:
+                    payload = json.dumps(ui,separators=(',',':'))
+                    for pos in range(0,len(payload),6200):
+                        print('RENDER',label,pos,payload[pos:pos+6200],flush=True)
                 print('PERF',label,json.dumps(perf,separators=(',',':')),flush=True)
             reqs = [[a,b,c-start]+([end[0]-start,end[1]] if end else []) for a,b,c,*end in record['requests']]
             if not prime and not history:
@@ -710,33 +715,9 @@ def problem(label,key,detail):
 def read_last():
     return json.loads(read_lines(OUT/'samples.jsonl')[-1])
 
-def select_backend(plain):
-    # The driver never touches a developer's installation. The workflow
-    # restores the original runner executable even when a probe fails.
-    assert os.environ.get('GITHUB_ACTIONS')=='true'
-    target=Path(Path('backend.txt').read_text(encoding='utf8'))
-    assert target.name in ('qwenpaw-backend','qwenpaw-backend.exe')
-    assert Path(str(target)+'.stock').is_file()
-    src=Path('probe')/(('level0-backend' if plain else 'qwenpaw-backend')+target.suffix)
-    assert src.stat().st_size==info[int(plain)]['side']
-    if PLATFORM=='Linux':
-        subprocess.run(['sudo','install','-m755',str(src),str(target)],check=True)
-    else:
-        tmp=target.with_name('temporary-qp-benchmark'+target.suffix)
-        shutil.copy2(src,tmp)
-        for i in range(60):
-            try:
-                tmp.replace(target)
-                break
-            except PermissionError:
-                if i==59: raise
-                time.sleep(.1)
-    assert target.stat().st_size==src.stat().st_size
-
 def measure(i,v,kind):
     label=f'{kind}-{i}-{v}'
     restore()
-    select_backend('u' in v)
     variant=configure(v,kind=='verify')
     ENV['QP_OBJECTS']='0'
     ENV['QP_MAP']='1' if kind=='trace' else '0'
@@ -938,14 +919,6 @@ def measure(i,v,kind):
         row.update(ckScheduled=p.get('ckScheduled'),ckReady=p.get('ckReady'),beforeClient=t.get('beforeClient'),clientDone=t.get('afterProbes'),
             lateAio=number('lateState'),firstUse=number('firstUse')/1000,ckInit=int('ckBegin' in p))
         ensure(row['firstUse']>0,'client')
-        reads=next(k.split(':')[1:] for k in p if k.startswith('reader:'))
-        row['borrows']=int(reads[0])
-        row['released']=int(reads[1])
-        level=info[int('u' in v)]
-        row['archiveBytes']=level['total']
-        row['backendBytes']=level['side']
-        ensure(int(reads[2])==level['entry'],'entry',reads)
-        ensure(row['released']==1 and ('f' in v)==(row['borrows']>1500),'handle',reads)
         for stage in ['env','publish','agents','post','beforeQuery','phaseTwo']:
             row['count_'+stage]=next((int(k.split(':')[-1]) for k in p if k.startswith('nmod:'+stage+':')),None)
         row['slots']=next((int(k.split(':')[1]) for k in p if k.startswith('remaining:')),None)
@@ -1036,8 +1009,6 @@ def calibrate(tag):
         total=sum(((x*17)%509)^x for x in range(1200000))
         runtimes.append(round((time.perf_counter_ns()-before)/1e6,2))
     print('INTERPRETER',json.dumps([tag,total,runtimes]),flush=True)
-info=json.loads(Path('probe/size.json').read_text(encoding='utf8'))
-print('CONTROL',json.dumps(info),flush=True)
 calibrate('before')
 setup()
 run(0,'TQE','cal')
@@ -1074,16 +1045,16 @@ for method in ('zip','raw'):
     archives[method]=(str(file.resolve()), hashlib.sha256(data).hexdigest())
     print('STARTUP_SET',method,len(packed),len(data),archives[method][1],flush=True)
 del packed, data
-arms=['TQEX5','TQEXu5','TQEXf5','TQEXfu5']
-orders=[[0,1,3,2],[1,2,0,3],[2,3,1,0],[3,0,2,1],[0,2,3,1],[1,3,2,0]]
-for i,order in enumerate(orders,1):
+arms=['TQEX5','TQEXj5','TQEXb5']
+for i,order in enumerate([[0,1,2],[2,1,0],[1,2,0],[0,2,1],[2,0,1],[1,0,2]],1):
     for j in order:
-        if j==3 and i%2==0:run(i,'TQEXfuPK5','now')
         run(i,arms[j],'now')
-        if j==3 and i%2:run(i,'TQEXfuPK5','now')
+    if i%2==0:
+        for k in range(3):
+            run(i//2,arms[(i//2+k)%3].replace("X","Xv"),'inspect')
 snapshots={}
 schemas={}
-for i,v in enumerate(('TQEX5','TQEXfu5'),1):
+for i,v in enumerate(('TQEX5','TQEXb5'),1):
     run(i,v,'trace')
     data=snapshots.get(v,{})
     for stage in ('env','publish','agents','post','beforeQuery','after'):
@@ -1098,7 +1069,7 @@ for i,v in enumerate(('TQEX5','TQEXfu5'),1):
         groups[group]=groups.get(group,0)+int(fields[1])
     print('ORIGINS',v,json.dumps(sorted(groups.items(),key=lambda item:-item[1])[:35]),flush=True)
 for stage in ('publish','beforeQuery','after'):
-    left,right=[set(snapshots.get(v,{}).get(stage,())) for v in ('TQEX5','TQEXfu5')]
+    left,right=[set(snapshots.get(v,{}).get(stage,())) for v in ('TQEX5','TQEXb5')]
     print('EQUAL_SET',stage,len(left),len(right),sorted(left-right)[:20],sorted(right-left)[:20],flush=True)
 print('API_PATHS',json.dumps([len(s['paths']) for s in schemas.values()]),flush=True)
 assert len(schemas)==2 and len({tuple(sorted(s['paths'])) for s in schemas.values()})==1

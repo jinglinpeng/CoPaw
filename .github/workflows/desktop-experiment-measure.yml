@@ -1,4 +1,4 @@
-name: "Desktop experiment • compression level zero versus same packaged module bytecode"
+name: "Desktop experiment • trace chat commits, layout and message tasks at three input timings"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,11 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: windows, os: windows-latest, source: 50082650180, lane: pyz}
+          - {id: windows, os: windows-latest, source: 50082650180, lane: render}
 
-          - {id: macos, os: macos-26-intel, source: 50082650180, lane: pyz}
+          - {id: macos, os: macos-26-intel, source: 50082650180, lane: render}
 
-          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: pyz}
+          - {id: linux, os: ubuntu-24.04, source: 50082650180, lane: render}
 
     env:
       PYTHONUTF8: '1'
@@ -197,7 +197,7 @@ jobs:
               p.write_text(src,encoding='utf-8')
               compile(src,str(p),'exec')
               scripts.append((name,str(p),'PYSOURCE'))
-          add("stage_clock", "import sys, os, time\nsys._qp_start=[(\"firstHook\", time.time_ns()//1000000)]\nsys._reader_calls=0\nsys._reader_closed=False\ndef _start_reader():\n    if \"f\" not in os.environ.get(\"QP_TRIAL\",\"\"):\n        def empty():\n            sys._reader_closed=True\n        return empty\n    import pyimod01_archive as archive\n    import pyimod02_importers as importer\n    import _thread\n    assert not hasattr(archive,\"open\")\n    name=importer.pyz_archive._filename\n    actor=_thread.get_ident()\n    source=open(name,\"rb\")\n    class DuringLaunch:\n        def __enter__(self):\n            sys._reader_calls+=1\n            return source\n        def __exit__(self,*exc):\n            return False\n    shared=DuringLaunch()\n    def borrow(filename,mode=\"r\",*args,**kw):\n        if filename==name and mode==\"rb\" and _thread.get_ident()==actor and not source.closed:\n            return shared\n        return open(filename,mode,*args,**kw)\n    archive.open=borrow\n    def stop():\n        del archive.open\n        source.close()\n        sys._reader_closed=source.closed and not hasattr(archive,\"open\")\n    return stop\nsys._release_probe=_start_reader()\ndel _start_reader")
+          add("stage_clock", "import sys,time\nsys._qp_start=[('firstHook', time.time_ns()//1000000)]")
           for hook in hooks:
               src=next((p/(hook+'.py')).read_text(encoding='utf8') for p in rthdirs if (p/(hook+'.py')).is_file())
               add(hook,src)
@@ -208,39 +208,6 @@ jobs:
           deps=PYZ([]).dependencies
           exe=EXE([(name,str(pyzpath),'PYZ')],deps,scripts,[],name='qwenpaw-backend',debug=False,exclude_binaries=True,upx=False,strip=False,console=PLATFORM!='Windows')
           shutil.copy2(exe.name,lab/Path(exe.name).name)
-          # Match the writer's PYZ compression level 0, byte for byte per
-          # module after inflation. Keep the bootloader and script settings.
-          import zlib,struct,marshal,hashlib
-          data=pyzpath.read_bytes()
-          old=marshal.loads(data[struct.unpack("!i",data[8:12])[0]:])
-          assert dict(old)==dict(pyz.toc)
-          test=lab/"level0.pyz"
-          table=[]
-          with test.open("wb") as dest:
-              dest.write(data[:17])
-              for key,(tag,offset,size) in pyz.toc.items():
-                  if not size:
-                      table.append((key,(tag,dest.tell(),0)))
-                      continue
-                  raw=zlib.decompress(data[offset:offset+size])
-                  plain=zlib.compress(raw,0)
-                  assert zlib.decompress(plain)==raw
-                  table.append((key,(tag,dest.tell(),len(plain))))
-                  dest.write(plain)
-              position=dest.tell()
-              dest.write(marshal.dumps(table))
-              dest.seek(8)
-              dest.write(struct.pack("!i",position))
-          alt=EXE([(name,str(test),'PYZ')],deps,scripts,[],name='level0-backend',debug=False,exclude_binaries=True,upx=False,strip=False,console=PLATFORM!='Windows')
-          shutil.copy2(alt.name,lab/Path(alt.name).name)
-          built=CArchiveReader(str(alt.name))
-          assert hashlib.sha256(built.extract(next(k for k,v in built.toc.items() if v[-1]==PKG_ITEM_PYZ))).digest()==hashlib.sha256(test.read_bytes()).digest()
-          assert pyz.toc['qwenpaw'][2]!=dict(table)['qwenpaw'][2]
-          info=[]
-          for tof,source,binpath in [(pyz.toc,pyzpath,exe.name),(dict(table),test,alt.name)]:
-              info.append(dict(entry=tof['qwenpaw'][2],total=source.stat().st_size,side=Path(binpath).stat().st_size,
-                  modules=len(tof),sha=hashlib.sha256(source.read_bytes()).hexdigest()))
-          (lab/'size.json').write_text(json.dumps(info),encoding='utf8')
           print('DIAGNOSTIC_READY',Path(exe.name).name,flush=True)
           PY
           "$exe" -m PyInstaller --noconfirm --clean boot.spec
