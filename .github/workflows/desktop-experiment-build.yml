@@ -1,4 +1,4 @@
-name: "Desktop experiment • PR 8804 on-demand market startup (three packages)"
+name: "Desktop experiment • PR 8804 phase two market startup (three packages)"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -49,7 +49,7 @@ jobs:
           expected=bfb99989a8acaabeff29fd05b1307dcf2a5f8e8e
           if [ "${{ matrix.variant }}" = pr ]; then
             git -C .. show HEAD:benchmark/acceptance.patch | git apply --index -
-            expected=8833e4c6fb589746d0e23990593260889c26883d
+            expected=f9caa33e9b9a20d886f4be681b1177db39226017
           fi
           echo "Product tree $(git write-tree)"
           test "$(git write-tree)" = "$expected"

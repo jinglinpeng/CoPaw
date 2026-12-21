@@ -66,16 +66,8 @@ for path, target, key in [
     (app, '    app.state.startup_ready = asyncio.Event()', 'lifespan'),
     (app, '            await prepare_startup_plugins(', 'phaseOne'),
     (app, '                app.state.startup_ready.set()', 'agents'),
-    (app, '                app.state.market_ready.set()', 'earlyMarket'),
+    (app, '            app.state.market_ready.set()', 'market'),
 ]:
     space = target[:len(target) - len(target.lstrip())]
     change(path, '\n' + target,
            f'\n{space}from qwenpaw import _ab_mark\n{space}_ab_mark("{key}")\n' + target)
-change(app, '\n            app.state.market_ready.set()\n            app.state.pawapp_scan_pending = False', '''
-            from qwenpaw import _ab_mark
-            _ab_mark("pluginsDone")
-            if not app.state.market_ready.is_set():
-                _ab_mark("market")
-            app.state.market_ready.set()
-            app.state.pawapp_scan_pending = False''')
-change(app, '                _ab_mark("earlyMarket")', '                _ab_mark("earlyMarket")\n                _ab_mark("market")')

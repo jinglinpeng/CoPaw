@@ -1,5 +1,5 @@
 diff --git a/console/src/tauri/DesktopClient.tsx b/console/src/tauri/DesktopClient.tsx
-index 5fff397ac76d58fbc15afa675f327886c71a6467..2a0d23ec055a9196e31e82503bc3a53e0027743c 100644
+index 5fff397ac..2a0d23ec0 100644
 --- a/console/src/tauri/DesktopClient.tsx
 +++ b/console/src/tauri/DesktopClient.tsx
 @@ -138,6 +138,9 @@ function DesktopContent({
@@ -13,7 +13,7 @@ index 5fff397ac76d58fbc15afa675f327886c71a6467..2a0d23ec055a9196e31e82503bc3a53e
      });
      return () => {
 diff --git a/console/src/utils/lazyWithRetry.ts b/console/src/utils/lazyWithRetry.ts
-index 06f0ab6482b7b8f47d879d64a1e513181494d971..19dc830ad2ca5f73ab2988df39467ef702d3bff6 100644
+index 06f0ab648..19dc830ad 100644
 --- a/console/src/utils/lazyWithRetry.ts
 +++ b/console/src/utils/lazyWithRetry.ts
 @@ -68,10 +68,13 @@ function recoverableLazy(
@@ -43,7 +43,7 @@ index 06f0ab6482b7b8f47d879d64a1e513181494d971..19dc830ad2ca5f73ab2988df39467ef7
   * ```ts
   * // from src/layouts/MainLayout/ — bare directory, index.tsx resolved automatically
 diff --git a/src/qwenpaw/agents/skill_system/hub.py b/src/qwenpaw/agents/skill_system/hub.py
-index 23b49b14691162b53649a29812f82a5cccf3fd70..99e5a59c39a316a3b2758fe8ed220259606ff2cc 100644
+index 23b49b146..99e5a59c3 100644
 --- a/src/qwenpaw/agents/skill_system/hub.py
 +++ b/src/qwenpaw/agents/skill_system/hub.py
 @@ -2209,12 +2209,21 @@ PROVIDERS: list[tuple[InstallOrigin, _ProviderMatcher, _ProviderFetcher]] = [
@@ -71,18 +71,10 @@ index 23b49b14691162b53649a29812f82a5cccf3fd70..99e5a59c39a316a3b2758fe8ed220259
  
      for key, provider in market_registry.snapshot().items():
 diff --git a/src/qwenpaw/app/_app.py b/src/qwenpaw/app/_app.py
-index f2eaacc23290ad8554b769ae49ae83952951248d..88b4da8695a978095aa48240bcf5abcab95f4b65 100644
+index f2eaacc23..d67ee1553 100644
 --- a/src/qwenpaw/app/_app.py
 +++ b/src/qwenpaw/app/_app.py
-@@ -514,6 +514,7 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
-     app.state.get_agent_by_id = _get_agent_by_id
- 
-     app.state.startup_ready = asyncio.Event()
-+    app.state.market_requested = asyncio.Event()
-     app.state.market_ready = asyncio.Event()
-     app.state.market_startup_failed = False
-     app.state.startup_time = startup_start_time
-@@ -561,7 +562,7 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+@@ -561,7 +561,7 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
      async def _background_startup():  # pylint: disable=too-many-statements
          try:
              # ---- Plugin System (phase 1: startup-critical plugins) ----
@@ -91,66 +83,22 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..88b4da8695a978095aa48240bcf5abca
              logger.debug("Initializing plugin system...")
  
              from ..config.utils import get_plugins_dir
-@@ -680,7 +681,22 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+@@ -680,7 +680,6 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
              logger.debug(
                  "Phase 1: workspace plugins registered and providers activated",
              )
 -            app.state.market_ready.set()
-+
-+            async def _register_requested_markets() -> None:
-+                await app.state.market_requested.wait()
-+                await app.state.startup_ready.wait()
-+                # SDK plugins can provide markets without being Hub plugins.
-+                try:
-+                    await plugin_loader.load_all_plugins(
-+                        configs=plugin_configs,
-+                        types=["hub"],
-+                        capabilities=["markets"],
-+                        exclude=deferred_providers,
-+                    )
-+                except Exception:
-+                    logger.exception("Could not register skill markets")
-+                    app.state.market_startup_failed = True
-+                app.state.market_ready.set()
  
              def _mark_core_agents_ready(_results: dict[str, bool]) -> None:
                  """Publish readiness after the core agent phase."""
-@@ -689,12 +705,23 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
-                 startup_display.mark_core_ready(core_elapsed)
-                 app.state.startup_ready.set()
- 
--            startup_results = (
--                await workspace_registry.start_all_configured_agents(
--                    on_core_ready=_mark_core_agents_ready,
--                    startup_display=startup_display,
-+            # Only an early market request should compete with the first chat.
-+            async with asyncio.TaskGroup() as startup_tasks:
-+                early_markets = startup_tasks.create_task(
-+                    _register_requested_markets(),
-                 )
--            )
-+                startup_results = (
-+                    await workspace_registry.start_all_configured_agents(
-+                        on_core_ready=_mark_core_agents_ready,
-+                        startup_display=startup_display,
-+                    )
-+                )
-+                if not (
-+                    app.state.market_requested.is_set()
-+                    and app.state.startup_ready.is_set()
-+                ):
-+                    # No demand or no core-ready callback. Use phase 2.
-+                    early_markets.cancel()
-             if startup_results.get("default") is False:
-                 startup_display.mark_failed(
-                     "Default agent failed to start",
-@@ -714,14 +741,14 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+@@ -714,14 +713,15 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
                  name="qwenpaw-provider-catalog-sync",
              )
  
 -            # Phase 2: load remaining plugins (channel plugins already
 -            # loaded — load_plugin skips them automatically)
-+            # The normal pass skips any markets registered on demand.
++            # Phase 2 registers Hub providers alongside the remaining plugins.
++            # Only market consumers need to wait for the full provider list.
              plugin_configs = load_config(get_config_path()).plugins
              loaded_plugins = await plugin_loader.load_all_plugins(
                  configs=plugin_configs,
@@ -161,7 +109,7 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..88b4da8695a978095aa48240bcf5abca
              app.state.pawapp_scan_pending = False
              logger.debug(
                  f"Loaded {len(loaded_plugins)} plugin(s) with "
-@@ -994,12 +1021,36 @@ def _resolve_console_static_dir() -> str:
+@@ -994,12 +994,36 @@ def _resolve_console_static_dir() -> str:
  
  
  _CONSOLE_STATIC_DIR = _resolve_console_static_dir()
@@ -201,7 +149,7 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..88b4da8695a978095aa48240bcf5abca
  # The SPA entry (index.html) must never be cached: it references content-hashed
  # JS/CSS bundles, so a stale cached index.html would keep pointing the WebView
  # at old asset hashes after a rebuild (see desktop dev cache issue). The hashed
-@@ -1061,6 +1112,11 @@ def get_doctor_runtime():
+@@ -1061,6 +1085,11 @@ def get_doctor_runtime():
  app.include_router(runtime_router)
  
  
@@ -213,7 +161,7 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..88b4da8695a978095aa48240bcf5abca
  app.include_router(api_router, prefix="/api")
  app.include_router(platform_callback_router)
  app.include_router(platform_runtime_router)
-@@ -1085,22 +1141,12 @@ app.include_router(browser_chrome_ws_router, prefix="/api")
+@@ -1085,22 +1114,12 @@ app.include_router(browser_chrome_ws_router, prefix="/api")
  app.include_router(browser_chrome_status_router, prefix="/api")
  register_builtin_control_links()
  
@@ -236,7 +184,7 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..88b4da8695a978095aa48240bcf5abca
  # Agent-scoped router: /api/agents/{agentId}/chats, etc.
  agent_scoped_router = create_agent_scoped_router()
  app.include_router(agent_scoped_router, prefix="/api")
-@@ -1111,10 +1157,8 @@ app.include_router(voice_router, tags=["voice"])
+@@ -1111,10 +1130,8 @@ app.include_router(voice_router, tags=["voice"])
  app.include_router(channel_callbacks_router)
  
  
@@ -249,7 +197,7 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..88b4da8695a978095aa48240bcf5abca
      _console_static = StaticFiles(
          directory=str(_console_path),
          check_dir=False,
-@@ -1130,14 +1174,6 @@ if os.path.isdir(_CONSOLE_STATIC_DIR):
+@@ -1130,14 +1147,6 @@ if os.path.isdir(_CONSOLE_STATIC_DIR):
  
          raise HTTPException(status_code=404, detail="Not Found")
  
@@ -265,7 +213,7 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..88b4da8695a978095aa48240bcf5abca
      @app.get("/console/")
      @app.get("/console/{full_path:path}")
 diff --git a/src/qwenpaw/app/mcp_plugin_upgrade.py b/src/qwenpaw/app/mcp_plugin_upgrade.py
-index 9208e7f9e6cca08a37031af14e73f6258ddd39b4..781d71d9e2037d6045e80787070eb27fb661d401 100644
+index 9208e7f9e..781d71d9e 100644
 --- a/src/qwenpaw/app/mcp_plugin_upgrade.py
 +++ b/src/qwenpaw/app/mcp_plugin_upgrade.py
 @@ -1170,7 +1170,7 @@ async def prepare_startup_plugins(
@@ -278,7 +226,7 @@ index 9208e7f9e6cca08a37031af14e73f6258ddd39b4..781d71d9e2037d6045e80787070eb27f
          activate=False,
      )
 diff --git a/src/qwenpaw/app/routers/__init__.py b/src/qwenpaw/app/routers/__init__.py
-index 88e4ae6bb6d8d9b009a63d39a4d0fe226d8def2c..38e0e0aecc01a16c05ec6fea8d5f709c6ed6eee1 100644
+index 88e4ae6bb..38e0e0aec 100644
 --- a/src/qwenpaw/app/routers/__init__.py
 +++ b/src/qwenpaw/app/routers/__init__.py
 @@ -44,46 +44,49 @@ from .terminal import router as terminal_router
@@ -346,25 +294,19 @@ index 88e4ae6bb6d8d9b009a63d39a4d0fe226d8def2c..38e0e0aecc01a16c05ec6fea8d5f709c
  
  def create_agent_scoped_router() -> APIRouter:
 diff --git a/src/qwenpaw/app/routers/market.py b/src/qwenpaw/app/routers/market.py
-index ba8c1c31f67c21c89da9108d754395eb6709fe3b..968e6c5a584efa45685a937becdd3068a2716f7d 100644
+index ba8c1c31f..3963400f1 100644
 --- a/src/qwenpaw/app/routers/market.py
 +++ b/src/qwenpaw/app/routers/market.py
-@@ -23,9 +23,12 @@ from ...utils.request_cancellation import (
+@@ -23,7 +23,7 @@ from ...utils.request_cancellation import (
  router = APIRouter(prefix="/market", tags=["market"])
  
  
 -async def _wait_for_market_ready(request: Request) -> None:
 +async def wait_for_market_ready(request: Request) -> None:
      ready = getattr(request.app.state, "market_ready", None)
--    if ready is not None:
-+    if ready is not None and not ready.is_set():
-+        requested = getattr(request.app.state, "market_requested", None)
-+        if requested is not None:
-+            requested.set()
+     if ready is not None:
          await ready.wait()
-     if getattr(request.app.state, "market_startup_failed", False):
-         raise HTTPException(
-@@ -92,7 +95,7 @@ class MarketSearchResponse(BaseModel):
+@@ -92,7 +92,7 @@ class MarketSearchResponse(BaseModel):
  
  @router.get("/providers", response_model=list[ProviderInfoSpec])
  async def get_market_providers(request: Request) -> list[ProviderInfoSpec]:
@@ -373,7 +315,7 @@ index ba8c1c31f67c21c89da9108d754395eb6709fe3b..968e6c5a584efa45685a937becdd3068
      return [_provider_info_to_spec(p) for p in list_providers()]
  
  
-@@ -106,7 +109,7 @@ async def market_search(
+@@ -106,7 +106,7 @@ async def market_search(
      body: MarketSearchRequest,
      request: Request,
  ) -> MarketSearchResponse:
@@ -383,7 +325,7 @@ index ba8c1c31f67c21c89da9108d754395eb6709fe3b..968e6c5a584efa45685a937becdd3068
      unknown = [k for k in body.provider_pages if k not in providers]
      if unknown:
 diff --git a/src/qwenpaw/app/routers/skills.py b/src/qwenpaw/app/routers/skills.py
-index 7e69e0078f55a1012be43d811144311360a108e6..8108c9429fa1d5a2a55bc28aa5d81a3d1bc7bf5a 100644
+index 7e69e0078..8108c9429 100644
 --- a/src/qwenpaw/app/routers/skills.py
 +++ b/src/qwenpaw/app/routers/skills.py
 @@ -32,6 +32,7 @@ from ...agents.skill_system.hub import (
@@ -459,7 +401,7 @@ index 7e69e0078f55a1012be43d811144311360a108e6..8108c9429fa1d5a2a55bc28aa5d81a3d
          result = await import_pool_skill_from_hub(
              bundle_url=body.bundle_url,
 diff --git a/src/qwenpaw/browser/control_link/playwright/adapter.py b/src/qwenpaw/browser/control_link/playwright/adapter.py
-index a5117eb9e1b2477bf1fea05cee82d5cfeda7df31..ce186d4f89b1d9b1538e0eb36cf5ff5f64046b81 100644
+index a5117eb9e..ce186d4f8 100644
 --- a/src/qwenpaw/browser/control_link/playwright/adapter.py
 +++ b/src/qwenpaw/browser/control_link/playwright/adapter.py
 @@ -12,13 +12,12 @@ import logging
@@ -510,7 +452,7 @@ index a5117eb9e1b2477bf1fea05cee82d5cfeda7df31..ce186d4f89b1d9b1538e0eb36cf5ff5f
          launch_kwargs, context_kwargs = _build_launch_kwargs(params)
          self._opening[owner] = context_kind
 diff --git a/src/qwenpaw/plugins/python_backend.py b/src/qwenpaw/plugins/python_backend.py
-index ef3e5f8ccc99cba0021852eb9ed8ae004324f689..700bd4c4c124140e176026f4d2faa87334827b28 100644
+index ef3e5f8cc..700bd4c4c 100644
 --- a/src/qwenpaw/plugins/python_backend.py
 +++ b/src/qwenpaw/plugins/python_backend.py
 @@ -714,11 +714,12 @@ class PythonBackend:
@@ -538,7 +480,7 @@ index ef3e5f8ccc99cba0021852eb9ed8ae004324f689..700bd4c4c124140e176026f4d2faa873
                      # survives cancellation, removal and a subsequent disk upgrade.
                      facts = _capture_host_module_facts(
 diff --git a/src/qwenpaw/providers/adapters/anthropic.py b/src/qwenpaw/providers/adapters/anthropic.py
-index b62caf95ae81adbc6a5b50749ae66c633cb00b40..4b8cfacf8a7973ade203a5546eedb9d9d5e32cac 100644
+index b62caf95a..4b8cfacf8 100644
 --- a/src/qwenpaw/providers/adapters/anthropic.py
 +++ b/src/qwenpaw/providers/adapters/anthropic.py
 @@ -2,15 +2,22 @@
@@ -574,7 +516,7 @@ index b62caf95ae81adbc6a5b50749ae66c633cb00b40..4b8cfacf8a7973ade203a5546eedb9d9
              "base_url": anthropic_base_url(self.credential.base_url),
          }
 diff --git a/src/qwenpaw/providers/anthropic_provider.py b/src/qwenpaw/providers/anthropic_provider.py
-index 5dfb5a237bd6b9c0c458e0d605a0a6f835c95e4d..80469b588444d96c40dbf4fdf76db1cc02e371a7 100644
+index 5dfb5a237..80469b588 100644
 --- a/src/qwenpaw/providers/anthropic_provider.py
 +++ b/src/qwenpaw/providers/anthropic_provider.py
 @@ -6,10 +6,9 @@ from __future__ import annotations
@@ -680,7 +622,7 @@ index 5dfb5a237bd6b9c0c458e0d605a0a6f835c95e4d..80469b588444d96c40dbf4fdf76db1cc
              resp = await client.messages.create(
                  model=model_id,
 diff --git a/src/qwenpaw/providers/gemini_provider.py b/src/qwenpaw/providers/gemini_provider.py
-index e0de4959b11b7fe489173eb06aaeff8d3b030807..cdeba4125fdf8e87f9e481d4e9b84553bb3f7544 100644
+index e0de4959b..cdeba4125 100644
 --- a/src/qwenpaw/providers/gemini_provider.py
 +++ b/src/qwenpaw/providers/gemini_provider.py
 @@ -7,12 +7,10 @@ from __future__ import annotations
@@ -847,7 +789,7 @@ index e0de4959b11b7fe489173eb06aaeff8d3b030807..cdeba4125fdf8e87f9e481d4e9b84553
              )
              kwargs["client_kwargs"] = client_kwargs
 diff --git a/src/qwenpaw/providers/model_error_policy.py b/src/qwenpaw/providers/model_error_policy.py
-index afdb5c7f558b5a15c215df30836933677618023e..24b2dc06c5e85f18eda52145b1f3858e306c2e54 100644
+index afdb5c7f5..24b2dc06c 100644
 --- a/src/qwenpaw/providers/model_error_policy.py
 +++ b/src/qwenpaw/providers/model_error_policy.py
 @@ -3,10 +3,10 @@
@@ -918,7 +860,7 @@ index afdb5c7f558b5a15c215df30836933677618023e..24b2dc06c5e85f18eda52145b1f3858e
  
  @dataclass(frozen=True, slots=True)
 diff --git a/src/qwenpaw/tauri/entry.py b/src/qwenpaw/tauri/entry.py
-index ad1c5faee55ecfd257243ea84c0fbce1da083ca0..1b61e43f6ca5d27295241b85528a54a9738002f6 100644
+index ad1c5faee..1b61e43f6 100644
 --- a/src/qwenpaw/tauri/entry.py
 +++ b/src/qwenpaw/tauri/entry.py
 @@ -3,6 +3,7 @@
@@ -970,7 +912,7 @@ index ad1c5faee55ecfd257243ea84c0fbce1da083ca0..1b61e43f6ca5d27295241b85528a54a9
  
          server.run(sockets=[backend_socket])
 diff --git a/tests/unit/app/routers/test_skills_router.py b/tests/unit/app/routers/test_skills_router.py
-index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..e33c5905a7f1fbc7db497787b336b50ede7ea7c0 100644
+index a2f6330a7..67f77596c 100644
 --- a/tests/unit/app/routers/test_skills_router.py
 +++ b/tests/unit/app/routers/test_skills_router.py
 @@ -21,9 +21,10 @@ from pathlib import Path
@@ -994,7 +936,7 @@ index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..e33c5905a7f1fbc7db497787b336b50e
      with patch(
          "qwenpaw.app.agent_context.get_agent_for_request",
          new=AsyncMock(
-@@ -155,6 +154,76 @@ def test_list_pool_skills_returns_pool_specs(client):
+@@ -155,6 +154,73 @@ def test_list_pool_skills_returns_pool_specs(client):
  # ---------------------------------------------------------------------------
  
  
@@ -1022,13 +964,12 @@ index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..e33c5905a7f1fbc7db497787b336b50e
 +    key,
 +):
 +    app.state.market_ready = asyncio.Event()
-+    app.state.market_requested = asyncio.Event()
 +    messages = asyncio.Queue()
 +    request = Request({"type": "http", "app": app}, receive=messages.get)
 +    body = skills_module.HubInstallRequest(bundle_url=url, provider_key=key)
 +    with patch.object(skills_module, "import_pool_skill_from_hub") as fetch:
 +        task = asyncio.create_task(handler(body, request))
-+        await asyncio.wait_for(app.state.market_requested.wait(), timeout=5)
++        await asyncio.sleep(0)
 +        assert not task.done()
 +        if disconnect:
 +            messages.put_nowait({"type": "http.disconnect"})
@@ -1045,7 +986,6 @@ index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..e33c5905a7f1fbc7db497787b336b50e
 +@pytest.mark.parametrize("failed", [False, True])
 +def test_direct_links_skip_market(app, client, patch_get_agent, failed):
 +    app.state.market_ready = asyncio.Event()
-+    app.state.market_requested = asyncio.Event()
 +    if failed:
 +        app.state.market_ready.set()
 +        app.state.market_startup_failed = True
@@ -1065,14 +1005,13 @@ index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..e33c5905a7f1fbc7db497787b336b50e
 +        pool = client.post("/api/skills/pool/import", json=payload)
 +        assert pool.status_code == 200 and pool.json()["installed"]
 +        fetch.assert_awaited_once()
-+        assert not app.state.market_requested.is_set()
 +
 +
  def test_start_install_registers_task_and_returns_id(
      client,
      patch_get_agent,
 diff --git a/tests/unit/app/test_console_static_security.py b/tests/unit/app/test_console_static_security.py
-index cc51cc48608072c76aea34d353eda5f7e7c43d1c..1d020025b004086b30a07944dfe82dd66e2b18b0 100644
+index cc51cc486..1d020025b 100644
 --- a/tests/unit/app/test_console_static_security.py
 +++ b/tests/unit/app/test_console_static_security.py
 @@ -1,5 +1,5 @@
@@ -1236,7 +1175,7 @@ index cc51cc48608072c76aea34d353eda5f7e7c43d1c..1d020025b004086b30a07944dfe82dd6
 +    )
 diff --git a/tests/unit/app/test_startup_imports.py b/tests/unit/app/test_startup_imports.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..7e535bc30b0be798b8090c280098f4853930f38b
+index 000000000..7e535bc30
 --- /dev/null
 +++ b/tests/unit/app/test_startup_imports.py
 @@ -0,0 +1,47 @@
@@ -1288,7 +1227,7 @@ index 0000000000000000000000000000000000000000..7e535bc30b0be798b8090c280098f485
 +    )
 +    assert result.returncode == 0, result.stdout + result.stderr
 diff --git a/tests/unit/plugins/test_loader_dep_probing.py b/tests/unit/plugins/test_loader_dep_probing.py
-index 39c77eda731e981ec9392cd22d5280068bcb98a1..490fa962500078f1806c991094416a98d508a417 100644
+index 39c77eda7..490fa9625 100644
 --- a/tests/unit/plugins/test_loader_dep_probing.py
 +++ b/tests/unit/plugins/test_loader_dep_probing.py
 @@ -1533,9 +1533,9 @@ async def test_host_dependency_observation_recovers_concurrent_imports(
@@ -1305,7 +1244,7 @@ index 39c77eda731e981ec9392cd22d5280068bcb98a1..490fa962500078f1806c991094416a98
          for name in names:
              sys.modules.pop(name, None)
 diff --git a/tests/unit/providers/test_anthropic_provider.py b/tests/unit/providers/test_anthropic_provider.py
-index 4c04b17ebb46727335a2038f2378b397d463da0d..0d4091390f25d81844c5a8059cd3d5fe8c6cb67e 100644
+index 4c04b17eb..0d4091390 100644
 --- a/tests/unit/providers/test_anthropic_provider.py
 +++ b/tests/unit/providers/test_anthropic_provider.py
 @@ -6,6 +6,9 @@ import time
@@ -1371,7 +1310,7 @@ index 4c04b17ebb46727335a2038f2378b397d463da0d..0d4091390f25d81844c5a8059cd3d5fe
              self.status_code = 400
              self.message = "bad"
 diff --git a/tests/unit/providers/test_gemini_provider.py b/tests/unit/providers/test_gemini_provider.py
-index 14cd15eb11cf63b29a9d53600c124152693a7d03..2c2db0ebeeabb9d81dbbd5bc6cecb407a88afca3 100644
+index 14cd15eb1..2c2db0ebe 100644
 --- a/tests/unit/providers/test_gemini_provider.py
 +++ b/tests/unit/providers/test_gemini_provider.py
 @@ -7,6 +7,7 @@ import copy
