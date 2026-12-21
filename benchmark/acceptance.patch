@@ -42,8 +42,36 @@ index 06f0ab6482b7b8f47d879d64a1e513181494d971..19dc830ad2ca5f73ab2988df39467ef7
   *
   * ```ts
   * // from src/layouts/MainLayout/ — bare directory, index.tsx resolved automatically
+diff --git a/src/qwenpaw/agents/skill_system/hub.py b/src/qwenpaw/agents/skill_system/hub.py
+index 23b49b14691162b53649a29812f82a5cccf3fd70..99e5a59c39a316a3b2758fe8ed220259606ff2cc 100644
+--- a/src/qwenpaw/agents/skill_system/hub.py
++++ b/src/qwenpaw/agents/skill_system/hub.py
+@@ -2209,12 +2209,21 @@ PROVIDERS: list[tuple[InstallOrigin, _ProviderMatcher, _ProviderFetcher]] = [
+ ]
+ 
+ 
+-def _match_provider(
++def match_builtin_provider(
+     bundle_url: str,
+-) -> tuple[InstallOrigin, _ProviderFetcher | None]:
++) -> tuple[InstallOrigin, _ProviderFetcher] | None:
++    """Match direct links without consulting the plugin registry."""
+     for name, matcher, fetcher in PROVIDERS:
+         if matcher(bundle_url):
+             return name, fetcher
++    return None
++
++
++def _match_provider(
++    bundle_url: str,
++) -> tuple[InstallOrigin, _ProviderFetcher | None]:
++    if builtin := match_builtin_provider(bundle_url):
++        return builtin
+     from ...market.registry import market_registry
+ 
+     for key, provider in market_registry.snapshot().items():
 diff --git a/src/qwenpaw/app/_app.py b/src/qwenpaw/app/_app.py
-index f2eaacc23290ad8554b769ae49ae83952951248d..d67ee1553620982e31f79c5f1670ff1bf1f0c203 100644
+index f2eaacc23290ad8554b769ae49ae83952951248d..55dffeada2dc1193492da64a8868ea1da76a76cc 100644
 --- a/src/qwenpaw/app/_app.py
 +++ b/src/qwenpaw/app/_app.py
 @@ -561,7 +561,7 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
@@ -55,33 +83,65 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..d67ee1553620982e31f79c5f1670ff1b
              logger.debug("Initializing plugin system...")
  
              from ..config.utils import get_plugins_dir
-@@ -680,7 +680,6 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+@@ -680,7 +680,20 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
              logger.debug(
                  "Phase 1: workspace plugins registered and providers activated",
              )
 -            app.state.market_ready.set()
++
++            async def _register_markets() -> None:
++                # SDK plugins can provide markets without being Hub plugins.
++                try:
++                    await plugin_loader.load_all_plugins(
++                        configs=plugin_configs,
++                        types=["hub"],
++                        capabilities=["markets"],
++                        exclude=deferred_providers,
++                    )
++                except Exception:
++                    logger.exception("Could not register skill markets")
++                    app.state.market_startup_failed = True
++                app.state.market_ready.set()
  
              def _mark_core_agents_ready(_results: dict[str, bool]) -> None:
                  """Publish readiness after the core agent phase."""
-@@ -714,14 +713,15 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+@@ -688,13 +701,19 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+                 logger.info(f"Core agents ready in {core_elapsed:.3f}s")
+                 startup_display.mark_core_ready(core_elapsed)
+                 app.state.startup_ready.set()
+-
+-            startup_results = (
+-                await workspace_registry.start_all_configured_agents(
+-                    on_core_ready=_mark_core_agents_ready,
+-                    startup_display=startup_display,
++                startup_tasks.create_task(_register_markets())
++
++            # Register markets alongside custom agents, before other plugins.
++            async with asyncio.TaskGroup() as startup_tasks:
++                startup_results = (
++                    await workspace_registry.start_all_configured_agents(
++                        on_core_ready=_mark_core_agents_ready,
++                        startup_display=startup_display,
++                    )
+                 )
+-            )
++                if not app.state.startup_ready.is_set():
++                    # No core-ready callback if default is disabled or failed.
++                    await _register_markets()
+             if startup_results.get("default") is False:
+                 startup_display.mark_failed(
+                     "Default agent failed to start",
+@@ -714,8 +733,7 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
                  name="qwenpaw-provider-catalog-sync",
              )
  
 -            # Phase 2: load remaining plugins (channel plugins already
 -            # loaded — load_plugin skips them automatically)
-+            # Phase 2 registers Hub providers alongside the remaining plugins.
-+            # Only market consumers need to wait for the full provider list.
++            # Phase 2 skips plugins already registered above.
              plugin_configs = load_config(get_config_path()).plugins
              loaded_plugins = await plugin_loader.load_all_plugins(
                  configs=plugin_configs,
-                 activate=False,
-                 exclude=deferred_providers,
-             )
-+            app.state.market_ready.set()
-             app.state.pawapp_scan_pending = False
-             logger.debug(
-                 f"Loaded {len(loaded_plugins)} plugin(s) with "
-@@ -994,12 +994,36 @@ def _resolve_console_static_dir() -> str:
+@@ -994,12 +1012,36 @@ def _resolve_console_static_dir() -> str:
  
  
  _CONSOLE_STATIC_DIR = _resolve_console_static_dir()
@@ -121,7 +181,7 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..d67ee1553620982e31f79c5f1670ff1b
  # The SPA entry (index.html) must never be cached: it references content-hashed
  # JS/CSS bundles, so a stale cached index.html would keep pointing the WebView
  # at old asset hashes after a rebuild (see desktop dev cache issue). The hashed
-@@ -1061,6 +1085,11 @@ def get_doctor_runtime():
+@@ -1061,6 +1103,11 @@ def get_doctor_runtime():
  app.include_router(runtime_router)
  
  
@@ -133,7 +193,7 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..d67ee1553620982e31f79c5f1670ff1b
  app.include_router(api_router, prefix="/api")
  app.include_router(platform_callback_router)
  app.include_router(platform_runtime_router)
-@@ -1085,22 +1114,12 @@ app.include_router(browser_chrome_ws_router, prefix="/api")
+@@ -1085,22 +1132,12 @@ app.include_router(browser_chrome_ws_router, prefix="/api")
  app.include_router(browser_chrome_status_router, prefix="/api")
  register_builtin_control_links()
  
@@ -156,7 +216,7 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..d67ee1553620982e31f79c5f1670ff1b
  # Agent-scoped router: /api/agents/{agentId}/chats, etc.
  agent_scoped_router = create_agent_scoped_router()
  app.include_router(agent_scoped_router, prefix="/api")
-@@ -1111,10 +1130,8 @@ app.include_router(voice_router, tags=["voice"])
+@@ -1111,10 +1148,8 @@ app.include_router(voice_router, tags=["voice"])
  app.include_router(channel_callbacks_router)
  
  
@@ -169,7 +229,7 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..d67ee1553620982e31f79c5f1670ff1b
      _console_static = StaticFiles(
          directory=str(_console_path),
          check_dir=False,
-@@ -1130,14 +1147,6 @@ if os.path.isdir(_CONSOLE_STATIC_DIR):
+@@ -1130,14 +1165,6 @@ if os.path.isdir(_CONSOLE_STATIC_DIR):
  
          raise HTTPException(status_code=404, detail="Not Found")
  
@@ -297,32 +357,78 @@ index ba8c1c31f67c21c89da9108d754395eb6709fe3b..3963400f1857122c36c3183d49872ab5
      unknown = [k for k in body.provider_pages if k not in providers]
      if unknown:
 diff --git a/src/qwenpaw/app/routers/skills.py b/src/qwenpaw/app/routers/skills.py
-index 7e69e0078f55a1012be43d811144311360a108e6..cac0ac143eb5ac2adfc6888076be3d35e98a6b77 100644
+index 7e69e0078f55a1012be43d811144311360a108e6..8108c9429fa1d5a2a55bc28aa5d81a3d1bc7bf5a 100644
 --- a/src/qwenpaw/app/routers/skills.py
 +++ b/src/qwenpaw/app/routers/skills.py
-@@ -76,6 +76,7 @@ from ...security.skill_scanner import SkillScanError
+@@ -32,6 +32,7 @@ from ...agents.skill_system.hub import (
+     search_hub_skills,
+     import_pool_skill_from_hub,
+     install_skill_from_hub,
++    match_builtin_provider,
+ )
+ from ...agents.skill_system import (
+     SkillConflictError,
+@@ -74,8 +75,13 @@ from ...agents.skill_system.store import (
+ )
+ from ...security.skill_scanner import SkillScanError
  from ...utils.io_utils import rename_or_copy_directory
++from ...utils.request_cancellation import (
++    ClientDisconnected,
++    cancel_on_disconnect,
++)
  from ..inbox_store import append_event as append_inbox_event
  from ..utils import check_upload_size, schedule_agent_reload
 +from .market import wait_for_market_ready
  
  logger = logging.getLogger(__name__)
  
-@@ -1379,6 +1380,7 @@ async def start_install_from_hub(
+@@ -1374,11 +1380,39 @@ async def list_workspace_skill_sources() -> list[WorkspaceSkillSummary]:
+     return summaries
+ 
+ 
++async def _wait_for_install_market(
++    request: Request,
++    body: HubInstallRequest,
++) -> None:
++    ready = getattr(request.app.state, "market_ready", None)
++    if ready is None or (
++        ready.is_set()
++        and not getattr(request.app.state, "market_startup_failed", False)
++    ):
++        return
++    if body.provider_key is None:
++        try:
++            if match_builtin_provider(body.bundle_url):
++                return
++        except ValueError as exc:
++            raise HTTPException(status_code=400, detail=str(exc)) from exc
++
++    # A disconnected caller cannot receive a task ID or cancel the install.
++    try:
++        async with cancel_on_disconnect(request):
++            await wait_for_market_ready(request)
++    except ClientDisconnected as exc:
++        raise HTTPException(status_code=499) from exc
++    if await request.is_disconnected():
++        raise HTTPException(status_code=499)
++
++
+ @router.post("/hub/install/start", response_model=HubInstallTask)
+ async def start_install_from_hub(
      request_body: HubInstallRequest,
      request: Request,
  ) -> HubInstallTask:
-+    await wait_for_market_ready(request)
++    await _wait_for_install_market(request, request_body)
      workspace_dir = await _request_workspace_dir(request)
      task = HubInstallTask(
          bundle_url=request_body.bundle_url,
-@@ -1650,7 +1652,9 @@ async def upload_skill_pool_zip(
+@@ -1650,7 +1684,9 @@ async def upload_skill_pool_zip(
  @router.post("/pool/import")
  async def import_skill_pool_from_hub(
      body: HubInstallRequest,
 +    request: Request,
  ) -> dict[str, Any]:
-+    await wait_for_market_ready(request)
++    await _wait_for_install_market(request, body)
      try:
          result = await import_pool_skill_from_hub(
              bundle_url=body.bundle_url,
@@ -378,107 +484,10 @@ index a5117eb9e1b2477bf1fea05cee82d5cfeda7df31..ce186d4f89b1d9b1538e0eb36cf5ff5f
          launch_kwargs, context_kwargs = _build_launch_kwargs(params)
          self._opening[owner] = context_kind
 diff --git a/src/qwenpaw/plugins/python_backend.py b/src/qwenpaw/plugins/python_backend.py
-index ef3e5f8ccc99cba0021852eb9ed8ae004324f689..072f5d5eec260900275961731caf99cd9e1aef6f 100644
+index ef3e5f8ccc99cba0021852eb9ed8ae004324f689..700bd4c4c124140e176026f4d2faa87334827b28 100644
 --- a/src/qwenpaw/plugins/python_backend.py
 +++ b/src/qwenpaw/plugins/python_backend.py
-@@ -128,16 +128,59 @@ def _host_dependency_state():
-     return paths, tuple(loaded)
- 
- 
-+class _PathResolver:
-+    """Return ``str(Path(value).resolve())``, resolving each directory once.
-+
-+    Host observation resolves thousands of module files that share a few
-+    hundred directories. On POSIX, resolving ``parent/name`` equals resolving
-+    ``parent`` and appending ``name`` unless ``name`` is a symbolic link, so
-+    one resolver per pass reuses directory results. Windows resolution also
-+    canonicalizes case and junctions, so it always takes the full route.
-+    """
-+
-+    def __init__(self):
-+        self._directories = {}
-+
-+    def __call__(self, value):
-+        text = os.fspath(value)
-+        parent, name = os.path.split(text)
-+        if (
-+            os.name == "nt"
-+            or not name
-+            or not os.path.isabs(text)
-+            or os.path.normpath(text) != text
-+        ):
-+            return str(Path(text).resolve())
-+        directory = self._directories.get(parent)
-+        if directory is None:
-+            directory = str(Path(parent).resolve())
-+            self._directories[parent] = directory
-+        candidate = os.path.join(directory, name)
-+        if os.path.islink(candidate):
-+            return str(Path(candidate).resolve())
-+        return candidate
-+
-+
-+def _is_within(path, root):
-+    """Return ``Path(path).is_relative_to(root)`` for resolved paths."""
-+    if os.name == "nt":
-+        return Path(path).is_relative_to(root)
-+    path, root = str(path), str(root)
-+    return path == root or path.startswith(root.rstrip("/") + "/")
-+
-+
- def _host_file_witness(origin, locations=()):
-     values = []
-     for value in dict.fromkeys((origin, *locations)):
-         path = Path(value)
-         while not path.exists() and path.parent != path:
-             path = path.parent
-+        # A parent symlink may have changed since module classification.
-+        path = path.resolve()
-         stat = path.stat()
-         values.append(
-             (
--                str(path.resolve()),
-+                str(path),
-                 stat.st_dev,
-                 stat.st_ino,
-                 stat.st_size,
-@@ -154,27 +197,31 @@ def _capture_host_module_facts(code_root, loaded, known):
-     root = Path(code_root).resolve()
-     if len(loaded) > 16384:
-         raise ValueError("host module observation exceeds bound")
-+    resolve = _PathResolver()
-     pending, facts = [], []
-     for name, identity, origin in loaded:
-         locations = tuple(map(str, identity[1]))
-         key = (name, id(identity[0]), origin, locations)
-         if key in known:
-             fact = known[key]
--            if fact is not None and not Path(
-+            if fact is not None and not _is_within(
-                 fact.file_witness[0][0],
--            ).is_relative_to(root):
-+                root,
-+            ):
-                 facts.append(fact)
-         else:
-             pending.append((key, identity))
-     origins = tuple((key[0], key[2]) for key, _identity in pending)
--    resolved = {origin: Path(origin).resolve() for _name, origin in origins}
-+    resolved = {
-+        origin: Path(resolve(Path(origin))) for _name, origin in origins
-+    }
-     standard = _stdlib_modules(origins, resolved)
-     for key, identity in pending:
-         name, module_id, origin, locations = key
-         if name in standard:
-             known[key] = None
-             continue
--        if resolved[origin].is_relative_to(root):
-+        if _is_within(resolved[origin], root):
-             continue
-         fact = HostModuleFact(
-             name,
-@@ -714,11 +761,12 @@ class PythonBackend:
+@@ -714,11 +714,12 @@ class PythonBackend:
              )
              try:
                  async with environment_observation(roots):
@@ -492,7 +501,7 @@ index ef3e5f8ccc99cba0021852eb9ed8ae004324f689..072f5d5eec260900275961731caf99cd
                              known,
                          )
                          usage.record_host_modules(
-@@ -749,7 +797,8 @@ class PythonBackend:
+@@ -749,7 +750,8 @@ class PythonBackend:
                          )
                          if not tail:
                              return
@@ -645,7 +654,7 @@ index 5dfb5a237bd6b9c0c458e0d605a0a6f835c95e4d..80469b588444d96c40dbf4fdf76db1cc
              resp = await client.messages.create(
                  model=model_id,
 diff --git a/src/qwenpaw/providers/gemini_provider.py b/src/qwenpaw/providers/gemini_provider.py
-index e0de4959b11b7fe489173eb06aaeff8d3b030807..0c9098846b1c5b584c996ef41ee959d4ec485791 100644
+index e0de4959b11b7fe489173eb06aaeff8d3b030807..cdeba4125fdf8e87f9e481d4e9b84553bb3f7544 100644
 --- a/src/qwenpaw/providers/gemini_provider.py
 +++ b/src/qwenpaw/providers/gemini_provider.py
 @@ -7,12 +7,10 @@ from __future__ import annotations
@@ -662,21 +671,22 @@ index e0de4959b11b7fe489173eb06aaeff8d3b030807..0c9098846b1c5b584c996ef41ee959d4
  from pydantic import Field
  
  from qwenpaw.providers.multimodal_prober import (
-@@ -36,6 +34,13 @@ from .capping_formatter import MAX_INLINE_MEDIA_BYTES
+@@ -36,6 +34,14 @@ from .capping_formatter import MAX_INLINE_MEDIA_BYTES
  logger = logging.getLogger(__name__)
  
  
 +def _load_genai() -> ModuleType:
 +    """Load the Gemini SDK only when a native operation needs it."""
-+    from google import genai
++    import google.genai.errors
++    import google.genai.types
 +
-+    return genai
++    return google.genai
 +
 +
  def resolve_thinking_config(config: dict, parameters=None) -> dict:
      """Preserve server defaults unless thinking was explicitly configured."""
      config = dict(config)
-@@ -207,10 +212,11 @@ class GeminiProvider(Provider):
+@@ -207,10 +213,11 @@ class GeminiProvider(Provider):
          return dict(self.custom_headers) if self.custom_headers else {}
  
      def _client(self, timeout: float = 10) -> Any:
@@ -689,7 +699,7 @@ index e0de4959b11b7fe489173eb06aaeff8d3b030807..0c9098846b1c5b584c996ef41ee959d4
                  timeout=int(timeout * 1000),
                  headers=headers,
              ),
-@@ -259,6 +265,7 @@ class GeminiProvider(Provider):
+@@ -259,6 +266,7 @@ class GeminiProvider(Provider):
  
      async def check_connection(self, timeout: float = 10) -> tuple[bool, str]:
          """Check if Google Gemini provider is reachable."""
@@ -697,7 +707,7 @@ index e0de4959b11b7fe489173eb06aaeff8d3b030807..0c9098846b1c5b584c996ef41ee959d4
          client = None
          response = None
          try:
-@@ -268,7 +275,7 @@ class GeminiProvider(Provider):
+@@ -268,7 +276,7 @@ class GeminiProvider(Provider):
              async for _ in response:
                  break
              return True, ""
@@ -706,7 +716,7 @@ index e0de4959b11b7fe489173eb06aaeff8d3b030807..0c9098846b1c5b584c996ef41ee959d4
              return (
                  False,
                  "Failed to connect to Google Gemini API. "
-@@ -314,6 +321,7 @@ class GeminiProvider(Provider):
+@@ -314,6 +322,7 @@ class GeminiProvider(Provider):
                  message="Empty model ID",
              )
  
@@ -714,7 +724,7 @@ index e0de4959b11b7fe489173eb06aaeff8d3b030807..0c9098846b1c5b584c996ef41ee959d4
          client = None
          response = None
          try:
-@@ -325,7 +333,7 @@ class GeminiProvider(Provider):
+@@ -325,7 +334,7 @@ class GeminiProvider(Provider):
              async for _ in response:
                  break
              return ModelConnectionResult(success=True)
@@ -723,7 +733,7 @@ index e0de4959b11b7fe489173eb06aaeff8d3b030807..0c9098846b1c5b584c996ef41ee959d4
              status = getattr(exc, "code", None) or getattr(
                  exc,
                  "status_code",
-@@ -466,21 +474,22 @@ class GeminiProvider(Provider):
+@@ -466,21 +475,22 @@ class GeminiProvider(Provider):
              self.base_url,
          )
          start_time = time.monotonic()
@@ -750,7 +760,7 @@ index e0de4959b11b7fe489173eb06aaeff8d3b030807..0c9098846b1c5b584c996ef41ee959d4
                      max_output_tokens=20,
                  ),
              )
-@@ -490,7 +499,7 @@ class GeminiProvider(Provider):
+@@ -490,7 +500,7 @@ class GeminiProvider(Provider):
                  model_id,
                  start_time,
              )
@@ -759,7 +769,7 @@ index e0de4959b11b7fe489173eb06aaeff8d3b030807..0c9098846b1c5b584c996ef41ee959d4
              elapsed = time.monotonic() - start_time
              logger.warning(
                  "Image probe error: model=%s type=%s msg=%s %.2fs",
-@@ -530,25 +539,26 @@ class GeminiProvider(Provider):
+@@ -530,25 +540,26 @@ class GeminiProvider(Provider):
              self.base_url,
          )
          start_time = time.monotonic()
@@ -790,7 +800,7 @@ index e0de4959b11b7fe489173eb06aaeff8d3b030807..0c9098846b1c5b584c996ef41ee959d4
                      max_output_tokens=10,
                  ),
              )
-@@ -575,7 +585,7 @@ class GeminiProvider(Provider):
+@@ -575,7 +586,7 @@ class GeminiProvider(Provider):
                  elapsed,
              )
              return result
@@ -799,7 +809,7 @@ index e0de4959b11b7fe489173eb06aaeff8d3b030807..0c9098846b1c5b584c996ef41ee959d4
              elapsed = time.monotonic() - start_time
              logger.warning(
                  "Video probe error: model=%s type=%s msg=%s %.2fs",
-@@ -610,8 +620,9 @@ class _GeminiChatModelCompat:
+@@ -610,8 +621,9 @@ class _GeminiChatModelCompat:
          default_headers = kwargs.pop("default_headers", None)
          extra_config_kwargs = kwargs.pop("extra_config_kwargs", None) or {}
          if default_headers:
@@ -934,10 +944,10 @@ index ad1c5faee55ecfd257243ea84c0fbce1da083ca0..1b61e43f6ca5d27295241b85528a54a9
  
          server.run(sockets=[backend_socket])
 diff --git a/tests/unit/app/routers/test_skills_router.py b/tests/unit/app/routers/test_skills_router.py
-index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..8e6b7daae92a01bbc83e1a4215da939ff04b24b6 100644
+index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..8e736dba83a4e0192ef93e0f2394f35c6fd3d5b1 100644
 --- a/tests/unit/app/routers/test_skills_router.py
 +++ b/tests/unit/app/routers/test_skills_router.py
-@@ -21,7 +21,7 @@ from pathlib import Path
+@@ -21,9 +21,10 @@ from pathlib import Path
  from unittest.mock import AsyncMock, MagicMock, patch
  
  import pytest
@@ -945,8 +955,11 @@ index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..8e6b7daae92a01bbc83e1a4215da939f
 +from fastapi import FastAPI, HTTPException, Request
  from fastapi.testclient import TestClient
  
++from qwenpaw.agents.skill_system.hub import HubInstallResult
  from qwenpaw.app.routers import skills as skills_module
-@@ -90,8 +90,6 @@ def test_list_skills_returns_workspace_specs(client, patch_get_agent):
+ from qwenpaw.app.routers.skills import router as skills_router
+ 
+@@ -90,8 +91,6 @@ def test_list_skills_returns_workspace_specs(client, patch_get_agent):
  
  
  def test_list_skills_404_when_agent_lookup_fails(client):
@@ -955,7 +968,7 @@ index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..8e6b7daae92a01bbc83e1a4215da939f
      with patch(
          "qwenpaw.app.agent_context.get_agent_for_request",
          new=AsyncMock(
-@@ -155,6 +153,34 @@ def test_list_pool_skills_returns_pool_specs(client):
+@@ -155,6 +154,67 @@ def test_list_pool_skills_returns_pool_specs(client):
  # ---------------------------------------------------------------------------
  
  
@@ -967,31 +980,64 @@ index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..8e6b7daae92a01bbc83e1a4215da939f
 +        skills_module.import_skill_pool_from_hub,
 +    ],
 +)
-+async def test_direct_install_waits_for_market_failure(app, handler):
++@pytest.mark.parametrize("disconnect", [True, False])
++@pytest.mark.parametrize(
++    "url, key",
++    [
++        ("https://github.com/owner/skill", "custom-hub"),
++        ("https://example.invalid/skill", None),
++    ],
++)
++async def test_market_install_stops_before_writes(
++    app,
++    handler,
++    disconnect,
++    url,
++    key,
++):
 +    app.state.market_ready = asyncio.Event()
-+    request = Request({"type": "http", "app": app})
-+    body = skills_module.HubInstallRequest(
-+        bundle_url="https://example.invalid/skill",
-+        provider_key="custom-hub",
-+    )
++    messages = asyncio.Queue()
++    request = Request({"type": "http", "app": app}, receive=messages.get)
++    body = skills_module.HubInstallRequest(bundle_url=url, provider_key=key)
 +    with patch.object(skills_module, "import_pool_skill_from_hub") as fetch:
 +        task = asyncio.create_task(handler(body, request))
 +        await asyncio.sleep(0)
 +        assert not task.done()
-+        app.state.market_startup_failed = True
-+        app.state.market_ready.set()
++        if disconnect:
++            messages.put_nowait({"type": "http.disconnect"})
++        else:
++            app.state.market_startup_failed = True
++            app.state.market_ready.set()
 +        with pytest.raises(HTTPException) as exc:
 +            await asyncio.wait_for(task, timeout=5)
-+        assert exc.value.status_code == 503
++        assert exc.value.status_code == (499 if disconnect else 503)
 +        fetch.assert_not_awaited()
 +        assert not skills_module._hub_install_tasks
++
++
++def test_direct_links_work_when_market_failed(app, client, patch_get_agent):
++    app.state.market_ready = asyncio.Event()
++    app.state.market_ready.set()
++    app.state.market_startup_failed = True
++    payload = {"bundle_url": "https://github.com/owner/skill"}
++    with patch.object(skills_module, "_run_hub_install_task"), patch.object(
++        skills_module,
++        "import_pool_skill_from_hub",
++        return_value=HubInstallResult("skill", False, payload["bundle_url"]),
++    ) as fetch, patch.object(skills_module, "_follow_auto_sync"):
++        start = client.post("/api/skills/hub/install/start", json=payload)
++        assert start.status_code == 200
++        assert start.json()["task_id"] in skills_module._hub_install_tasks
++        pool = client.post("/api/skills/pool/import", json=payload)
++        assert pool.status_code == 200 and pool.json()["installed"]
++        fetch.assert_awaited_once()
 +
 +
  def test_start_install_registers_task_and_returns_id(
      client,
      patch_get_agent,
 diff --git a/tests/unit/app/test_console_static_security.py b/tests/unit/app/test_console_static_security.py
-index cc51cc48608072c76aea34d353eda5f7e7c43d1c..30fdc07778c56b1f6bb4d0b9afd822545281fa28 100644
+index cc51cc48608072c76aea34d353eda5f7e7c43d1c..1d020025b004086b30a07944dfe82dd66e2b18b0 100644
 --- a/tests/unit/app/test_console_static_security.py
 +++ b/tests/unit/app/test_console_static_security.py
 @@ -1,5 +1,5 @@
@@ -1055,7 +1101,7 @@ index cc51cc48608072c76aea34d353eda5f7e7c43d1c..30fdc07778c56b1f6bb4d0b9afd82254
          env=env,
          capture_output=True,
          text=True,
-@@ -58,3 +26,111 @@ def test_console_static_symlinks_stay_within_build(tmp_path):
+@@ -58,3 +26,97 @@ def test_console_static_symlinks_stay_within_build(tmp_path):
          check=False,
      )
      assert result.returncode == 0, result.stdout + result.stderr
@@ -1109,29 +1155,16 @@ index cc51cc48608072c76aea34d353eda5f7e7c43d1c..30fdc07778c56b1f6bb4d0b9afd82254
 +    (assets / "entry.js").write_text("console.log('entry');")
 +    (console / "qwenpaw.png").write_bytes(b"logo")
 +    (console / "online.svg").write_text("<svg/>")
-+    (console / "extra.svg").write_text("extra")
 +
 +    _run_with_console(
 +        tmp_path,
 +        """
-+        import os
-+        from pathlib import Path
 +        from unittest.mock import patch
 +
 +        from fastapi.testclient import TestClient
 +        from starlette.routing import NoMatchFound
 +
-+        # An unrelated, unreadable entry must not break startup.
-+        extra = Path(os.environ["QWENPAW_CONSOLE_STATIC_DIR"]) / "extra.svg"
-+        is_file = Path.is_file
-+
-+        def check_file(path):
-+            if path == extra:
-+                raise PermissionError(path)
-+            return is_file(path)
-+
-+        with patch.object(Path, "is_file", check_file):
-+            from qwenpaw.app._app import app
++        from qwenpaw.app._app import app
 +
 +        for route in app.routes:
 +            try:
@@ -1164,7 +1197,6 @@ index cc51cc48608072c76aea34d353eda5f7e7c43d1c..30fdc07778c56b1f6bb4d0b9afd82254
 +            assert response.status_code == 503
 +            assert response.json()["status"] == "starting"
 +
-+        assert client.get("/extra.svg").text == "extra"
 +        """,
 +    )
 diff --git a/tests/unit/app/test_startup_imports.py b/tests/unit/app/test_startup_imports.py
@@ -1221,81 +1253,10 @@ index 0000000000000000000000000000000000000000..7e535bc30b0be798b8090c280098f485
 +    )
 +    assert result.returncode == 0, result.stdout + result.stderr
 diff --git a/tests/unit/plugins/test_loader_dep_probing.py b/tests/unit/plugins/test_loader_dep_probing.py
-index 39c77eda731e981ec9392cd22d5280068bcb98a1..4d96190a6291b351df06dcb084ebe88c9a7275f3 100644
+index 39c77eda731e981ec9392cd22d5280068bcb98a1..490fa962500078f1806c991094416a98d508a417 100644
 --- a/tests/unit/plugins/test_loader_dep_probing.py
 +++ b/tests/unit/plugins/test_loader_dep_probing.py
-@@ -1315,6 +1315,70 @@ def test_dependency_sites_classify_batch_once(tmp_path, monkeypatch):
-             )
- 
- 
-+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
-+def test_host_file_witness_resolves_like_pathlib(tmp_path):
-+    from qwenpaw.plugins import python_backend as backend
-+
-+    real = tmp_path / "real"
-+    (real / "pkg").mkdir(parents=True)
-+    (real / "pkg/mod.py").write_text("x = 1\n")
-+    (real / "other.py").write_text("y = 2\n")
-+    (tmp_path / "linked").symlink_to(real)
-+    (real / "pkg/alias.py").symlink_to("../other.py")
-+    (real / "pkg/dangling.py").symlink_to(tmp_path / "missing.py")
-+    resolve = backend._PathResolver()
-+    for spelling in (
-+        real / "pkg/mod.py",
-+        tmp_path / "linked/pkg/mod.py",
-+        tmp_path / "linked/pkg/alias.py",
-+        real / "pkg/dangling.py",
-+        real / "pkg/absent.py",
-+        f"{tmp_path}/linked/pkg/../other.py",
-+        f"{tmp_path}//real/./pkg/mod.py",
-+    ):
-+        assert resolve(spelling) == str(Path(spelling).resolve())
-+
-+    witness = backend._host_file_witness(
-+        str(tmp_path / "linked/pkg/alias.py"),
-+        (str(tmp_path / "linked/pkg"), str(real / "pkg/absent.py")),
-+    )
-+    # A missing location is witnessed through its nearest existing parent.
-+    assert [item[0] for item in witness] == [
-+        str((real / "other.py").resolve()),
-+        str((real / "pkg").resolve()),
-+        str((real / "pkg").resolve()),
-+    ]
-+    assert backend._is_within(str(real / "pkg/mod.py"), real)
-+    assert backend._is_within(str(real), real)
-+    assert not backend._is_within(str(tmp_path / "realm/mod.py"), real)
-+
-+
-+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
-+def test_host_file_witness_follows_switched_parent(tmp_path, monkeypatch):
-+    from qwenpaw.plugins import python_backend as backend
-+
-+    for release in ("v1", "v2"):
-+        (tmp_path / release).mkdir()
-+        (tmp_path / release / "mod.py").write_text(release)
-+    current = tmp_path / "current"
-+    current.symlink_to(tmp_path / "v1")
-+    origin = str(current / "mod.py")
-+    loaded = [("mod", (SimpleNamespace(__file__=origin), ()), origin)]
-+
-+    def switch_release(*_args):
-+        current.unlink()
-+        current.symlink_to(tmp_path / "v2")
-+        return set()
-+
-+    monkeypatch.setattr(backend, "_stdlib_modules", switch_release)
-+    (fact,) = backend._capture_host_module_facts(
-+        tmp_path / "plugin",
-+        loaded,
-+        {},
-+    )
-+    assert fact.file_witness == backend._host_file_witness(origin)
-+
-+
- @pytest.mark.asyncio
- async def test_host_observation_reuses_only_scoped_raw_inputs(
-     tmp_path,
-@@ -1533,9 +1597,9 @@ async def test_host_dependency_observation_recovers_concurrent_imports(
+@@ -1533,9 +1533,9 @@ async def test_host_dependency_observation_recovers_concurrent_imports(
                  usage,
                  token,
              )

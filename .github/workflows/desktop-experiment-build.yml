@@ -1,4 +1,4 @@
-name: "Desktop experiment • package upstream and PR 8804 for acceptance"
+name: "Desktop experiment • PR 8804 revised market startup (three packages)"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -14,11 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: linux, os: ubuntu-24.04, suffix: 'linux-*.deb', variant: main}
           - {id: linux, os: ubuntu-24.04, suffix: 'linux-*.deb', variant: pr}
-          - {id: windows, os: windows-latest, suffix: 'Windows-setup.exe', variant: main}
           - {id: windows, os: windows-latest, suffix: 'Windows-setup.exe', variant: pr}
-          - {id: macos, os: macos-26-intel, suffix: 'macOS.zip', variant: main}
           - {id: macos, os: macos-26-intel, suffix: 'macOS.zip', variant: pr}
     defaults:
       run:
@@ -52,7 +49,7 @@ jobs:
           expected=bfb99989a8acaabeff29fd05b1307dcf2a5f8e8e
           if [ "${{ matrix.variant }}" = pr ]; then
             git -C .. show HEAD:benchmark/acceptance.patch | git apply --index -
-            expected=561781f1f217bb1098c2dc7c45b8c29a67a98150
+            expected=21c2a07072b3637272a55c30c871a1906e413ca8
           fi
           echo "Product tree $(git write-tree)"
           test "$(git write-tree)" = "$expected"

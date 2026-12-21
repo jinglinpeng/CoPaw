@@ -66,7 +66,7 @@ for path, target, key in [
     (app, '    app.state.startup_ready = asyncio.Event()', 'lifespan'),
     (app, '            await prepare_startup_plugins(', 'phaseOne'),
     (app, '                app.state.startup_ready.set()', 'agents'),
-    (app, '            app.state.market_ready.set()', 'market'),
+    (app, '                app.state.market_ready.set()', 'market'),
 ]:
     space = target[:len(target) - len(target.lstrip())]
     change(path, '\n' + target,
