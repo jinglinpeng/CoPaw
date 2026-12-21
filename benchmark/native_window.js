@@ -93,6 +93,18 @@
         if(tour){
           if(now-lastTour>250 && tourCount<12){lastTour=now;tourCount++;tour.click();}
         } else if(input && now>t.input+cfg.pause) {
+          if(cfg.marketOnly) {
+            (async () => {
+              const host=await invoke('agent_host_state');
+              t.listStart=Date.now();
+              const r=await window.fetch('http://127.0.0.1:'+host.port+'/api/market/providers');
+              const keys=(await r.json()).map(v=>v.key).sort();
+              t.listEnd=Date.now();
+              if(!r.ok || keys.join(',')!=='aliyun,clawhub,modelscope,qwenpaw') throw Error('Incomplete market');
+              await done(null);
+            })().catch(e=>done(String(e).slice(0,130)));
+            return;
+          }
           if(cfg.init){void done(null);return;}
           if(!t.filled && !input.disabled){
             if(has('.qwenpaw-bubble.qwenpaw-bubble-end')){void done("prior chat visible");return;}
