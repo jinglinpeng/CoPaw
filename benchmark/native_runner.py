@@ -290,7 +290,11 @@ def early_market(key, start):
                 if result['status'] not in ('pending','importing'): break
                 time.sleep(.04)
             valid=result['status']=='failed' and expected in str(result.get('error',''))
-        return dict(key=key,sent=sent,end=end,status=r.status_code,valid=valid)
+        extra={}
+        if key=='providers' and valid:
+            agents=client.get('/api/healthz').json().get('agents_loaded', [])
+            extra=dict(loaded=len(agents),customLoaded=len(set(agents)&CUSTOM))
+        return dict(key=key,sent=sent,end=end,wait=end-sent,status=r.status_code,valid=valid,**extra)
 
 supervisor = None
 
@@ -310,7 +314,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None):
          'profile':profile,'next':False,'history':bool(history),'path':history['path'] if history else None,
          'input':'.qwenpaw-sender [role="textbox"][contenteditable="true"], textarea.qwenpaw-sender-input',
          'button':'button.qwenpaw-sender-actions-btn.qwenpaw-btn-primary'}
-    cfg['pause']={'pause':1000,'idle':5500}.get(mode,0)
+    cfg['pause']=1000 if mode in ('pause','typing') else 0
     model.sink='/probe-'+secrets.token_hex(16)
     model.active=label
     cfg['sink']=f'http://127.0.0.1:{model.server_port}'+model.sink
@@ -382,7 +386,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None):
                     t['probeEnd']=ms()-start
                     keys=sorted(k["key"] for k in catalog.json())
                     t['firstCount']=len(keys)
-                    t['marketCode']=int(keys==([] if mode=="nohub" else ["aliyun","clawhub","modelscope","qwenpaw"]))
+                    t['marketCode']=int(keys==["aliyun","clawhub","modelscope","qwenpaw"])
                     t['marketWait']=t['probeEnd']-t['probeStart']
                     t['untilMarket']=t['probeEnd']
                     assert t['marketCode'],keys
@@ -407,6 +411,15 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None):
                 pid=next((p for p,_,key in data if key=='publish'),None)
                 stamps={key:v-start for p,v,key in data if p==pid}
                 t.update(stamps)
+                if variant=='pr' and not prime and not history:
+                    early='earlyMarket' in t
+                    print('MARKET_PATH',label,'requested' if early else 'normal',flush=True)
+                    if early:
+                        assert t['earlyMarket']>=t['agents']-5,t
+                    else:
+                        assert 'pluginsDone' in t,t
+                    if not label.startswith('race-'):
+                        assert not early or t['probeStart']<=t['earlyMarket'],t
                 if not prime and not history:
                     assert {'package','publish','agents','market','phaseOne','appImport'}<=set(stamps), data
                 rss=[m for when,m,p,_ in peak if p==pid and when<=t.get('reply',10**8)]
@@ -449,17 +462,6 @@ def trial(v,i,kind):
     label=f"{kind}-{i}-{v}"
     switch(v)
     restore(SAVED if kind=='history' else FIX)
-    if kind=='noqa':
-        path=WORK/'config.json'
-        config=json.loads(path.read_text(encoding="utf8"))
-        config['agents']['profiles']['QwenPaw_QA_Agent_0.2']['enabled']=False
-        path.write_text(json.dumps(config),encoding="utf8")
-    if kind=='nohub':
-        for key in ('aliyun','clawhub','modelscope','qwenpaw'):
-            plugin=WORK/'plugins'/(key+'-hub')
-            assert plugin.is_dir() and not plugin.is_symlink()
-            # Keep the installation intact outside this launch's disposable snapshot.
-            plugin.rename(HOME/key)
     try:
         if kind=='warm':
             window("prime-"+label,v,'prime',prime=True)
@@ -467,10 +469,7 @@ def trial(v,i,kind):
             Api().api_request('GET','/api/market/providers',timeout=50)
             time.sleep(1)
         t,chat=window(label,v,kind,history=saved if kind=='history' else None)
-        ids=Api().api_request('GET','/api/healthz',timeout=20).json()['agents_loaded']
-        assert ('QwenPaw_QA_Agent_0.2' in ids) == (kind!='noqa'),ids
-        if kind=='idle':assert t['filled']-t['input']>=5490
-        if kind=='pause':assert t['filled']-t['input']>=990
+        if kind in ('pause','typing'):assert t['filled']-t['input']>=990
         if kind=='race':
             assert all(x['valid'] and x['end']>=t['market']-5 for x in t['race']),t['race']
         if kind=='warmup' and v=='main':
@@ -491,19 +490,122 @@ def pair(kind, count):
         for v in (['main','pr'] if i%2 else ['pr','main']):
             trial(v,i,kind)
 
+# Build an independent, fully initialized snapshot through the real API.
+CUSTOM = {'verifyagent%d'%n for n in range(6)}
+MULTI = ROOT/'six-custom-agents'
+def health():
+    return set(Api().api_request("GET","/api/healthz",timeout=20).json()['agents_loaded'])
+def await_all_agents():
+    limit=time.monotonic()+60
+    while time.monotonic() < limit:
+        agents=health()
+        if CUSTOM <= agents:return len(agents)
+        time.sleep(.20)
+    raise AssertionError(('missing agents',CUSTOM-agents))
+
+def setup_multi():
+    switch('pr')
+    restore()
+    try:
+        window('add-agents','pr','setup',prime=True)
+        ensure_ready()
+        api=Api()
+        api.api_request('GET','/api/market/providers',timeout=30)
+        for uid in sorted(CUSTOM):
+            r=api.api_request('POST','/api/agents',json={'id':uid,'name':uid,'language':'en','skill_names':[]},timeout=40)
+            assert r.json()['id']==uid and r.json()['enabled']
+        print('AGENTS_LOADED',await_all_agents(),flush=True)
+    finally:
+        if RUNTIME.exists():stop()
+    shutil.copytree(HOME,MULTI,symlinks=True,ignore=shutil.ignore_patterns('Singleton*','*.sock','*.socket','*.lock-wal'))
+
+def multi_pair():
+    setup_multi()
+    for i in range(1,4):
+        for v in (['prev','pr'] if i%2 else ['pr','prev']):
+            switch(v)
+            restore(MULTI)
+            try:
+                label=f'race-multi-{i}-{v}'
+                t,_=window(label,v,'multi')
+                assert all(x['valid'] and x['end']>=t['market']-5 for x in t['race']),t['race']
+                print('AGENT_CHECK',label,await_all_agents(),flush=True)
+            finally:
+                if RUNTIME.exists():stop()
+
+
 saved={}
 SAVED=ROOT/'saved-conversation'
 print("RUNNER",PLATFORM,platform.machine(),os.cpu_count(),flush=True)
 switch("main")
 setup()
 pair("warmup",1)
-
-print('CONTROL main is the pre-review package 6bd86cba7, pr is faa5e8826',flush=True)
-scenarios=['now','noqa','nohub','pause','idle']
-for i in range(1,5):
-    for idx,case in enumerate(scenarios[i-1:]+scenarios[:i-1]):
-        for version in (['main','pr'] if (i+scenarios.index(case))%2 else ['pr','main']):
-            trial(version,i,case)
+pair("now",10)
+pair("pause",4)
+pair("history",4)
+pair("warm",2)
+trial("pr",1,"race")
+trial("prev",1,"prevwarmup")
+trial("parallel",1,"parallelwarmup")
+# Each version runs twice in every position. All six possible orderings.
+import itertools
+orders=list(itertools.permutations(('prev','parallel','pr')))
+for ix,order in enumerate(orders,1):
+    for version in order:
+        trial(version,ix,'review')
+for ix in range(1,5):
+    for version in (['parallel','pr'] if ix%2 else ['pr','parallel']):
+        trial(version,ix,'typing')
+multi_pair()
+PHASE="skill-check"
+if PHASE=='skill-check':
+    stock=['qwenpaw-hub','aliyun-hub','modelscope-hub','clawhub-hub']
+    PROMPT='DesktopPing Read the local qpviewprobe skill to get its reference.'
+    model.tool_call_name='Skill'
+    model.tool_call_arguments=json.dumps({'skill':'qpviewprobe'})
+    def check_skills(i,v,extra):
+        switch(v)
+        label=f'skills-{i}-{v}-{extra}'
+        restore()
+        plugins=WORK/'plugins'
+        seeded=json.loads((plugins/'.hub-defaults.json').read_text(encoding='utf-8'))
+        assert set(stock)<=set(seeded)
+        for name in stock:
+            root=plugins/name
+            assert not root.is_symlink()
+            assert json.loads((root/'plugin.json').read_text(encoding='utf-8'))['type']=='hub'
+        ws=WORK/'workspaces/default'
+        path=ws/'skill.json'
+        record=json.loads(path.read_text(encoding='utf-8')) if path.exists() else dict(schema_version='workspace-skill-manifest.v1',version=0,skills={})
+        model.preload_marker='Preload'+secrets.token_hex(8)
+        model.viewer_marker='Viewer'+secrets.token_hex(8)
+        model.flags=[]
+        def add(name,body,enabled=True,channel='console',preload=False,req=''):
+            dest=ws/'skills'/name
+            dest.mkdir(parents=True,exist_ok=False)
+            (dest/'SKILL.md').write_text(f'---\nname: {name}\ndescription: Local reference for {name}\n{req}---\nLocal reference {body}\n',encoding='utf-8')
+            record['skills'][name]=dict(enabled=enabled,channels=[channel],source='customized',preload=preload)
+        add('qpviewprobe',model.viewer_marker)
+        add('qppreloadprobe',model.preload_marker,preload=True)
+        add('qpdisabledprobe','DisabledQpMarker',enabled=False)
+        add('qpchannelprobe','OtherChannelQpMarker',channel='telegram',preload=True)
+        add('qpmissingprobe','MissingQpMarker',req='requires:\n  env: [QP_TEST_NEVER_SET_SKILL_REQUIREMENT]\n')
+        for ix in range(extra):
+            add('qpfixture%02d'%ix, 'Optional reference')
+        path.write_text(json.dumps(record),encoding='utf-8')
+        try:
+            t,_=window(label,v,"skills")
+            assert len(model.flags)==2,model.flags
+            first,second=model.flags
+            assert all(first[c] for c in ('viewerTool','listed','preloaded','filtered')),first
+            assert not first['bodyInRequest'] and not first['fromTool'],first
+            assert second['fromTool'] and second['filtered'],second
+            assert first['extras']==extra,first
+            print('SKILL_CHECK_OK',label,flush=True)
+        finally:
+            if RUNTIME.exists():stop()
+    for v in ('main','pr'):
+        check_skills(1,v,0)
 model.shutdown()
 model.server_close()
-print('REVIEW_MATRIX_COMPLETED',PLATFORM,flush=True)
+print("ON_DEMAND_COMPLETE",PLATFORM,flush=True)

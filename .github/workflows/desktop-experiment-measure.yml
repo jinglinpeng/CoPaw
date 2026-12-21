@@ -1,4 +1,4 @@
-name: "Desktop experiment • isolate contention on review pair only macos"
+name: "Desktop experiment • on-demand market acceptance linux"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: macos, os: macos-26-intel}
+          - {id: linux, os: ubuntu-24.04}
     env:
       PYTHONUTF8: '1'
     steps:
@@ -39,12 +39,30 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: 50574283099
-          name: accept-${{ matrix.id }}-pr
+          name: accept-${{ matrix.id }}-main
           path: pkg/main
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
+          run-id: 50574283099
+          name: accept-${{ matrix.id }}-pr
+          path: pkg/parallel
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50759182827
+          name: accept-${{ matrix.id }}-pr
+          path: pkg/prev
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
           run-id: 50746189985
+          name: accept-${{ matrix.id }}-pr
+          path: pkg/parallel
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50759182827
           name: accept-${{ matrix.id }}-pr
           path: pkg/pr
       - name: Check package hashes against the build logs
@@ -52,22 +70,22 @@ jobs:
         run: |
           python - <<'PY'
           import sys,hashlib,pathlib,os
-          hashes={"linux-main": "cfbc53b6f7d35095c65d403b81c3236531930b8b796555c95db4bb0b384993ed", "windows-main": "e05f7f8c48c4817a5ed0bd2e5005dcf71081b6266b4f618fc4f67f771440329b", "macos-main": "272d6269e854ea4d70867fea5764f195acfd49fcf304a23793fa68040f94e45c", "macos-pr": "58e88fe31c6cfc2a6e92c46ebeb6206d5a436cab98f302ca60c1a2997ebd93ac"}
-          for key in ['main','pr']:
+          hashes={"linux-prev": "cfbc53b6f7d35095c65d403b81c3236531930b8b796555c95db4bb0b384993ed", "linux-main": "48ab284d2e36f7e8d4380c1a09720f700cdf1915c620c65f0b0a7dc441eb8f5e", "windows-prev": "e05f7f8c48c4817a5ed0bd2e5005dcf71081b6266b4f618fc4f67f771440329b", "windows-main": "a79dd0062772611f70c73db636e2f1fb09b91b9635427c6fc2626e5fd3b31153", "macos-prev": "272d6269e854ea4d70867fea5764f195acfd49fcf304a23793fa68040f94e45c", "macos-main": "a3eb0dbd51bb6ab302ed97d44a94829594927f0880d8f9fc22064dcbbad8a6ff", "linux-parallel": "f469f74e885863847fa18bb8761c73093c00e882d81186c3ae7eee0e9cd1579c", "linux-pr": "ed03a12909487a3271ca4bee0221fe8989022b1001e1dd4c534af911fea55e65"}
+          for key in ['main','prev','parallel','pr']:
               item,=pathlib.Path('pkg',key).glob("QwenPaw-Tauri-*")
               with item.open("rb") as file:
                   sha=hashlib.file_digest(file,'sha256').hexdigest()
               print("ARCHIVE",key,sha,item.stat().st_size,flush=True)
               assert sha==hashes["${{ matrix.id }}-"+key]
           PY
-      - name: Stage both Debian packages and select /usr paths per launch
+      - name: Stage the Debian packages and select /usr paths per launch
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libgtk-3-0t64 libayatana-appindicator3-1 pkexec libtbb12 xvfb xauth dbus-x11
-          for v in main pr; do
+          for v in main prev parallel pr; do
             sudo dpkg-deb -x pkg/$v/*.deb /opt/qwen-$v
             test -x /opt/qwen-$v/usr/bin/qwenpaw-desktop
           done
@@ -79,23 +97,25 @@ jobs:
             sudo ln -sT "$RUNNER_TEMP/qp-probe/current$path" "$path"
           done
           echo "APP_MAIN=/usr/bin/qwenpaw-desktop" >> "$GITHUB_ENV"
+          echo "APP_PREV=/usr/bin/qwenpaw-desktop" >> "$GITHUB_ENV"
+          echo "APP_PARALLEL=/usr/bin/qwenpaw-desktop" >> "$GITHUB_ENV"
           echo "APP_PR=/usr/bin/qwenpaw-desktop" >> "$GITHUB_ENV"
-      - name: Expand both Intel macOS app bundles
+      - name: Expand the Intel macOS app bundles
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          for v in main pr; do
+          for v in main prev parallel pr; do
             ditto -xk pkg/$v/QwenPaw-Tauri-*-macOS.zip "$RUNNER_TEMP/native-$v"
             app="$RUNNER_TEMP/native-$v/QwenPaw Desktop.app"
             test -x "$app/Contents/MacOS/qwenpaw-desktop"
             key=$(echo "$v" | tr '[:lower:]' '[:upper:]')
             echo "APP_$key=$app/Contents/MacOS/qwenpaw-desktop" >> "$GITHUB_ENV"
           done
-      - name: Install both NSIS packages into separate target directories
+      - name: Install the NSIS packages into separate target directories
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          foreach ($ver in @('main','pr')) {
+          foreach ($ver in @('main','prev','parallel','pr')) {
             $dir = Join-Path $env:RUNNER_TEMP "native-$ver"
             $installer = Get-ChildItem "pkg/$ver/*-setup.exe" | Select-Object -First 1
             if (-not $installer) { throw "Missing installer for $ver" }
@@ -106,7 +126,7 @@ jobs:
             if (-not (Test-Path $app)) { throw "App missing at $app" }
             "APP_$($ver.ToUpperInvariant())=$app" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           }
-          foreach ($ver in @('main','pr')) {
+          foreach ($ver in @('main','prev','parallel','pr')) {
             Get-FileHash (Join-Path $env:RUNNER_TEMP "native-$ver/qwenpaw-desktop.exe")
             Get-FileHash (Join-Path $env:RUNNER_TEMP "native-$ver/binaries/qwenpaw-backend/qwenpaw-backend.exe")
           }
@@ -121,7 +141,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: review-overlap-${{ matrix.id }}-${{ github.run_attempt }}
+          name: on-demand-results-${{ matrix.id }}-${{ github.run_attempt }}
           path: native-results/
           retention-days: 14
           if-no-files-found: warn
