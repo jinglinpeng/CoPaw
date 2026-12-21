@@ -314,8 +314,7 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None):
          'profile':profile,'next':False,'history':bool(history),'path':history['path'] if history else None,
          'input':'.qwenpaw-sender [role="textbox"][contenteditable="true"], textarea.qwenpaw-sender-input',
          'button':'button.qwenpaw-sender-actions-btn.qwenpaw-btn-primary'}
-    cfg['marketOnly']=mode=='providers'
-    cfg['pause']=1000 if mode=='pause' else 0
+    cfg['pause']=1000 if mode in ('pause','typing') else 0
     model.sink='/probe-'+secrets.token_hex(16)
     model.active=label
     cfg['sink']=f'http://127.0.0.1:{model.server_port}'+model.sink
@@ -412,16 +411,15 @@ def window(label, variant, mode, *, prime=False, profile=False, history=None):
                 pid=next((p for p,_,key in data if key=='publish'),None)
                 stamps={key:v-start for p,v,key in data if p==pid}
                 t.update(stamps)
-                if mode=='providers':
-                    assert not model.requests and 'spawnBackend' in t
-                    assert t['input']<=t['listStart']<=t['listEnd']
-                    assert t['market']<=t['listEnd']+5
-                    t['listWait']=t['listEnd']-t['listStart']
-                    assert t['listWait']<30000
-                    if variant=='pr':
-                        print('MARKET_PATH',label,'requested' if 'earlyMarket' in t else 'normal',flush=True)
-                        if 'earlyMarket' in t:
-                            assert t['earlyMarket']>=max(t['agents'],t['listStart'])-5
+                if variant=='pr' and not prime and not history:
+                    early='earlyMarket' in t
+                    print('MARKET_PATH',label,'requested' if early else 'normal',flush=True)
+                    if early:
+                        assert t['earlyMarket']>=t['agents']-5,t
+                    else:
+                        assert 'pluginsDone' in t,t
+                    if not label.startswith('race-'):
+                        assert not early or t['probeStart']<=t['earlyMarket'],t
                 if not prime and not history:
                     assert {'package','publish','agents','market','phaseOne','appImport'}<=set(stamps), data
                 rss=[m for when,m,p,_ in peak if p==pid and when<=t.get('reply',10**8)]
@@ -471,7 +469,7 @@ def trial(v,i,kind):
             Api().api_request('GET','/api/market/providers',timeout=50)
             time.sleep(1)
         t,chat=window(label,v,kind,history=saved if kind=='history' else None)
-        if kind=='pause':assert t['filled']-t['input']>=990
+        if kind in ('pause','typing'):assert t['filled']-t['input']>=990
         if kind=='race':
             assert all(x['valid'] and x['end']>=t['market']-5 for x in t['race']),t['race']
         if kind=='warmup' and v=='main':
@@ -521,26 +519,93 @@ def setup_multi():
         if RUNTIME.exists():stop()
     shutil.copytree(HOME,MULTI,symlinks=True,ignore=shutil.ignore_patterns('Singleton*','*.sock','*.socket','*.lock-wal'))
 
-
-print("RUNNER",PLATFORM,platform.machine(),os.cpu_count(),flush=True)
-switch('prev')
-setup()
-def measure(v,i,tag,fixture):
-    switch(v)
-    restore(fixture)
-    try:
-        window(f'{tag}-{i}-{v}', v, 'providers', prime=True)
-        if fixture == MULTI:
-            print('AGENT_CHECK',tag,i,v,await_all_agents(),flush=True)
-    finally:
-        if RUNTIME.exists():stop()
-for v in ('prev','pr'):
-    measure(v,0,'warmup',FIX)
-setup_multi()
-for i in range(1,5):
-    for tag,fixture in ([('default',FIX),('multi',MULTI)] if i % 2 else [('multi',MULTI),('default',FIX)]):
+def multi_pair():
+    setup_multi()
+    for i in range(1,4):
         for v in (['prev','pr'] if i%2 else ['pr','prev']):
-            measure(v,i,tag,fixture)
+            switch(v)
+            restore(MULTI)
+            try:
+                label=f'race-multi-{i}-{v}'
+                t,_=window(label,v,'multi')
+                assert all(x['valid'] and x['end']>=t['market']-5 for x in t['race']),t['race']
+                print('AGENT_CHECK',label,await_all_agents(),flush=True)
+            finally:
+                if RUNTIME.exists():stop()
+
+
+saved={}
+SAVED=ROOT/'saved-conversation'
+print("RUNNER",PLATFORM,platform.machine(),os.cpu_count(),flush=True)
+switch("main")
+setup()
+pair("warmup",1)
+pair("now",10)
+pair("pause",4)
+pair("history",4)
+pair("warm",2)
+trial("pr",1,"race")
+trial("prev",1,"prevwarmup")
+trial("parallel",1,"parallelwarmup")
+# Each version runs twice in every position. All six possible orderings.
+import itertools
+orders=list(itertools.permutations(('prev','parallel','pr')))
+for ix,order in enumerate(orders,1):
+    for version in order:
+        trial(version,ix,'review')
+for ix in range(1,5):
+    for version in (['parallel','pr'] if ix%2 else ['pr','parallel']):
+        trial(version,ix,'typing')
+multi_pair()
+PHASE="skill-check"
+if PHASE=='skill-check':
+    stock=['qwenpaw-hub','aliyun-hub','modelscope-hub','clawhub-hub']
+    PROMPT='DesktopPing Read the local qpviewprobe skill to get its reference.'
+    model.tool_call_name='Skill'
+    model.tool_call_arguments=json.dumps({'skill':'qpviewprobe'})
+    def check_skills(i,v,extra):
+        switch(v)
+        label=f'skills-{i}-{v}-{extra}'
+        restore()
+        plugins=WORK/'plugins'
+        seeded=json.loads((plugins/'.hub-defaults.json').read_text(encoding='utf-8'))
+        assert set(stock)<=set(seeded)
+        for name in stock:
+            root=plugins/name
+            assert not root.is_symlink()
+            assert json.loads((root/'plugin.json').read_text(encoding='utf-8'))['type']=='hub'
+        ws=WORK/'workspaces/default'
+        path=ws/'skill.json'
+        record=json.loads(path.read_text(encoding='utf-8')) if path.exists() else dict(schema_version='workspace-skill-manifest.v1',version=0,skills={})
+        model.preload_marker='Preload'+secrets.token_hex(8)
+        model.viewer_marker='Viewer'+secrets.token_hex(8)
+        model.flags=[]
+        def add(name,body,enabled=True,channel='console',preload=False,req=''):
+            dest=ws/'skills'/name
+            dest.mkdir(parents=True,exist_ok=False)
+            (dest/'SKILL.md').write_text(f'---\nname: {name}\ndescription: Local reference for {name}\n{req}---\nLocal reference {body}\n',encoding='utf-8')
+            record['skills'][name]=dict(enabled=enabled,channels=[channel],source='customized',preload=preload)
+        add('qpviewprobe',model.viewer_marker)
+        add('qppreloadprobe',model.preload_marker,preload=True)
+        add('qpdisabledprobe','DisabledQpMarker',enabled=False)
+        add('qpchannelprobe','OtherChannelQpMarker',channel='telegram',preload=True)
+        add('qpmissingprobe','MissingQpMarker',req='requires:\n  env: [QP_TEST_NEVER_SET_SKILL_REQUIREMENT]\n')
+        for ix in range(extra):
+            add('qpfixture%02d'%ix, 'Optional reference')
+        path.write_text(json.dumps(record),encoding='utf-8')
+        try:
+            t,_=window(label,v,"skills")
+            assert len(model.flags)==2,model.flags
+            first,second=model.flags
+            assert all(first[c] for c in ('viewerTool','listed','preloaded','filtered')),first
+            assert not first['bodyInRequest'] and not first['fromTool'],first
+            assert second['fromTool'] and second['filtered'],second
+            assert first['extras']==extra,first
+            print('SKILL_CHECK_OK',label,flush=True)
+        finally:
+            if RUNTIME.exists():stop()
+    for v in ('main','pr'):
+        check_skills(1,v,0)
 model.shutdown()
 model.server_close()
-print('ON_DEMAND_COMPLETE',PLATFORM,flush=True)
+print("ON_DEMAND_COMPLETE",PLATFORM,flush=True)
