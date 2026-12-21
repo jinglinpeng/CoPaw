@@ -33,26 +33,24 @@ async def disconnect(path):
 
 async def run(case):
     from fastapi import HTTPException
-    hubs,release,core,custom,general,ready_for_core=[asyncio.Event() for _ in range(6)]
+    core,custom,general,release,ready_for_core = [asyncio.Event() for _ in range(5)]
     original=PluginLoader.load_all_plugins
     calls=[]
     async def load(loader,*args,**kwargs):
-        if kwargs.get('types')==['hub']:
-            assert 'markets' in kwargs['capabilities']
-            calls.append('hub')
-            hubs.set()
-            await release.wait()
-            if case=='failed':raise RuntimeError('simulated marketplace boot failure')
-        elif kwargs.get('types') is None:
+        kinds=kwargs.get('types')
+        if 'hub' in (kinds or ()) or 'markets' in (kwargs.get('capabilities') or ()):
+            calls.append('early')
+        if kinds is None:
             calls.append('general')
             general.set()
-            if case not in ('normal','disabled'):
-                await asyncio.Event().wait()
+            await release.wait()
+            if case=='failed':
+                raise RuntimeError('simulated phase two failure')
         return await original(loader,*args,**kwargs)
     async def agents(registry,on_core_ready,startup_display):
         ready_for_core.set()
         await core.wait()
-        if case=='disabled': return {}
+        if case=='disabled':return {}
         on_core_ready({'default':True})
         await custom.wait()
         return {'default':True}
@@ -63,48 +61,38 @@ async def run(case):
         async with lifespan(app):
             await asyncio.wait_for(ready_for_core.wait(),40)
             queries=[]
-            if case in ('early','disabled'):
-                queries.append(request())
-                await asyncio.wait_for(app.state.market_requested.wait(),5)
-                assert not queries[0].done() and not calls
+            if case in ('early','disabled','failed'):
+                queries.extend(request() for _ in range(4))
+                await asyncio.sleep(.05)
+                assert not calls and all(not t.done() for t in queries)
             core.set()
             if case!='disabled':
                 await asyncio.wait_for(app.state.startup_ready.wait(),5)
-            if case in ('normal','disabled'):
-                await asyncio.sleep(.1)
-                assert 'hub' not in calls
-                custom.set()
-                await asyncio.wait_for(app.state.market_ready.wait(),30)
-                assert calls==['general'],calls
-                assert not app.state.market_startup_failed
-                assert expected <= {r.key for r in await request()}
-                for t in queries:assert expected <= {r.key for r in await t}
-            else:
                 if case=='disconnect':
                     await disconnect('/api/skills/hub/install/start')
                     await disconnect('/api/skills/pool/import')
                 if case=='late':
-                    await asyncio.sleep(.1)
-                    assert not calls
+                    queries.extend(request() for _ in range(4))
+                await asyncio.sleep(.1)
+                assert not calls and not app.state.market_ready.is_set()
+                assert all(not t.done() for t in queries)
+            custom.set()
+            await asyncio.wait_for(general.wait(),10)
+            if case=='during':
                 queries.extend(request() for _ in range(4))
-                await asyncio.wait_for(hubs.wait(),5)
-                await asyncio.sleep(.05)
-                assert all(not q.done() for q in queries)
-                assert calls==['hub'] and not app.state.market_ready.is_set()
-                release.set()
-                await asyncio.wait_for(app.state.market_ready.wait(),30)
-                assert app.state.market_startup_failed == (case=='failed')
-                for q in queries:
-                    if case!='failed':
-                        assert expected <= {r.key for r in await q}
-                    else:
-                        try:await q
-                        except HTTPException as exc:assert exc.status_code==503
-                        else:raise AssertionError('failure not propagated')
-                assert not general.is_set()
-                custom.set()
-                await asyncio.wait_for(general.wait(),10)
-                assert calls==['hub','general'],calls
+            await asyncio.sleep(.05)
+            assert not app.state.market_ready.is_set() and all(not t.done() for t in queries)
+            release.set()
+            await asyncio.wait_for(app.state.market_ready.wait(),40)
+            assert app.state.market_startup_failed == (case=='failed')
+            for t in queries+[request()]:
+                try:
+                    rows=await asyncio.wait_for(t,5)
+                except HTTPException as exc:
+                    assert case=='failed' and exc.status_code==503
+                else:
+                    assert case!='failed' and expected <= {r.key for r in rows}
+            assert calls==['general'],calls
             assert not skills._hub_install_tasks
             install.assert_not_awaited()
             pool.assert_not_awaited()
