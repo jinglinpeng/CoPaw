@@ -71,10 +71,18 @@ index 23b49b14691162b53649a29812f82a5cccf3fd70..99e5a59c39a316a3b2758fe8ed220259
  
      for key, provider in market_registry.snapshot().items():
 diff --git a/src/qwenpaw/app/_app.py b/src/qwenpaw/app/_app.py
-index f2eaacc23290ad8554b769ae49ae83952951248d..55dffeada2dc1193492da64a8868ea1da76a76cc 100644
+index f2eaacc23290ad8554b769ae49ae83952951248d..88b4da8695a978095aa48240bcf5abcab95f4b65 100644
 --- a/src/qwenpaw/app/_app.py
 +++ b/src/qwenpaw/app/_app.py
-@@ -561,7 +561,7 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+@@ -514,6 +514,7 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+     app.state.get_agent_by_id = _get_agent_by_id
+ 
+     app.state.startup_ready = asyncio.Event()
++    app.state.market_requested = asyncio.Event()
+     app.state.market_ready = asyncio.Event()
+     app.state.market_startup_failed = False
+     app.state.startup_time = startup_start_time
+@@ -561,7 +562,7 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
      async def _background_startup():  # pylint: disable=too-many-statements
          try:
              # ---- Plugin System (phase 1: startup-critical plugins) ----
@@ -83,13 +91,15 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..55dffeada2dc1193492da64a8868ea1d
              logger.debug("Initializing plugin system...")
  
              from ..config.utils import get_plugins_dir
-@@ -680,7 +680,20 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+@@ -680,7 +681,22 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
              logger.debug(
                  "Phase 1: workspace plugins registered and providers activated",
              )
 -            app.state.market_ready.set()
 +
-+            async def _register_markets() -> None:
++            async def _register_requested_markets() -> None:
++                await app.state.market_requested.wait()
++                await app.state.startup_ready.wait()
 +                # SDK plugins can provide markets without being Hub plugins.
 +                try:
 +                    await plugin_loader.load_all_plugins(
@@ -105,43 +115,53 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..55dffeada2dc1193492da64a8868ea1d
  
              def _mark_core_agents_ready(_results: dict[str, bool]) -> None:
                  """Publish readiness after the core agent phase."""
-@@ -688,13 +701,19 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
-                 logger.info(f"Core agents ready in {core_elapsed:.3f}s")
+@@ -689,12 +705,23 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
                  startup_display.mark_core_ready(core_elapsed)
                  app.state.startup_ready.set()
--
+ 
 -            startup_results = (
 -                await workspace_registry.start_all_configured_agents(
 -                    on_core_ready=_mark_core_agents_ready,
 -                    startup_display=startup_display,
-+                startup_tasks.create_task(_register_markets())
-+
-+            # Register markets alongside custom agents, before other plugins.
++            # Only an early market request should compete with the first chat.
 +            async with asyncio.TaskGroup() as startup_tasks:
++                early_markets = startup_tasks.create_task(
++                    _register_requested_markets(),
+                 )
+-            )
 +                startup_results = (
 +                    await workspace_registry.start_all_configured_agents(
 +                        on_core_ready=_mark_core_agents_ready,
 +                        startup_display=startup_display,
 +                    )
-                 )
--            )
-+                if not app.state.startup_ready.is_set():
-+                    # No core-ready callback if default is disabled or failed.
-+                    await _register_markets()
++                )
++                if not (
++                    app.state.market_requested.is_set()
++                    and app.state.startup_ready.is_set()
++                ):
++                    # No demand or no core-ready callback. Use phase 2.
++                    early_markets.cancel()
              if startup_results.get("default") is False:
                  startup_display.mark_failed(
                      "Default agent failed to start",
-@@ -714,8 +733,7 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
+@@ -714,14 +741,14 @@ async def _application_lifespan(  # pylint: disable=too-many-statements,too-many
                  name="qwenpaw-provider-catalog-sync",
              )
  
 -            # Phase 2: load remaining plugins (channel plugins already
 -            # loaded — load_plugin skips them automatically)
-+            # Phase 2 skips plugins already registered above.
++            # The normal pass skips any markets registered on demand.
              plugin_configs = load_config(get_config_path()).plugins
              loaded_plugins = await plugin_loader.load_all_plugins(
                  configs=plugin_configs,
-@@ -994,12 +1012,36 @@ def _resolve_console_static_dir() -> str:
+                 activate=False,
+                 exclude=deferred_providers,
+             )
++            app.state.market_ready.set()
+             app.state.pawapp_scan_pending = False
+             logger.debug(
+                 f"Loaded {len(loaded_plugins)} plugin(s) with "
+@@ -994,12 +1021,36 @@ def _resolve_console_static_dir() -> str:
  
  
  _CONSOLE_STATIC_DIR = _resolve_console_static_dir()
@@ -181,7 +201,7 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..55dffeada2dc1193492da64a8868ea1d
  # The SPA entry (index.html) must never be cached: it references content-hashed
  # JS/CSS bundles, so a stale cached index.html would keep pointing the WebView
  # at old asset hashes after a rebuild (see desktop dev cache issue). The hashed
-@@ -1061,6 +1103,11 @@ def get_doctor_runtime():
+@@ -1061,6 +1112,11 @@ def get_doctor_runtime():
  app.include_router(runtime_router)
  
  
@@ -193,7 +213,7 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..55dffeada2dc1193492da64a8868ea1d
  app.include_router(api_router, prefix="/api")
  app.include_router(platform_callback_router)
  app.include_router(platform_runtime_router)
-@@ -1085,22 +1132,12 @@ app.include_router(browser_chrome_ws_router, prefix="/api")
+@@ -1085,22 +1141,12 @@ app.include_router(browser_chrome_ws_router, prefix="/api")
  app.include_router(browser_chrome_status_router, prefix="/api")
  register_builtin_control_links()
  
@@ -216,7 +236,7 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..55dffeada2dc1193492da64a8868ea1d
  # Agent-scoped router: /api/agents/{agentId}/chats, etc.
  agent_scoped_router = create_agent_scoped_router()
  app.include_router(agent_scoped_router, prefix="/api")
-@@ -1111,10 +1148,8 @@ app.include_router(voice_router, tags=["voice"])
+@@ -1111,10 +1157,8 @@ app.include_router(voice_router, tags=["voice"])
  app.include_router(channel_callbacks_router)
  
  
@@ -229,7 +249,7 @@ index f2eaacc23290ad8554b769ae49ae83952951248d..55dffeada2dc1193492da64a8868ea1d
      _console_static = StaticFiles(
          directory=str(_console_path),
          check_dir=False,
-@@ -1130,14 +1165,6 @@ if os.path.isdir(_CONSOLE_STATIC_DIR):
+@@ -1130,14 +1174,6 @@ if os.path.isdir(_CONSOLE_STATIC_DIR):
  
          raise HTTPException(status_code=404, detail="Not Found")
  
@@ -326,19 +346,25 @@ index 88e4ae6bb6d8d9b009a63d39a4d0fe226d8def2c..38e0e0aecc01a16c05ec6fea8d5f709c
  
  def create_agent_scoped_router() -> APIRouter:
 diff --git a/src/qwenpaw/app/routers/market.py b/src/qwenpaw/app/routers/market.py
-index ba8c1c31f67c21c89da9108d754395eb6709fe3b..3963400f1857122c36c3183d49872ab56487cc4d 100644
+index ba8c1c31f67c21c89da9108d754395eb6709fe3b..968e6c5a584efa45685a937becdd3068a2716f7d 100644
 --- a/src/qwenpaw/app/routers/market.py
 +++ b/src/qwenpaw/app/routers/market.py
-@@ -23,7 +23,7 @@ from ...utils.request_cancellation import (
+@@ -23,9 +23,12 @@ from ...utils.request_cancellation import (
  router = APIRouter(prefix="/market", tags=["market"])
  
  
 -async def _wait_for_market_ready(request: Request) -> None:
 +async def wait_for_market_ready(request: Request) -> None:
      ready = getattr(request.app.state, "market_ready", None)
-     if ready is not None:
+-    if ready is not None:
++    if ready is not None and not ready.is_set():
++        requested = getattr(request.app.state, "market_requested", None)
++        if requested is not None:
++            requested.set()
          await ready.wait()
-@@ -92,7 +92,7 @@ class MarketSearchResponse(BaseModel):
+     if getattr(request.app.state, "market_startup_failed", False):
+         raise HTTPException(
+@@ -92,7 +95,7 @@ class MarketSearchResponse(BaseModel):
  
  @router.get("/providers", response_model=list[ProviderInfoSpec])
  async def get_market_providers(request: Request) -> list[ProviderInfoSpec]:
@@ -347,7 +373,7 @@ index ba8c1c31f67c21c89da9108d754395eb6709fe3b..3963400f1857122c36c3183d49872ab5
      return [_provider_info_to_spec(p) for p in list_providers()]
  
  
-@@ -106,7 +106,7 @@ async def market_search(
+@@ -106,7 +109,7 @@ async def market_search(
      body: MarketSearchRequest,
      request: Request,
  ) -> MarketSearchResponse:
@@ -944,7 +970,7 @@ index ad1c5faee55ecfd257243ea84c0fbce1da083ca0..1b61e43f6ca5d27295241b85528a54a9
  
          server.run(sockets=[backend_socket])
 diff --git a/tests/unit/app/routers/test_skills_router.py b/tests/unit/app/routers/test_skills_router.py
-index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..8e736dba83a4e0192ef93e0f2394f35c6fd3d5b1 100644
+index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..e33c5905a7f1fbc7db497787b336b50ede7ea7c0 100644
 --- a/tests/unit/app/routers/test_skills_router.py
 +++ b/tests/unit/app/routers/test_skills_router.py
 @@ -21,9 +21,10 @@ from pathlib import Path
@@ -968,7 +994,7 @@ index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..8e736dba83a4e0192ef93e0f2394f35c
      with patch(
          "qwenpaw.app.agent_context.get_agent_for_request",
          new=AsyncMock(
-@@ -155,6 +154,67 @@ def test_list_pool_skills_returns_pool_specs(client):
+@@ -155,6 +154,76 @@ def test_list_pool_skills_returns_pool_specs(client):
  # ---------------------------------------------------------------------------
  
  
@@ -996,12 +1022,13 @@ index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..8e736dba83a4e0192ef93e0f2394f35c
 +    key,
 +):
 +    app.state.market_ready = asyncio.Event()
++    app.state.market_requested = asyncio.Event()
 +    messages = asyncio.Queue()
 +    request = Request({"type": "http", "app": app}, receive=messages.get)
 +    body = skills_module.HubInstallRequest(bundle_url=url, provider_key=key)
 +    with patch.object(skills_module, "import_pool_skill_from_hub") as fetch:
 +        task = asyncio.create_task(handler(body, request))
-+        await asyncio.sleep(0)
++        await asyncio.wait_for(app.state.market_requested.wait(), timeout=5)
 +        assert not task.done()
 +        if disconnect:
 +            messages.put_nowait({"type": "http.disconnect"})
@@ -1015,10 +1042,17 @@ index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..8e736dba83a4e0192ef93e0f2394f35c
 +        assert not skills_module._hub_install_tasks
 +
 +
-+def test_direct_links_work_when_market_failed(app, client, patch_get_agent):
++@pytest.mark.parametrize("failed", [False, True])
++def test_direct_links_skip_market(app, client, patch_get_agent, failed):
 +    app.state.market_ready = asyncio.Event()
-+    app.state.market_ready.set()
-+    app.state.market_startup_failed = True
++    app.state.market_requested = asyncio.Event()
++    if failed:
++        app.state.market_ready.set()
++        app.state.market_startup_failed = True
++    else:
++        app.state.market_ready.wait = AsyncMock(
++            side_effect=AssertionError("Direct link waited for the market"),
++        )
 +    payload = {"bundle_url": "https://github.com/owner/skill"}
 +    with patch.object(skills_module, "_run_hub_install_task"), patch.object(
 +        skills_module,
@@ -1031,6 +1065,7 @@ index a2f6330a76825a47fc7c3afc6c92858e2b428cfa..8e736dba83a4e0192ef93e0f2394f35c
 +        pool = client.post("/api/skills/pool/import", json=payload)
 +        assert pool.status_code == 200 and pool.json()["installed"]
 +        fetch.assert_awaited_once()
++        assert not app.state.market_requested.is_set()
 +
 +
  def test_start_install_registers_task_and_returns_id(
