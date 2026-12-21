@@ -1,4 +1,4 @@
-name: "Desktop experiment • phase two acceptance linux"
+name: "Desktop experiment • phase two acceptance windows"
 on:
   push:
     branches: ['bench/pr8804-desktop-20261216']
@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: linux, os: ubuntu-24.04}
+          - {id: windows, os: windows-latest}
     env:
       PYTHONUTF8: '1'
     steps:
@@ -58,7 +58,7 @@ jobs:
         run: |
           python - <<'PY'
           import sys,hashlib,pathlib,os
-          hashes={"linux-main": "48ab284d2e36f7e8d4380c1a09720f700cdf1915c620c65f0b0a7dc441eb8f5e", "linux-prev": "ed03a12909487a3271ca4bee0221fe8989022b1001e1dd4c534af911fea55e65", "linux-pr": "9bd60edd14425185909785ee340a36408e274c8d8bf3bac4ae9a7f7e33965884"}
+          hashes={"windows-main": "a79dd0062772611f70c73db636e2f1fb09b91b9635427c6fc2626e5fd3b31153", "windows-prev": "289f3bb7b4769e42609dec6d98a22db4a4802c4f53e40b851f7d7cf10e775724", "windows-pr": "9ba02b189116f8abc91964052b3be9ec6e4e35724612f89b9e30236a73a3d25e"}
           for key in ['main','prev','pr']:
               item,=pathlib.Path('pkg',key).glob("QwenPaw-Tauri-*")
               with item.open("rb") as file:
