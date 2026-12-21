@@ -46,12 +46,6 @@ jobs:
           github-token: ${{ github.token }}
           run-id: 50574283099
           name: accept-${{ matrix.id }}-pr
-          path: pkg/parallel
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 50759182827
-          name: accept-${{ matrix.id }}-pr
           path: pkg/prev
       - uses: actions/download-artifact@v4
         with:
