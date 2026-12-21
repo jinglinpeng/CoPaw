@@ -290,7 +290,11 @@ def early_market(key, start):
                 if result['status'] not in ('pending','importing'): break
                 time.sleep(.04)
             valid=result['status']=='failed' and expected in str(result.get('error',''))
-        return dict(key=key,sent=sent,end=end,status=r.status_code,valid=valid)
+        extra={}
+        if key=='providers' and valid:
+            agents=client.get('/api/healthz').json().get('agents_loaded', [])
+            extra=dict(loaded=len(agents),customLoaded=len(set(agents)&CUSTOM))
+        return dict(key=key,sent=sent,end=end,wait=end-sent,status=r.status_code,valid=valid,**extra)
 
 supervisor = None
 
@@ -477,6 +481,50 @@ def pair(kind, count):
         for v in (['main','pr'] if i%2 else ['pr','main']):
             trial(v,i,kind)
 
+# Build an independent, fully initialized snapshot through the real API.
+CUSTOM = {'verifyagent%d'%n for n in range(6)}
+MULTI = ROOT/'six-custom-agents'
+def health():
+    return set(Api().api_request("GET","/api/healthz",timeout=20).json()['agents_loaded'])
+def await_all_agents():
+    limit=time.monotonic()+60
+    while time.monotonic() < limit:
+        agents=health()
+        if CUSTOM <= agents:return len(agents)
+        time.sleep(.20)
+    raise AssertionError(('missing agents',CUSTOM-agents))
+
+def setup_multi():
+    switch('pr')
+    restore()
+    try:
+        window('add-agents','pr','setup',prime=True)
+        ensure_ready()
+        api=Api()
+        api.api_request('GET','/api/market/providers',timeout=30)
+        for uid in sorted(CUSTOM):
+            r=api.api_request('POST','/api/agents',json={'id':uid,'name':uid,'language':'en','skill_names':[]},timeout=40)
+            assert r.json()['id']==uid and r.json()['enabled']
+        print('AGENTS_LOADED',await_all_agents(),flush=True)
+    finally:
+        if RUNTIME.exists():stop()
+    shutil.copytree(HOME,MULTI,symlinks=True,ignore=shutil.ignore_patterns('Singleton*','*.sock','*.socket','*.lock-wal'))
+
+def multi_pair():
+    setup_multi()
+    for i in range(1,4):
+        for v in (['prev','pr'] if i%2 else ['pr','prev']):
+            switch(v)
+            restore(MULTI)
+            try:
+                label=f'race-multi-{i}-{v}'
+                t,_=window(label,v,'multi')
+                assert all(x['valid'] and x['end']>=t['market']-5 for x in t['race']),t['race']
+                print('AGENT_CHECK',label,await_all_agents(),flush=True)
+            finally:
+                if RUNTIME.exists():stop()
+
+
 saved={}
 SAVED=ROOT/'saved-conversation'
 print("RUNNER",PLATFORM,platform.machine(),os.cpu_count(),flush=True)
@@ -488,6 +536,11 @@ pair("pause",4)
 pair("history",4)
 pair("warm",2)
 trial("pr",1,"race")
+trial("prev",1,"prevwarmup")
+for ix in range(1,7):
+    for version in (['prev','pr'] if ix%2 else ['pr','prev']):
+        trial(version,ix,'review')
+multi_pair()
 PHASE="skill-check"
 if PHASE=='skill-check':
     stock=['qwenpaw-hub','aliyun-hub','modelscope-hub','clawhub-hub']
