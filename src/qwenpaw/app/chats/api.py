@@ -2145,7 +2145,15 @@ async def set_chat_model(
 # ----- Existing CRUD endpoints -----
 
 
+class SessionModeChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(min_length=1, max_length=128)
+    name: str = Field(max_length=128)
+    mode: str | None = Field(default=None, max_length=64)
+
+
 class SessionHarnessSettings(BaseModel):
+    session_mode: SessionModeChoice | None = None
     model_config = ConfigDict(extra="forbid")
     model: str | None = Field(default=None, min_length=1, max_length=256)
     reasoning_effort: str | None = Field(
@@ -2178,6 +2186,8 @@ class HarnessSwitchPreview(BaseModel):
     target: str = Field(min_length=1, max_length=128)
     chat_mode: str | None = None
     draft_presets: dict[str, str] = Field(default_factory=dict)
+    draft_modes: dict[str, SessionModeChoice] = Field(default_factory=dict)
+    discover_modes: bool = False
 
 
 @router.post("/harness/preview")
@@ -2198,12 +2208,47 @@ async def preview_chat_harness(
                 for name, preset in body.draft_presets.items()
             },
         }
+        for name, value in body.draft_modes.items():
+            runtime["harness_settings"].setdefault(name, {})[
+                "session_mode"
+            ] = value.model_dump()
+    backend = workspace.backend_runtime
+    modes = ()
+    if body.discover_modes:
+        from ...plugins.errors import SDKError
+
+        caps = backend.approval_capabilities(body.target)
+        if not caps or not caps.session_modes:
+            raise HTTPException(409, "Session modes are unavailable")
+        try:
+            cwd = await workspace.harness_project(
+                workspace.config,
+                chat if body.chat_id else None,
+            )
+            result = await backend.call(
+                body.target,
+                "status",
+                {"check_connection": True},
+                cwd=cwd,
+            )
+        except (SDKError, ValueError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if result.error or not result.session_modes:
+            raise HTTPException(
+                409,
+                {
+                    "code": "harness_modes_unavailable",
+                    "reason": result.error,
+                },
+            )
+        modes = result.session_modes
     return preview_switch(
         workspace.config,
-        workspace.backend_runtime.approval_capabilities,
+        backend.approval_capabilities,
         runtime,
         source,
         body.target,
+        session_modes=modes,
     )
 
 
@@ -2230,6 +2275,10 @@ async def _backend_preference_catalog(workspace, backend_id, preferences):
     try:
         runtime = workspace.backend_runtime
         capabilities = runtime.require_session_handoff(backend_id)
+        if "session_mode" in preferences and (
+            not capabilities.session_modes or not preferences["session_mode"]
+        ):
+            raise HTTPException(422, "Invalid native Harness mode")
         if preferences.get("approval_preset"):
             runtime.approval_preset_settings(
                 backend_id,
@@ -2319,7 +2368,12 @@ async def save_session_backend(workspace, chat, choice, *, if_unset=False):
             422,
             "Specify the backend and chat preferences to update",
         )
-    if choice.settings is not None or target is not None:
+    if target is None and choice.settings and choice.settings.session_mode:
+        # Restoring the Agent default must not pin its current instance.
+        if not choice.expected_switch:
+            raise HTTPException(422, "Missing session mode target")
+        updates[choice.expected_switch.target] = choice.settings
+    elif choice.settings is not None or target is not None:
         updates[target] = choice.settings
 
     patches = {}
@@ -2329,6 +2383,8 @@ async def save_session_backend(workspace, chat, choice, *, if_unset=False):
         patch = settings.model_dump(exclude_unset=True) if settings else {}
         if "model" in patch and patch["model"] is None:
             patch.setdefault("reasoning_effort", None)
+        if "session_mode" in patch and "approval_preset" in patch:
+            raise HTTPException(422, "Choose only one permission type")
         if "approval_preset" in patch:
             if approval_mode is not ...:
                 raise HTTPException(422, "Select one approval mode per chat")
@@ -2418,6 +2474,11 @@ async def save_session_backend(workspace, chat, choice, *, if_unset=False):
                 source,
                 effective,
             )
+            if "session_modes" in plan and not patches.get(
+                effective,
+                {},
+            ).get("session_mode"):
+                raise HTTPException(409, "Select a Harness mode first")
             if (
                 choice.expected_switch is None
                 or choice.expected_switch.model_dump()

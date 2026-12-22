@@ -62,7 +62,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { Alert, Button, Modal, Result, Tooltip } from "antd";
+import { Alert, Button, Modal, Radio, Result, Tooltip } from "antd";
 import { flushSync } from "react-dom";
 import { useAppMessage } from "../../hooks/useAppMessage";
 import { useIsMobile } from "../../hooks/useIsMobile";
@@ -1520,12 +1520,19 @@ export default function ChatPage() {
   const approvalPresets = backendCapabilities?.approval_presets ?? [];
   const approvalDefault =
     selectedAgentInfo?.backend_approval_defaults?.[selectedAgentBackend];
-  const effectiveApproval = displayedApproval(
-    backendView,
-    selectedAgentBackend,
-    approvalPresets,
-    approvalDefault,
-  );
+  const nativeModes = backendRow?.capabilities.session_modes === true;
+  const sessionMode = backendView.settings[selectedAgentBackend]?.session_mode;
+  const modeLabel = sessionMode
+    ? sessionMode.name || t("harnessSettings.managedMode")
+    : t("harnessSettings.selectMode");
+  const effectiveApproval = nativeModes
+    ? sessionMode?.id ?? "unavailable"
+    : displayedApproval(
+        backendView,
+        selectedAgentBackend,
+        approvalPresets,
+        approvalDefault,
+      );
   const inheritedApproval =
     !backendView.approval_mode &&
     !backendView.settings[selectedAgentBackend]?.approval_preset;
@@ -5358,23 +5365,26 @@ export default function ChatPage() {
   const activePreset = approvalPresets.find(
     (preset) => preset.id === effectiveApproval,
   );
-  const approvalSummary = t(
-    inheritedApproval
-      ? "harnessSettings.harnessDefault"
-      : "harnessSettings.chatPermission",
-    { name: harnessName, label: approvalName(t, activePreset) },
-  );
+  const approvalSummary = nativeModes
+    ? modeLabel
+    : t(
+        inheritedApproval
+          ? "harnessSettings.harnessDefault"
+          : "harnessSettings.chatPermission",
+        { name: harnessName, label: approvalName(t, activePreset) },
+      );
   const selectBackend = useMemoizedFn(async (backend: string | null) => {
     const target = backend ?? agentDefault;
-    if (target === selectedAgentBackend) {
+    const row = backendCatalog.find((item) => item.id === target);
+    const discover = row?.capabilities.session_modes === true;
+    if (target === selectedAgentBackend && !discover) {
       if (backend === null && backendView.backend_id)
         void updateBackend({ backend_id: null });
       return;
     }
-    const row = backendCatalog.find((item) => item.id === target);
     const targetName = row?.label ?? target;
     const visit = queueVisitRef.current;
-    const plan = await previewBackend(selectedAgentBackend, target);
+    const plan = await previewBackend(selectedAgentBackend, target, discover);
     if (!plan || visit !== queueVisitRef.current) return;
     const { expected_switch: expected, reset } = plan;
     if (
@@ -5403,11 +5413,13 @@ export default function ChatPage() {
         ? "STRICT"
         : selected;
     const nativeLabel = nativeApprovalName(t, level);
-    const before = usesQwenPawBackend
+    const before = nativeModes
+      ? modeLabel
+      : usesQwenPawBackend
       ? nativeLabel
       : approvalName(t, activePreset);
     const after = target === "qwenpaw" ? nativeLabel : approvalName(t, preset);
-    const apply = () => {
+    const apply = (mode?: HarnessPreferences["session_mode"]) => {
       if (visit !== queueVisitRef.current) return;
       if (nativeLevel() !== native) {
         message.warning(t("harnessSettings.permissionChanged"));
@@ -5415,10 +5427,88 @@ export default function ChatPage() {
       }
       return updateBackend({
         backend_id: backend,
+        ...(mode && {
+          settings: {
+            session_mode: { id: mode.id, name: mode.name, mode: mode.mode },
+          },
+        }),
         ...(reset && { settings: { approval_preset: null } }),
         expected_switch: expected,
       });
     };
+    if (discover) {
+      const modes = plan.session_modes;
+      if (!modes?.length) {
+        message.warning(t("harnessSettings.modesUnavailable"));
+        return;
+      }
+      const recommended = modes.find((item) => item.id === plan.selected_mode);
+      if (recommended && !plan.requires_confirmation) {
+        void apply(recommended);
+        return;
+      }
+      let choice =
+        recommended ?? modes.find((item) => item.is_default) ?? modes[0];
+      const managed = modes.length === 1 && !choice.name;
+      Modal.confirm({
+        title: managed
+          ? t("harnessSettings.managedMode")
+          : t("harnessSettings.chooseMode", { name: targetName }),
+        content: (
+          <>
+            <p>
+              {harnessName} · {before} → {targetName}
+            </p>
+            <p>
+              {t(
+                managed
+                  ? "harnessSettings.managedHint"
+                  : "harnessSettings.modeHint",
+                { name: targetName },
+              )}
+            </p>
+            {!managed && (
+              <Radio.Group
+                style={{
+                  display: "grid",
+                  gap: 10,
+                  maxHeight: "40vh",
+                  overflowY: "auto",
+                  overflowWrap: "anywhere",
+                }}
+                defaultValue={choice.id}
+                onChange={(event) => {
+                  choice =
+                    modes.find((item) => item.id === event.target.value) ??
+                    choice;
+                }}
+              >
+                {modes.map((item) => (
+                  <Radio key={item.id} value={item.id}>
+                    {item.name}
+                    {item.is_default &&
+                      " · " + t("harnessSettings.modeDefault")}
+                    {item.description && (
+                      <div>
+                        <small>{item.description}</small>
+                      </div>
+                    )}
+                  </Radio>
+                ))}
+              </Radio.Group>
+            )}
+          </>
+        ),
+        okText: t(
+          target === selectedAgentBackend
+            ? "common.confirm"
+            : "harnessSettings.switchHarnessConfirmed",
+        ),
+        cancelText: t("common.cancel"),
+        onOk: () => apply(choice),
+      });
+      return;
+    }
     if (!plan.requires_confirmation) {
       void apply();
       return;
@@ -5466,7 +5556,7 @@ export default function ChatPage() {
           : "harnessSettings.switchHarnessConfirmed",
       ),
       cancelText: t("common.cancel"),
-      onOk: apply,
+      onOk: () => apply(),
     });
   });
   useEffect(() => {
@@ -6226,7 +6316,7 @@ export default function ChatPage() {
                         usesQwenPawBackend ||
                         !effectiveApproval
                           ? undefined
-                          : effectiveApproval === "unavailable"
+                          : effectiveApproval === "unavailable" && !nativeModes
                           ? t("chat.approvalUnavailable")
                           : approvalSummary
                       }
@@ -6313,7 +6403,23 @@ export default function ChatPage() {
                   />
                 </ComposerResponsiveItem>
               )}
-              {effectiveApproval === "unavailable" ? (
+              {nativeModes ? (
+                <ComposerResponsiveItem id="approval">
+                  <Button
+                    size="small"
+                    disabled={harnessLocked || backendSaving || turnRunning}
+                    onClick={() => void selectBackend(backendView.backend_id)}
+                    title={modeLabel}
+                    style={{ maxWidth: 200 }}
+                  >
+                    <span
+                      style={{ overflow: "hidden", textOverflow: "ellipsis" }}
+                    >
+                      {modeLabel}
+                    </span>
+                  </Button>
+                </ComposerResponsiveItem>
+              ) : effectiveApproval === "unavailable" ? (
                 <ComposerResponsiveItem id="approval">
                   <Button
                     size="small"
@@ -6898,6 +7004,10 @@ export default function ChatPage() {
     backendCapabilities,
     backendCommands,
     approvalPresets,
+    nativeModes,
+    modeLabel,
+    backendView.backend_id,
+    selectBackend,
     effectiveApproval,
     approvalSummary,
     usesQwenPawBackend,

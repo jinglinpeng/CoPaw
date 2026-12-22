@@ -105,9 +105,12 @@ afterEach(() => {
 });
 
 describe("useInstallModal", () => {
-  it.each(["ZIP", "URL"])(
-    "keeps the selected Codex %s when the CLI notice is cancelled",
-    async (kind) => {
+  it.each([
+    ["ZIP", "claude-agent"],
+    ["URL", "codex"],
+  ])(
+    "keeps the selected %s when the %s notice is cancelled",
+    async (kind, runtime) => {
       const { result } = renderHook(() => useInstallModal(vi.fn()));
       const file = new File(["zip"], "renamed.zip");
       const source = "https://example.com/download?plugin=42";
@@ -121,7 +124,7 @@ describe("useInstallModal", () => {
       const install = kind === "ZIP" ? mocks.uploadPlugin : mocks.installPlugin;
       install.mockRejectedValueOnce({
         code: "HARNESS_RUNTIME_CONFIRMATION_REQUIRED",
-        runtime: "codex",
+        runtime,
       });
       mocks.confirm.mockImplementationOnce(({ onCancel }) => onCancel());
       await act(() =>

@@ -120,6 +120,23 @@ def chat_approval(
     expected: str | None = None,
 ) -> Approval | None:
     """An expectation can stop a dispatch, never grant or restore permissions."""
+    if capabilities and getattr(capabilities, "session_modes", False):
+        saved = (runtime or {}).get("harness_settings") or {}
+        selection = saved.get(backend, {}).get("session_mode")
+        if not selection:
+            return Approval("unavailable", {})
+        # No implicit ordering between an agent's native modes. On every
+        # dispatch the plugin rechecks the opaque ID against the live session.
+        if expected is not None and expected != selection["id"]:
+            raise ApprovalChanged(selection["id"])
+        preset = None
+        if selection.get("mode") in _NARROWER:
+            preset = HarnessApprovalPreset(
+                selection["id"],
+                selection["name"],
+                mode=selection["mode"],
+            )
+        return Approval(selection["id"], {"session_mode": selection}, preset)
     if backend == "qwenpaw":
         presets = NATIVE_PRESETS
     elif capabilities is None:
@@ -143,7 +160,15 @@ def chat_approval(
     return result
 
 
-def preview_switch(config, capabilities_for, runtime, source, target):
+def preview_switch(
+    config,
+    capabilities_for,
+    runtime,
+    source,
+    target,
+    *,
+    session_modes=(),
+):
     """Resolve both sides without starting a CLI or modifying a chat."""
 
     def resolve(backend, settings):
@@ -155,6 +180,48 @@ def preview_switch(config, capabilities_for, runtime, source, target):
         )
 
     before = resolve(source, runtime)
+    caps = capabilities_for(target) if target != "qwenpaw" else None
+    if caps and getattr(caps, "session_modes", False):
+        # The target has its own setting. Never clear the chat constraint
+        # or present a native mode as though it were a portable permission.
+        prior = resolve(target, runtime).key
+        selected = next((p for p in session_modes if p.id == prior), None)
+        intent = (
+            before.preset.mode
+            if before and before.preset
+            else runtime.get("harness_approval")
+        )
+        # A previously confirmed native choice cannot silently override a
+        # tighter source. A changed chat preset also invalidates local choices.
+        if intent and source != target and (not selected or selected.mode):
+            selected = resolve_approval(
+                config,
+                target,
+                session_modes,
+                {"harness_approval": intent},
+            ).preset
+        return {
+            "expected_switch": {
+                "source": source,
+                "source_approval": before.key if before else None,
+                "chat_mode": runtime.get("harness_approval"),
+                "target": target,
+                "target_approval": prior,
+            },
+            "reset": False,
+            "requires_confirmation": selected is None or source == target,
+            "session_modes": [
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "description": p.description,
+                    "is_default": p.is_default,
+                    "mode": p.mode,
+                }
+                for p in session_modes
+            ],
+            "selected_mode": selected.id if selected else None,
+        }
     after = resolve(target, runtime)
     # Native risk thresholds and decision models have no portable mode.
     # Never carry one of these over as a grant for a different Harness.
@@ -167,6 +234,10 @@ def preview_switch(config, capabilities_for, runtime, source, target):
         after = resolve(target, {})
 
     previous = before.preset.mode if before and before.preset else None
+    if before and "session_mode" in before.settings and previous is None:
+        # Compare against the strictest bound when leaving an unclassified
+        # mode. Only a return to hard read-only can skip confirmation.
+        previous = "read-only"
     following = after.preset.mode if after and after.preset else None
     portable = previous is not None and (
         previous == following or following in _NARROWER.get(previous, ())

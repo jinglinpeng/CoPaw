@@ -96,7 +96,7 @@ export interface DependencyUpgradeOperation {
   instructions?: string[];
 }
 
-export type HarnessRuntime = "codex";
+export type HarnessRuntime = "codex" | "claude-agent";
 export type RuntimeReview = "check" | HarnessRuntime;
 
 function installHeaders(review?: RuntimeReview): Record<string, string> {
@@ -134,7 +134,7 @@ export class PluginApiError extends Error {
     this.name = "PluginApiError";
     this.status = status;
     this.code = detail.code;
-    if (detail.runtime === "codex") {
+    if (detail.runtime === "codex" || detail.runtime === "claude-agent") {
       this.runtime = detail.runtime;
     }
     this.operation = detail.operation;

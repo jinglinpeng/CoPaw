@@ -118,10 +118,13 @@ export async function checkQueuedApproval(
       typeof detail.effective_approval === "string" &&
       (await confirm(
         i18n.t("chat.approvalConfirm"),
-        i18n.t("chat.approvalDifference", {
-          previous: permissionLabel(harness, approval),
-          current: permissionLabel(harness, detail.effective_approval),
-        }),
+        harnessRegistry.getSnapshot().find((item) => item.id === harness)
+          ?.capabilities?.session_modes
+          ? i18n.t("chat.queuedSessionModeChanged")
+          : i18n.t("chat.approvalDifference", {
+              previous: permissionLabel(harness, approval),
+              current: permissionLabel(harness, detail.effective_approval),
+            }),
         i18n.t("chat.approvalSendOnce"),
       ))
     ) {

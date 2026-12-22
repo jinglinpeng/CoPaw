@@ -5,15 +5,33 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ...app.chats.harness_history import HandoffDocument
 
 
 @dataclass(frozen=True)
 class Handoff:
     prefix: str = ""
     messages: tuple[tuple[str, str], ...] = ()
+    document: HandoffDocument | None = None
 
     def dispatch_facts(self) -> dict:
         """Record intent before any native write, including an uncertain one."""
+        doc = self.document
+        if doc is not None:
+            if doc.path is not None:
+                assert doc.file_identity is not None
+                return {
+                    "handoff_delivery": "file",
+                    "handoff_sha256": doc.sha256,
+                    "handoff_file": [doc.path.name, *doc.file_identity],
+                }
+            return {
+                "handoff_delivery": "document",
+                "handoff_sha256": doc.sha256,
+            }
         content = self.prefix or "\n\n".join(text for _, text in self.messages)
         if not content:
             return {"handoff_delivery": None, "handoff_sha256": None}
@@ -39,6 +57,13 @@ def build_handoff(
     if store is None or after_turn is None:
         return Handoff()
     limit = HANDOFF_BUDGET_BYTES if budget is None else budget
+    if transport == "document":
+        document = store.handoff_document(
+            **identity,
+            after_turn=after_turn,
+            budget=limit,
+        )
+        return Handoff(document=document)
     # Keep room for a reference even at the native compact threshold.
     native = transport == "native"
     quoted = store.public_handoff(

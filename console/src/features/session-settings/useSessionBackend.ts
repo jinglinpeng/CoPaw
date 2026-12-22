@@ -46,6 +46,8 @@ export function useSessionBackend(
     message.error(
       detail?.code === "harness_switch_changed"
         ? t("harnessSettings.permissionChanged")
+        : detail?.code === "harness_modes_unavailable"
+        ? t("harnessSettings.modesUnavailable")
         : typeof detail === "string"
         ? detail
         : detail?.message ?? String(error),
@@ -130,8 +132,11 @@ export function useSessionBackend(
     );
     if (next) setLoaded({ key: identity, view: next });
   });
-  const preview = useMemoizedFn((source: string, target: string) =>
-    withSelection(() => previewBackend(agent, chat, view, source, target)),
+  const preview = useMemoizedFn(
+    (source: string, target: string, discoverModes = false) =>
+      withSelection(() =>
+        previewBackend(agent, chat, view, source, target, discoverModes),
+      ),
   );
   return {
     view,

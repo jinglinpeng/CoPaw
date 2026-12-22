@@ -45,7 +45,7 @@ function watchChanges(): void {
         for (const row of harnessRegistry.getSnapshot()) {
           if (!row.plugin_id) continue;
           if (row.status !== "available") removePluginRuntime(row.plugin_id);
-          else if (!harnessRegistry.getSettings(row.id))
+          else if (!row.instance_of && !harnessRegistry.getSettings(row.id))
             pending.add(row.plugin_id);
         }
         await Promise.allSettled([...pending].map(reloadFrontendPlugin));

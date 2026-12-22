@@ -404,6 +404,8 @@ export interface HarnessSettingsProps {
   value: Record<string, unknown>;
   onChange(value: Record<string, unknown>): void;
   open: boolean;
+  /** Available only on a device panel that manages named instances. */
+  saveInstances?(instances: Record<string, unknown>[]): Promise<void>;
 }
 
 /** @since 1.1.0 */

@@ -70,7 +70,7 @@ export interface SharedSettingsProps extends HarnessSettingsProps {
   backendId: string;
   providerName: string;
   text: HarnessText;
-  loginMode: "browser" | "external";
+  loginMode: "browser" | "external" | "cli";
   canDisconnect?: (status: HarnessStatus) => boolean;
 }
 
@@ -95,6 +95,8 @@ export function Settings({
     disconnect,
     copyPath,
   } = useHarnessConnection({ value, open, backendId, text, loginMode });
+  const [showCliHelp, setShowCliHelp] = React.useState(false);
+  const helpId = React.useId();
   const binaryId = React.useId();
   const identity = status?.account?.email ?? status?.account?.username;
   const kind = status?.account?.type;
@@ -208,7 +210,18 @@ export function Settings({
             {text.detect}
           </Button>
           {connecting && <Button onClick={cancelLogin}>{text.cancel}</Button>}
-          {!status?.authenticated && (
+          {loginMode === "cli" &&
+            status?.installed &&
+            !status.authenticated && (
+              <Button
+                aria-expanded={showCliHelp}
+                aria-controls={helpId}
+                onClick={() => setShowCliHelp(!showCliHelp)}
+              >
+                {text.connect}
+              </Button>
+            )}
+          {loginMode !== "cli" && !status?.authenticated && (
             <Button
               icon={
                 <ExternalLink size={14} aria-hidden="true" focusable="false" />
@@ -230,7 +243,12 @@ export function Settings({
           )}
         </div>
       </div>
-      {!status?.authenticated && status?.installed && (
+      {loginMode === "cli" && showCliHelp && (
+        <p className="authHint" id={helpId}>
+          {text.authHint}
+        </p>
+      )}
+      {loginMode !== "cli" && !status?.authenticated && status?.installed && (
         <p className="authHint">{text.authHint}</p>
       )}
       <details

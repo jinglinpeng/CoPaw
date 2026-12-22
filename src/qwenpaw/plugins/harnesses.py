@@ -92,6 +92,41 @@ class HarnessEvent:
     data: dict[str, Any] = field(default_factory=dict)
 
 
+def public_harness_error(value: Any) -> dict[str, str] | None:
+    """Build the live and stored error from public fields, never raw provider prose."""
+    if not isinstance(value, dict):
+        return None
+    if value.get("code") == "harness_provider_quota":
+        result = {
+            "code": "harness_provider_quota",
+            "message": "The provider's usage limit has been reached.",
+        }
+        reset = value.get("reset_at")
+        if isinstance(reset, str) and re.fullmatch(
+            r"[0-9]{1,2}(?::[0-5][0-9])?(?:am|pm)? \([A-Za-z0-9_+/-]{1,64}\)",
+            reset,
+        ):
+            result["reset_at"] = reset
+            result["message"] += f" Expected reset at {reset}."
+        return result
+    if value.get("code") != "harness_provider_refusal":
+        return None
+    result = {"code": "harness_provider_refusal"}
+    message = "The provider received this request and declined to complete it."
+    if value.get("reason") == "reasoning_extraction":
+        result["reason"] = "reasoning_extraction"
+        message += " (reasoning_extraction)"
+    request_id = value.get("request_id")
+    if isinstance(request_id, str) and re.fullmatch(
+        r"req_[A-Za-z0-9]{1,96}",
+        request_id,
+    ):
+        result["request_id"] = request_id
+        message += f" Request ID: {request_id}"
+    result["message"] = message
+    return result
+
+
 @dataclass(frozen=True)
 class HarnessHistoryItem:
     kind: HarnessHistoryKind
@@ -150,7 +185,11 @@ class HarnessCapabilities:
     session_handoff: bool = False
     verified_resume: bool = False
     # The budget callback limits size only. Inline readers need only prompt.
-    handoff_transport: Literal["inline", "native"] = "inline"
+    handoff_transport: Literal["inline", "native", "document"] = "inline"
+    attachment_paths: bool = False
+    # Discover native modes on explicit selection, separately from a
+    # chat's portable permission. The plugin verifies the choice each turn.
+    session_modes: bool = False
 
     def __post_init__(self):
         for attribute in fields(self):
@@ -172,7 +211,7 @@ class HarnessCapabilities:
                 if value not in {"none", "latest", "turn"}:
                     raise SDKError("Invalid native fork mode")
             elif attribute.name == "handoff_transport":
-                if value not in ("inline", "native"):
+                if value not in ("inline", "native", "document"):
                     raise SDKError("Invalid handoff transport")
             elif not isinstance(value, bool):
                 raise SDKError(f"{attribute.name} must be boolean")
@@ -180,8 +219,6 @@ class HarnessCapabilities:
             self.verified_resume or self.handoff_transport != "inline"
         ):
             raise SDKError("Handoff capabilities require session_handoff")
-        if self.session_handoff and not self.verified_resume:
-            raise SDKError("Session handoff requires verified_resume")
 
 
 @dataclass(frozen=True)
@@ -225,6 +262,9 @@ class HarnessStatus:
     runtime_source: str | None = None
     error: str | None = None
     available: bool = False
+    # Set when the runtime needs an account even if login happens in its CLI.
+    requires_authentication: bool | None = None
+    session_modes: tuple[HarnessApprovalPreset, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -426,6 +466,9 @@ class HarnessRunRequest:
         repr=False,
         compare=False,
     )
+    # Only populated for a prepared session offering document handoff.
+    history: str = field(default="", repr=False)
+    history_path: Path | None = field(default=None, repr=False)
     # Report the native input ID only after the CLI acknowledged an interrupt.
     # The next admission must still verify this exact interrupted thread tip.
     on_interrupt: Callable[[str], None] | None = field(
@@ -444,6 +487,13 @@ class HarnessThreadBinding:
     receipt: str | None = None
     legacy: bool = False
     legacy_fork_parent: str | None = None
+    # Only previously delivered, read-only snapshots for this exact thread.
+    # Map their absolute paths to the original (device, inode, ctime_ns).
+    history_files: dict[str, tuple[int, int, int]] = field(
+        default_factory=dict,
+        repr=False,
+        compare=False,
+    )
     interrupted: bool = False
 
 
@@ -486,7 +536,7 @@ class HarnessBackend(Protocol):
 
     session_handoff adds prepare_turn(context, binding), an async context
     manager yielding a HarnessPreparedTurn without submitting input. The host
-    passes that exact handle in request.prepared. Handoff also requires
+    passes that exact handle in request.prepared. verified_resume adds
     verify_thread(context, *, binding), a read-only preflight. prepare_turn
     must independently verify the current owner and branch before yielding.
     With handoff_transport="native", inject_history(context, prepared, messages)
@@ -494,6 +544,8 @@ class HarnessBackend(Protocol):
     Return True after a confirmed write. Return False only when no item was
     written and inline fallback is safe. Raise on partial or unknown outcomes.
     None and all other non-boolean results abort the turn without fallback.
+    With "document", consume request.history separately from
+    prompt; history_path identifies a read-only snapshot when it did not fit.
     """
 
     async def status(self, context: HarnessCallContext) -> HarnessStatus:
@@ -595,6 +647,10 @@ class HarnessSpec:
     the default selects none. Every call still receives all effective
     settings in ``HarnessCallContext.settings``. Changing an instance setting
     replaces an idle backend and rejects replacement while it is busy.
+
+    A settings-only declaration (create=None) manages named instances. Each
+    executable instance has a stable, namespaced ID and sets instance_of to
+    its manager's manifest ID. Only the plugin interprets its saved options.
     """
 
     id: str
@@ -602,13 +658,14 @@ class HarnessSpec:
     create: Callable[
         [HarnessContext, dict[str, Any]],
         HarnessBackend | Awaitable[HarnessBackend],
-    ]
+    ] | None
     capabilities: HarnessCapabilities
     config_fields: tuple[ConfigField, ...] = ()
     description: str = ""
     icon: str = ""
     doc_url: str = ""
     instance_settings_keys: tuple[str, ...] = ()
+    instance_of: str | None = None
 
     def __post_init__(self):
         if not isinstance(self.id, str) or not re.fullmatch(
@@ -620,7 +677,16 @@ class HarnessSpec:
             raise SDKError("Harness ID 'qwenpaw' is reserved")
         if not isinstance(self.capabilities, HarnessCapabilities):
             raise SDKError("Harness capabilities must be HarnessCapabilities")
-        if not callable(self.create):
+        if self.instance_of is not None and (
+            not isinstance(self.instance_of, str)
+            or not self.instance_of
+            or not self.id.startswith(self.instance_of + "-")
+            or self.create is None
+        ):
+            raise SDKError(
+                "Harness instance must belong to its manager namespace",
+            )
+        if self.create is not None and not callable(self.create):
             raise SDKError("Harness create must be callable")
         if not isinstance(self.instance_settings_keys, tuple) or any(
             not isinstance(key, str) or not key

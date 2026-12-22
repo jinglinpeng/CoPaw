@@ -40,6 +40,7 @@ from ...plugins.harnesses import (
     HarnessOperationNotSupportedError,
     HarnessRunRequest,
     HarnessThreadBinding,
+    public_harness_error,
 )
 from ...plugins.storage import PluginStorage
 from ...schemas import AgentResponse, ContentType, MessageType, RunStatus
@@ -127,6 +128,8 @@ class BackendExecution:
             raise StaleContextError("Workspace backend runtime is closed")
         try:
             entry = self._registry.require(backend_id)
+            if entry.spec.create is None:
+                raise SDKError("Select a configured Harness instance")
         except StaleContextError as exc:
             raise StaleContextError(
                 f"backend_unavailable: Backend {backend_id!r}: {exc}",
@@ -215,6 +218,13 @@ class BackendExecution:
 
         binding = state.binding or {}
         thread_id = binding.get("external_session_id")
+        if managed and not descriptor.capabilities.verified_resume:
+            if binding and binding.get("cwd") != str(cwd):
+                raise refuse(
+                    "The project differs from the saved session.",
+                    previous_project=binding.get("cwd"),
+                )
+            return None
         if not managed and (state.has_history or thread_id):
             raise refuse(
                 "Update the Harness plugin to continue this chat.",
@@ -281,6 +291,7 @@ class BackendExecution:
             state.receipt,
             legacy=legacy,
             legacy_fork_parent=state.legacy_fork_parent if legacy else None,
+            history_files=state.history_files,
             interrupted=state.interrupted,
         )
         if verify_live:
@@ -340,7 +351,11 @@ class BackendExecution:
             prepared = await stack.enter_async_context(
                 backend.prepare_turn(context, context.thread_binding),
             )
-            if not prepared.namespace and not (binding and binding.legacy):
+            if not capabilities.verified_resume:
+                # A fresh session has seen no turns, even if this Harness
+                # executed every previous turn in this chat.
+                after_turn = 0
+            elif not prepared.namespace and not (binding and binding.legacy):
                 raise refuse("Missing native account namespace.")
             if binding is not None:
                 if prepared.namespace != binding.namespace:
@@ -420,10 +435,13 @@ class BackendExecution:
                     await record("fallback", handoff)
                 elif accepted is not True:
                     raise SDKError("inject_history must return True or False")
+            doc = handoff.document
             request = replace(
                 request,
                 prepared=prepared,
                 prompt=handoff.prefix + request.prompt,
+                history=doc.text if doc else "",
+                history_path=doc.path if doc else None,
             )
             async with aclosing(backend.run_turn(context, request)) as events:
                 async for event in events:
@@ -510,7 +528,9 @@ class BackendExecution:
                 scope.defer(backend.close, f"harness:{entry.spec.id}")
                 caps = entry.spec.capabilities
                 if caps.session_handoff:
-                    hooks = ["prepare_turn", "run_turn", "verify_thread"]
+                    hooks = ["prepare_turn", "run_turn"]
+                    if caps.verified_resume:
+                        hooks.append("verify_thread")
                     if caps.handoff_transport == "native":
                         hooks.append("inject_history")
                     for name in hooks:
@@ -1031,6 +1051,7 @@ class BackendExecution:
             event_stream = None
             interrupted = None
             error_text, cancelled = "", False
+            provider_error = None
             final_items = []
             try:
                 yield tagged(response.model_copy(deep=True))
@@ -1193,10 +1214,12 @@ class BackendExecution:
                         and attachments
                         and not entry.spec.capabilities.attachments
                     ):
-                        raise HarnessOperationNotSupportedError(
-                            "This Harness cannot receive uploads. "
-                            "Paste text or select a Harness that supports files.",
-                        )
+                        if not entry.spec.capabilities.attachment_paths:
+                            raise HarnessOperationNotSupportedError(
+                                "This Harness cannot receive uploads. "
+                                "Paste text or select a Harness that supports files.",
+                            )
+                        incoming = self._name_uploads(incoming)
                     event_stream = (
                         self._run_prepared(
                             entry.spec.id,
@@ -1284,8 +1307,14 @@ class BackendExecution:
                     else:
                         items = []
                         if event.kind == HarnessEventKind.ERROR:
+                            provider_error = public_harness_error(
+                                event.data.get("error"),
+                            )
                             error_text = (
-                                event.text or "The Harness reported an error."
+                                provider_error["message"]
+                                if provider_error
+                                else event.text
+                                or "The Harness reported an error."
                             )
                         elif event.kind == HarnessEventKind.CANCELLED:
                             cancelled = True
@@ -1323,7 +1352,7 @@ class BackendExecution:
                     )
                 )
                 if error_text:
-                    response.error = {
+                    response.error = provider_error or {
                         "code": "harness_error",
                         "message": error_text,
                     }
@@ -1359,6 +1388,24 @@ class BackendExecution:
     async def _iter_events(events):
         for event in events:
             yield event
+
+    @staticmethod
+    def _name_uploads(request):
+        """Tell a Harness without an attachment channel where each file is.
+
+        It gets the line the built-in agent reads in the user's message and
+        opens the file with its own file tools.
+        """
+        from ...app.chats.harness_history import upload_note
+
+        notes = [
+            upload_note(item.path, item.name) for item in request.attachments
+        ]
+        return replace(
+            request,
+            attachments=(),
+            prompt="\n".join(filter(None, (request.prompt, *notes))),
+        )
 
     @staticmethod
     def _content_from_request(

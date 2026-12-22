@@ -22,7 +22,14 @@ export function approvalName(t: TFunction, preset?: HarnessApprovalPreset) {
     : t("agent.backend.customApproval");
 }
 
+interface SessionMode {
+  mode?: string | null;
+  id: string;
+  name: string;
+}
+
 export interface HarnessPreferences {
+  session_mode?: SessionMode;
   model?: string | null;
   reasoning_effort?: string | null;
   approval_preset?: string | null;
@@ -47,6 +54,11 @@ interface SwitchExpectation {
 }
 
 interface SwitchPreview {
+  session_modes?: (SessionMode & {
+    description: string;
+    is_default: boolean;
+  })[];
+  selected_mode?: string | null;
   expected_switch: SwitchExpectation;
   reset: boolean;
   requires_confirmation: boolean;
@@ -58,17 +70,23 @@ export function previewBackend(
   view: SessionBackendView,
   source: string,
   target: string,
+  discoverModes = false,
 ) {
+  const modes = Object.entries(view.settings).flatMap(([id, prefs]) =>
+    prefs.session_mode ? [[id, prefs.session_mode]] : [],
+  );
   return request<SwitchPreview>("/chats/harness/preview", {
     method: "POST",
     headers: { "X-Agent-Id": agent },
     body: JSON.stringify({
       source,
       target,
+      ...(discoverModes && { discover_modes: true }),
       ...(chat
         ? { chat_id: chat }
         : {
             chat_mode: view.approval_mode,
+            ...(modes.length && { draft_modes: Object.fromEntries(modes) }),
             draft_presets: Object.fromEntries(
               Object.entries(view.settings).flatMap(([name, prefs]) =>
                 prefs.approval_preset ? [[name, prefs.approval_preset]] : [],
@@ -87,7 +105,9 @@ export function displayedApproval(
 ) {
   if (view.effective_approval !== undefined)
     return view.effective_approval ?? undefined;
-  const explicit = view.settings[backend]?.approval_preset;
+  const explicit =
+    view.settings[backend]?.session_mode?.id ??
+    view.settings[backend]?.approval_preset;
   if (explicit) return explicit;
   // Never infer a different plugin's permissions from a local draft.
   if (view.approval_mode) return "unavailable";
@@ -220,10 +240,11 @@ export async function loadBackend(
   }
   if (draft && saved && saved.backend_id === draft.backend_id) {
     const confirmed = Object.entries(draft.settings).every(([backend, prefs]) =>
-      Object.entries(prefs).every(
-        ([field, value]) =>
-          saved.settings[backend]?.[field as keyof HarnessPreferences] ===
-          value,
+      Object.entries(prefs).every(([field, value]) =>
+        field === "session_mode"
+          ? saved.settings[backend]?.session_mode?.id === prefs.session_mode?.id
+          : saved.settings[backend]?.[field as keyof HarnessPreferences] ===
+            value,
       ),
     );
     if (confirmed) {
@@ -234,7 +255,11 @@ export async function loadBackend(
   // The first request can allocate the chat just before its selection is persisted.
   if (!draft || saved?.backend_id) return saved ?? defaultBackendView;
   const active = draft.backend_id ?? agentDefault;
-  if (draft.approval_mode && !draft.settings[active]?.approval_preset) {
+  if (
+    draft.approval_mode &&
+    !draft.settings[active]?.approval_preset &&
+    !draft.settings[active]?.session_mode
+  ) {
     // Ask the host to map the previous Harness's restriction. The target
     // preview can include a reset that the user has not approved.
     const plan = await previewBackend(agent, null, draft, active, active);
@@ -261,11 +286,17 @@ export async function saveBackend(
     for (const [id, values] of Object.entries(settings)) {
       settings[id] = { ...values };
       delete settings[id].approval_preset;
+      delete settings[id].session_mode;
     }
   }
-  if (backend && changes) {
-    const merged = { ...settings[backend], ...changes };
-    settings[backend] = Object.fromEntries(
+  const target =
+    backend ??
+    (changes?.session_mode && !update.preferences_only
+      ? update.expected_switch?.target
+      : undefined);
+  if (target && changes) {
+    const merged = { ...settings[target], ...changes };
+    settings[target] = Object.fromEntries(
       Object.entries(merged).filter(([, value]) => value != null),
     );
   }
@@ -276,7 +307,9 @@ export async function saveBackend(
     settings,
   };
   if (!chat) {
-    if (update.expected_switch) {
+    if (changes?.session_mode) {
+      next.effective_approval = changes.session_mode.id;
+    } else if (update.expected_switch) {
       next.effective_approval = update.expected_switch.target_approval;
     } else if (changesApproval) {
       delete next.effective_approval;

@@ -10,6 +10,7 @@ import {
   PluginApiError,
   type DependencyUpgradeOperation,
   type InstallPluginResult,
+  type HarnessRuntime,
   type RuntimeReview,
 } from "@/api/modules/plugin";
 
@@ -287,11 +288,33 @@ export function notifyInstallResult(
   else message.success(`${t("pluginManager.installSuccess")}: ${result.name}`);
 }
 
-function confirmRuntime(t: TFunction) {
+function confirmRuntime(runtime: HarnessRuntime, t: TFunction) {
+  const codex = runtime === "codex";
   return new Promise<boolean>((resolve) => {
     Modal.confirm({
-      title: "Codex CLI",
-      content: t("pluginManager.codexCliNotice"),
+      title: codex ? "Codex CLI" : "Claude Agent",
+      content: codex ? (
+        t("pluginManager.codexCliNotice")
+      ) : (
+        <>
+          <p>{t("pluginManager.claudeAgentNotice")}</p>
+          <a
+            href="https://www.anthropic.com/legal/commercial-terms"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {t("pluginManager.claudeAgentTerms")}
+          </a>
+          {" · "}
+          <a
+            href="https://code.claude.com/docs/en/legal-and-compliance"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Claude Code CLI
+          </a>
+        </>
+      ),
       okText: t("common.confirm"),
       cancelText: t("common.cancel"),
       onOk: () => resolve(true),
@@ -317,13 +340,16 @@ export async function runPluginInstall<T>(
         !failure.runtime
       )
         throw error;
-      if (!(await confirmRuntime(t))) return null;
+      const { runtime } = failure;
+      if (!(await confirmRuntime(runtime, t))) return null;
       const hide = message.loading(
-        t("pluginManager.preparingRuntime", { runtime: "Codex CLI" }),
+        t("pluginManager.preparingRuntime", {
+          runtime: runtime === "codex" ? "Codex CLI" : "Claude Agent SDK",
+        }),
         0,
       );
       try {
-        return await install(failure.runtime);
+        return await install(runtime);
       } finally {
         hide();
       }

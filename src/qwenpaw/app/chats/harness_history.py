@@ -4,13 +4,16 @@
 import hashlib
 import json
 import re
+import tempfile
+from dataclasses import dataclass
 from itertools import groupby
+from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...agents.context.scroll.continuation_summary import redact_secrets
 from ...agents.context.scroll.serialize import strip_headline
-from .harness_session import CLEAR_SEQ
+from .harness_session import CLEAR_SEQ, QUOTA_WITHOUT_OUTPUT_SQL
 
 
 HISTORY_REFERENCE_UNAVAILABLE = (
@@ -160,7 +163,7 @@ _VISIBLE = (
 _STORED_NAME = re.compile(r"^[0-9a-f]{32}_(?=.)")
 
 
-def _upload_text(block):
+def upload_note(path, name=None):
     """Say where an uploaded file is, as the built-in agent is told.
 
     The built-in agent reads "User uploaded a file "name", downloaded to
@@ -168,6 +171,13 @@ def _upload_text(block):
     tools. Every other reader is given the same line.
     """
     from ...agents.utils.message_processing import _format_uploaded_file_hint
+
+    path = str(path)
+    name = name or path.replace("\\", "/").rsplit("/", 1)[-1]
+    return _format_uploaded_file_hint(path, _STORED_NAME.sub("", name), "en")
+
+
+def _upload_text(block):
     from ..channels.utils import file_url_to_local_path
 
     kind = block.get("type")
@@ -180,15 +190,9 @@ def _upload_text(block):
     ):
         path = file_url_to_local_path(source)
     if path:
-        name = (
-            block.get("file_name")
-            or block.get("filename")
-            or path.replace("\\", "/").rsplit("/", 1)[-1]
-        )
-        return _format_uploaded_file_hint(
+        return upload_note(
             path,
-            _STORED_NAME.sub("", name),
-            "en",
+            block.get("file_name") or block.get("filename"),
         )
     return f"User upload ({kind or 'file'}) has no local copy."
 
@@ -268,6 +272,88 @@ _FOREIGN_TURNS = (
     "AND ((h.event_type='turn.started' AND json_extract(h.payload_json,'$.harness')!='qwenpaw') "
     "OR (h.event_type='provider.turn_boundary' AND json_extract(h.payload_json,'$.provider')!='qwenpaw'))) "
 )
+
+
+@dataclass(frozen=True)
+class HandoffDocument:
+    text: str
+    path: Path | None
+    sha256: str
+    file_identity: tuple[int, int, int] | None = None
+
+
+def handoff_document(db, session_id, after_turn, budget, store_path):
+    """Stream only the missing public dialogue, without sampling either role.
+
+    Keep small gaps in memory. For a large gap publish a private snapshot
+    beside its transcript, never in a user-selected project. A later native
+    turn may need this very same path after the CLI compacts its context.
+    """
+    rows = db.execute(
+        "SELECT t.turn_seq,t.status,m.role,b.kind,b.payload_json "
+        + _VISIBLE
+        + _OWN_READS
+        + _DELIVERABLE
+        + "AND b.kind!='data' ORDER BY t.turn_seq,m.ordinal,b.ordinal",
+        (session_id, after_turn),
+    )
+    digest = hashlib.sha256()
+    body = bytearray()
+    first = last = None
+    path = output = None
+    try:
+        for row in rows:
+            value = _public_value(
+                row["payload_json"],
+                row["role"],
+                row["kind"],
+            )
+            text = value.get("text")
+            if not text:
+                continue
+            last = row["turn_seq"]
+            if first is None:
+                first = last
+            role = "用户" if row["role"] == "user" else "助手"
+            if row["status"] != "completed":
+                role += "，执行结果未确认"
+            part = f"第{last}轮·{role}：{text}\n".encode()
+            digest.update(part)
+            if output is None and len(body) + len(part) > budget:
+                output = tempfile.NamedTemporaryFile(
+                    dir=store_path.parent,
+                    prefix=f"{store_path.name}.handoff-",
+                    suffix=".txt",
+                    delete=False,
+                )
+                path = Path(output.name).absolute()
+                output.write(body)
+                body.clear()
+            if output is None:
+                body.extend(part)
+            else:
+                output.write(part)
+        if first is None:
+            return None
+        if output is None:
+            return HandoffDocument(body.decode(), None, digest.hexdigest())
+        output.close()
+        path.chmod(0o400)
+        turns = str(first) if first == last else f"{first}～{last}"
+        notice = f"这是同一条聊天的延续。第 {turns} 轮的问答尚未载入当前会话，" f"原文见 {path}（只读，按时间顺序）。"
+        info = path.lstat()
+        return HandoffDocument(
+            notice,
+            path,
+            digest.hexdigest(),
+            (info.st_dev, info.st_ino, info.st_ctime_ns),
+        )
+    except BaseException:
+        if output is not None:
+            output.close()
+            path.unlink(missing_ok=True)
+        raise
+
 
 # How much quoted history one turn may carry. The built-in agent gets at
 # most half of its model's window, counted pessimistically as one byte per token.
@@ -469,7 +555,8 @@ def public_handoff(
         row[0]
         for row in db.execute(
             "SELECT DISTINCT t.turn_seq " + sources + " AND t.status IN "
-            "('failed','cancelled') ORDER BY t.turn_seq",
+            f"('failed','cancelled') AND NOT {QUOTA_WITHOUT_OUTPUT_SQL} "
+            "ORDER BY t.turn_seq",
             args,
         )
     ]
