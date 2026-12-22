@@ -1349,13 +1349,19 @@ class TestHarnessRuntimeReview:
         return loader, _client(loader)
 
     @pytest.mark.parametrize(
-        "needs_cli,satisfied,notice",
-        [(False, False, False), (True, True, False), (True, False, True)],
+        "runtime,needs_cli,satisfied,notice",
+        [
+            ("codex", False, False, False),
+            ("codex", True, True, False),
+            ("codex", True, False, True),
+            ("claude-agent", False, True, True),
+        ],
     )
     def test_review_precedes_install_even_for_renamed_zip(
         self,
         tmp_path,
         monkeypatch,
+        runtime,
         needs_cli,
         satisfied,
         notice,
@@ -1366,8 +1372,8 @@ class TestHarnessRuntimeReview:
             needs_cli,
             satisfied,
         )
-        manifest = (self.CODEX / "plugin.json").read_text("utf-8")
-        payload = _zip_bytes({"plugin.json": manifest})
+        source = self.CODEX.with_name(runtime) / "plugin.json"
+        payload = _zip_bytes({"plugin.json": source.read_text("utf-8")})
 
         def upload(review):
             return client.post(
@@ -1381,9 +1387,9 @@ class TestHarnessRuntimeReview:
             assert response.status_code == 409
             detail = response.json()["detail"]
             assert detail["code"] == "HARNESS_RUNTIME_CONFIRMATION_REQUIRED"
-            assert detail["runtime"] == "codex"
+            assert detail["runtime"] == runtime
             loader.load_plugin_from_path.assert_not_awaited()
-            response = upload("codex")
+            response = upload(runtime)
         assert response.status_code == 200, response.text
         loader.load_plugin_from_path.assert_awaited_once()
 
