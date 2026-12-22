@@ -25,48 +25,23 @@ from qwenpaw.app.chats.models import ChatSpec
 from qwenpaw.app.chats.repo import JsonChatRepository
 from qwenpaw.app.routers import console
 from qwenpaw.app.workspace.workspace import Workspace
-from qwenpaw.plugins.harnesses import (
-    HarnessApprovalPreset,
-    HarnessCapabilities,
-    HarnessSpec,
-)
+from qwenpaw.plugins.harnesses import HarnessApprovalPreset, HarnessStatus
 from qwenpaw.runtime.backends.approval import resolve_approval
 from qwenpaw.runtime.backends.execution import BackendExecution
 from qwenpaw.schemas import AgentRequest
 from tests.unit.app.harness_chat import CHAT, HarnessChat
 
+PLUGINS = Path(__file__).resolve().parents[4] / "plugins" / "harness"
+
 
 @pytest.fixture
 def specs():
-    root = Path(__file__).resolve().parents[4] / "plugins" / "harness"
     registered = {}
-    plugin = run_path(str(root / "codex" / "main.py"))["Plugin"]()
-    plugin.register(
-        SimpleNamespace(
-            register_harness=lambda spec: registered.update({spec.id: spec}),
-        ),
+    host = SimpleNamespace(
+        register_harness=lambda spec: registered.update({spec.id: spec}),
     )
-    registered["reviewer"] = HarnessSpec(
-        id="reviewer",
-        label="Reviewer",
-        create=lambda *_: pytest.fail(
-            "Permission previews must not launch a plugin",
-        ),
-        capabilities=HarnessCapabilities(
-            session_handoff=True,
-            verified_resume=True,
-            approval_presets=tuple(
-                HarnessApprovalPreset(
-                    mode,
-                    mode,
-                    mode=mode,
-                    is_default=mode == "ask",
-                    settings={"permission_mode": mode},
-                )
-                for mode in ("ask", "read-only")
-            ),
-        ),
-    )
+    for name in ("codex", "claude-agent"):
+        run_path(str(PLUGINS / name / "main.py"))["Plugin"]().register(host)
     return registered
 
 
@@ -204,13 +179,15 @@ async def test_switch_previews_the_gap_until_the_target_catches_up(
 @pytest.mark.parametrize(
     "source,preset,target,result,confirm,reset",
     [
-        ("codex", "ask", "reviewer", "ask", False, False),
-        ("reviewer", "ask", "codex", "supervised", False, False),
-        ("codex", "read-only", "reviewer", "read-only", False, False),
+        ("codex", "ask", "claude-agent", "acceptEdits", False, False),
+        # Claude's "ask" requires approval for edits. Codex's identically
+        # named preset would silently allow workspace writes.
+        ("claude-agent", "ask", "codex", "supervised", False, False),
+        ("codex", "read-only", "claude-agent", "read-only", False, False),
         ("codex", "read-only", "qwenpaw", None, True, True),
-        ("codex", None, "reviewer", "ask", True, False),
+        ("codex", None, "claude-agent", "ask", True, False),
         ("qwenpaw", None, "codex", "read-only", False, False),
-        ("qwenpaw", None, "reviewer", "ask", False, False),
+        ("qwenpaw", None, "claude-agent", "ask", False, False),
         ("qwenpaw", "JEV", "codex", "read-only", True, True),
         ("qwenpaw", "SMART", "codex", "read-only", True, True),
     ],
@@ -288,6 +265,43 @@ async def test_chat_permission_round_trip(
         await chat.choose("qwenpaw", approval_preset="OFF")
         with pytest.raises(ValueError, match="permissions changed"):
             await chat.dispatch(**context)
+
+
+@pytest.mark.parametrize("declared", ["read-only", None])
+async def test_native_mode_keeps_chat_permission_on_round_trip(
+    chat,
+    specs,
+    declared,
+):
+    instance = "acp-" + "a" * 32
+    peer = {"name": "Local", "id": instance, "command": "peer", "args": []}
+    register = run_path(str(PLUGINS / "acp" / "main.py"))["instances"]
+    [specs[instance]] = register([peer])
+    mode = HarnessApprovalPreset("native", "Plan", mode=declared)
+    chat.workspace.backend_runtime.call = AsyncMock(
+        return_value=HarnessStatus(session_modes=(mode,)),
+    )
+
+    async def discover():
+        return await chat.preview(instance, discover_modes=True)
+
+    await chat.choose("codex", approval_preset="read-only")
+    plan = await discover()
+    assert plan["requires_confirmation"] is (declared is None)
+    assert not plan["reset"]
+    with pytest.raises(HTTPException):
+        await chat.choose(instance)
+    selected = {"id": mode.id, "name": mode.name, "mode": declared}
+    view = await chat.choose(instance, session_mode=selected)
+    assert view["effective_approval"] == mode.id
+    assert view["approval_mode"] == "read-only"
+    assert not (await chat.preview("codex"))["requires_confirmation"]
+    assert (await chat.choose("codex"))["effective_approval"] == "read-only"
+    assert not (await discover())["requires_confirmation"]
+    view = await chat.choose("codex", approval_preset="ask")
+    assert instance not in view["settings"]
+    plan = await discover()
+    assert plan["selected_mode"] == ("native" if declared else None)
 
 
 async def test_switch_and_reset_require_the_confirmed_chat_permissions(chat):
