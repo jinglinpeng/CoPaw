@@ -632,6 +632,7 @@ class ChatManager:  # pylint: disable=too-many-public-methods
                 runtime["harness_approval"] = approval_mode
                 for values in by_backend.values():
                     values.pop("approval_preset", None)
+                    values.pop("session_mode", None)
             updates = dict(draft_settings or {})
             if backend and preferences:
                 updates[backend] = preferences

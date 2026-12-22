@@ -30,7 +30,7 @@ export function navigateChoices(event: KeyboardEvent<HTMLElement>) {
 }
 
 export function SessionBackendChoices({
-  catalog,
+  catalog: entries,
   selected,
   agentDefault,
   existingChat,
@@ -59,6 +59,7 @@ export function SessionBackendChoices({
   handoffNotice?: string;
 }) {
   const { t } = useTranslation();
+  const catalog = entries.filter((row) => !row.settings_only);
   const effective = selected ?? agentDefault;
   const defaultRow = catalog.find((row) => row.id === agentDefault);
   const effectiveRow = catalog.find((row) => row.id === effective);
@@ -87,7 +88,8 @@ export function SessionBackendChoices({
         status &&
         (!status.installed ||
           (!status.error &&
-            candidate.capabilities.authentication &&
+            (status.requires_authentication ??
+              candidate.capabilities.authentication) &&
             !status.authenticated));
       setNeedsSetup(missing ? candidate.id : undefined);
     };
@@ -166,6 +168,20 @@ export function SessionBackendChoices({
             {t("harnessSettings.continueSetup", { name: candidate.label })}
           </button>
         )}
+        {onConfigure &&
+          entries
+            .filter((row) => row.settings_only && row.status === "available")
+            .map((manager) => (
+              <button
+                key={manager.id}
+                type="button"
+                className={styles.addChoice}
+                onClick={() => onConfigure(manager.id)}
+              >
+                <Plus size={15} />
+                {t("harnessSettings.manageInstances", { name: manager.label })}
+              </button>
+            ))}
         {onOpenPluginMarket && (
           <button
             className={styles.addChoice}

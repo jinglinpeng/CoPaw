@@ -174,16 +174,22 @@ describe("useOfficialPlugins catalog load", () => {
 });
 
 describe("useOfficialPlugins handleInstall", () => {
-  it.each(["accepted", "cancelled", "failing"])(
-    "reviews the Codex CLI before dependency installation (%s)",
-    async (outcome) => {
+  it.each([
+    ["codex", "accepted"],
+    ["codex", "cancelled"],
+    ["codex", "failing"],
+    ["claude-agent", "accepted"],
+    ["claude-agent", "cancelled"],
+  ])(
+    "reviews %s before dependency installation (%s)",
+    async (runtime, outcome) => {
       const accepted = outcome !== "cancelled";
       const onInstalled = vi.fn();
       const hide = vi.fn();
       h.message.loading.mockReturnValue(hide);
       h.installPlugin.mockRejectedValueOnce({
         code: "HARNESS_RUNTIME_CONFIRMATION_REQUIRED",
-        runtime: "codex",
+        runtime,
       });
       const { result } = renderHook(() => useOfficialPlugins({ onInstalled }));
       await waitFor(() => expect(result.current.loading).toBe(false));
@@ -195,8 +201,22 @@ describe("useOfficialPlugins handleInstall", () => {
       expect(h.message.loading).not.toHaveBeenCalled();
       const [dialog] = h.confirm.mock.calls[0];
       const notice = render(dialog.content);
-      expect(dialog.title).toBe("Codex CLI");
-      expect(notice.getByText("pluginManager.codexCliNotice")).toBeVisible();
+      const codex = runtime === "codex";
+      expect(dialog.title).toBe(codex ? "Codex CLI" : "Claude Agent");
+      expect(
+        notice.getByText(
+          `pluginManager.${codex ? "codexCli" : "claudeAgent"}Notice`,
+        ),
+      ).toBeVisible();
+      const links = notice.queryAllByRole("link");
+      expect(links.map((link) => link.getAttribute("href"))).toEqual(
+        codex
+          ? []
+          : [
+              "https://www.anthropic.com/legal/commercial-terms",
+              "https://code.claude.com/docs/en/legal-and-compliance",
+            ],
+      );
       if (outcome === "failing")
         h.installPlugin.mockRejectedValueOnce(new Error("download failed"));
       await act(async () => {
@@ -207,7 +227,7 @@ describe("useOfficialPlugins handleInstall", () => {
       expect(h.installPlugin).toHaveBeenCalledTimes(accepted ? 2 : 1);
       expect(h.installPlugin).toHaveBeenLastCalledWith(ENTRY.install_url, {
         force: false,
-        runtimeReview: accepted ? "codex" : "check",
+        runtimeReview: accepted ? runtime : "check",
       });
       expect(h.message.loading).toHaveBeenCalledTimes(accepted ? 1 : 0);
       expect(hide).toHaveBeenCalledTimes(accepted ? 1 : 0);

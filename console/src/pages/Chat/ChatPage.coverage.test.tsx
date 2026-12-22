@@ -556,6 +556,10 @@ vi.mock("./ModelSelector/SessionModelPicker", () => ({
         onClick={() => backendChoices.props.onSelect("qwenpaw")}
       />
       <button
+        data-testid="select-local"
+        onClick={() => backendChoices.props.onSelect("local")}
+      />
+      <button
         data-testid="select-claude"
         onClick={() => backendChoices.props.onSelect("claude-agent")}
       />
@@ -4397,6 +4401,110 @@ describe("ChatPage coverage", () => {
     expect(capturedOptions?.theme?.colorPrimary).toBe("#0b57d0");
     expect(capturedOptions?.theme?.rightHeader).toBeTruthy();
   });
+
+  it.each(["native", "managed", "mapped"])(
+    "keeps a read-only draft while selecting a %s session mode",
+    async (kind) => {
+      const {
+        defaultBackendView,
+        saveBackend,
+        startBackendDraft,
+        pendingBackend,
+        withPendingBackend,
+      } = await import("@/features/session-settings/sessionBackend");
+      const confirm = vi
+        .spyOn(Modal, "confirm")
+        .mockReturnValue({ destroy: vi.fn(), update: vi.fn() });
+      mockRequiresQwenPawModel.mockReturnValue(false);
+      harnessRegistry.syncCatalog(
+        ["codex", "local"].map((id) => ({
+          id,
+          label: id,
+          status: "available" as const,
+          plugin_id: id,
+          config_fields: [],
+          capabilities: {
+            session_handoff: true,
+            session_modes: id === "local",
+          },
+        })),
+      );
+      const managed = kind === "managed";
+      const mapped = kind === "mapped";
+      const selected = { id: "chosen", name: managed ? "" : "Plan" };
+      vi.mocked(fetch).mockImplementation(async (url, init) => {
+        if (!String(url).endsWith("/chats/harness/preview"))
+          return Response.json({});
+        const body = JSON.parse(String(init?.body));
+        expect(body.discover_modes).toBe(true);
+        return Response.json({
+          expected_switch: {
+            source: "codex",
+            target: "local",
+            chat_mode: "read-only",
+            source_approval: "read",
+            target_approval: "unavailable",
+          },
+          reset: false,
+          requires_confirmation: !mapped,
+          selected_mode: mapped ? "chosen" : null,
+          session_modes: managed
+            ? [selected]
+            : [{ id: "other", name: "Code", is_default: true }, selected],
+        });
+      });
+      await saveBackend(
+        "default",
+        "new",
+        null,
+        { ...defaultBackendView, backend_id: "codex" },
+        {
+          backend_id: "codex",
+          preferences_only: true,
+          approvalMode: "read-only",
+          settings: { approval_preset: "read" },
+        },
+      );
+      try {
+        renderWithProviders(<ChatPage />, { initialEntries: ["/chat"] });
+        await screen.findByTestId("chat-ui");
+        fireEvent.click(screen.getByTestId("select-local"));
+        if (!mapped) {
+          await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
+          expect(pendingBackend("default", "new")?.backend_id).toBe("codex");
+          const dialog = renderWithProviders(
+            <>{confirm.mock.calls[0][0].content}</>,
+          );
+          if (managed) expect(dialog.queryByRole("radio")).toBeNull();
+          else fireEvent.click(dialog.getByRole("radio", { name: "Plan" }));
+          await act(async () => {
+            await confirm.mock.calls[0][0].onOk?.();
+          });
+          dialog.unmount();
+        }
+        await waitFor(() =>
+          expect(pendingBackend("default", "new")?.backend_id).toBe("local"),
+        );
+        expect(confirm).toHaveBeenCalledTimes(mapped ? 0 : 1);
+        expect(pendingBackend("default", "new")?.approval_mode).toBe(
+          "read-only",
+        );
+        expect(withPendingBackend({}, "default", "new")).toMatchObject({
+          request_context: {
+            session_backend: {
+              backend_id: "local",
+              settings: { session_mode: selected },
+              draft_settings: { codex: { approval_preset: "read" } },
+            },
+          },
+        });
+      } finally {
+        confirm.mockRestore();
+        startBackendDraft("default");
+        act(() => harnessRegistry.syncCatalog([]));
+      }
+    },
+  );
 
   it.each(["explicit", "inherited"])(
     "preserves a draft with %s permissions until the user confirms a reset",

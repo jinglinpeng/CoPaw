@@ -376,7 +376,10 @@ async def _review_harness_runtime(
     from ...plugins.dependency_requirements import harness_runtime_notice
 
     if source_path is None:
-        if plugin_id != "qwenpaw-harness-codex":
+        if plugin_id not in {
+            "qwenpaw-harness-codex",
+            "qwenpaw-harness-claude-agent",
+        }:
             return
         record = loader.get_loaded_plugin(plugin_id)
         source_path = (

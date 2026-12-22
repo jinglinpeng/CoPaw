@@ -71,6 +71,9 @@ def harness_runtime_notice(loader, source_path):
     from .dependency_gate import is_requirement_satisfied
 
     _, manifest = loader.read_source_manifest(source_path)
+    if manifest.id == "qwenpaw-harness-claude-agent":
+        # Show the proprietary CLI notice even if the SDK is already present.
+        return "claude-agent"
     if manifest.id == "qwenpaw-harness-codex":
         for value in host_requirements(manifest):
             requirement = Requirement(value)

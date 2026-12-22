@@ -10,6 +10,7 @@ vi.mock("antd", () => ({ Button: "button", Modal: { confirm: vi.fn() } }));
 vi.mock("../../plugins/harnesses", () => ({
   harnessRegistry: {
     getSnapshot: () => [
+      { id: "acp-demo", capabilities: { session_modes: true } },
       {
         id: "codex",
         label: "Codex",
@@ -118,17 +119,26 @@ it("allows narrowing and pins the new limit before the POST", async () => {
   expect(Modal.confirm).not.toHaveBeenCalled();
 });
 
-it("keeps the queued expectation on failure and confirms only a manual retry", async () => {
-  const check = (retry: boolean) =>
-    checkQueuedApproval("c", "a", context, retry, () => true, refresh);
-  admission.mockRejectedValueOnce(broader).mockRejectedValueOnce(broader);
-  await expect(check(false)).rejects.toThrow("chat.approvalChanged");
-  expect(Modal.confirm).not.toHaveBeenCalled();
-  const retry = check(true);
-  (await openDialog()).onOk?.();
-  expect(await retry).toEqual({ ...context, expected_approval: "ask" });
-  expect(context.expected_approval).toBe("read-only");
-});
+it.each([
+  ["codex", "chat.approvalDifference"],
+  ["acp-demo", "chat.queuedSessionModeChanged"],
+])(
+  "keeps the queued %s expectation and confirms only a manual retry",
+  async (harness, explanation) => {
+    const queued = { ...context, expected_session_backend: harness };
+    const check = (retry: boolean) =>
+      checkQueuedApproval("c", "a", queued, retry, () => true, refresh);
+    admission.mockRejectedValueOnce(broader).mockRejectedValueOnce(broader);
+    await expect(check(false)).rejects.toThrow("chat.approvalChanged");
+    expect(Modal.confirm).not.toHaveBeenCalled();
+    const retry = check(true);
+    const dialog = await openDialog();
+    expect(dialog.content).toBe(explanation);
+    dialog.onOk?.();
+    expect(await retry).toEqual({ ...queued, expected_approval: "ask" });
+    expect(queued.expected_approval).toBe("read-only");
+  },
+);
 
 it.each([
   ["send", "chat.harnessReplacementAction", true],

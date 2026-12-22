@@ -61,7 +61,7 @@ describe("plugin module", () => {
     for (const run of [
       () => installPlugin("source", { runtimeReview: "check" }),
       () => uploadPlugin(new File(["zip"], "renamed.zip"), "codex"),
-      () => repairPluginDependencies("plugin", "codex"),
+      () => repairPluginDependencies("plugin", "claude-agent"),
     ])
       await expect(run()).rejects.toMatchObject({ status: 409, ...detail });
     const reviews = vi
@@ -69,7 +69,7 @@ describe("plugin module", () => {
       .mock.calls.map(([, init]) =>
         new Headers(init?.headers).get("X-QwenPaw-Runtime-Review"),
       );
-    expect(reviews).toEqual(["check", "codex", "codex"]);
+    expect(reviews).toEqual(["check", "codex", "claude-agent"]);
   });
 
   it("confirmed interruption preserves force and source on install retry", async () => {

@@ -17,7 +17,10 @@ import {
 import { useAppMessage } from "@/hooks/useAppMessage";
 import { useAgentStore } from "@/stores/agentStore";
 import thinkingStyles from "@/features/thinking/thinking.module.less";
-import { findHarnessModel } from "@/features/harness/modelCatalog";
+import {
+  findHarnessModel,
+  harnessModelChoices,
+} from "@/features/harness/modelCatalog";
 import { navigateChoices } from "./SessionBackendChoices";
 import styles from "./BackendModelSelector.module.less";
 
@@ -112,7 +115,11 @@ export function useBackendModelSettings(
     (backendId && (!current || current.error)
       ? modelLabelHint(labelKey)
       : null) ??
-    modelId ??
+    (backendId === "claude-agent" &&
+    modelId &&
+    /^(opus|sonnet|haiku)$/.test(modelId)
+      ? modelId[0].toUpperCase() + modelId.slice(1)
+      : modelId) ??
     t("agent.backend.defaultBadge");
   useEffect(() => {
     if (model?.name) modelLabelHint(labelKey, model.name);
@@ -120,7 +127,7 @@ export function useBackendModelSettings(
   const query = search.key === key ? search.text : "";
   const defaultBadge = (item: HarnessModel) =>
     item === recommended ? t("agent.backend.defaultBadge") : undefined;
-  const filtered = models.filter((item) =>
+  const filtered = harnessModelChoices(models).filter((item) =>
     [item.name, item.id, defaultBadge(item)]
       .join(" ")
       .toLowerCase()
