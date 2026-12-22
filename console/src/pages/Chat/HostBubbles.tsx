@@ -1,5 +1,6 @@
 import { contentToRequestParts, type CopyableResponse } from "./utils";
 import { ForkBoundary } from "./ForkBoundary";
+import { LastResponseId } from "./TurnRegenerateAction";
 import {
   projectTurnTimeline,
   type TimelineRow,
@@ -51,6 +52,8 @@ import { useChatAnywhereOptions } from "@agentscope-ai/chat/lib/AgentScopeRuntim
 import { Avatar, Button, Flex } from "antd";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle } from "lucide-react";
+import { HarnessIcon } from "@/features/harness/HarnessIcon";
+import { useHarnessCatalog } from "@/plugins/harnesses";
 import { hasTruncatedModelOutput } from "./completionNotice";
 import { AssistantMarkdown } from "./AssistantMarkdown";
 import { useEffectiveFontSize } from "@/contexts/FontSizeContext";
@@ -399,6 +402,46 @@ function EmptyResponseFork({ data }: { data: IAgentScopeRuntimeResponse }) {
   ) : null;
 }
 
+function replyHarness(data: CopyableResponse) {
+  for (const item of data.output ?? []) {
+    const position = item.metadata?.qwenpaw_transcript_position;
+    if (position && typeof position === "object" && "harness" in position) {
+      const { harness } = position;
+      if (typeof harness === "string" && harness !== "qwenpaw") {
+        const model = data.output?.find(
+          (message) => typeof message.metadata?.model_name === "string",
+        )?.metadata?.model_name;
+        return {
+          id: harness,
+          model: typeof model === "string" ? model : undefined,
+        };
+      }
+    }
+  }
+  // Empty failures have no output message to carry the transcript position.
+  const id = data.metadata?.harness;
+  if (typeof id === "string" && id && id !== "qwenpaw") return { id };
+}
+
+function ReplyHarness({ id, model }: { id: string; model?: string }) {
+  const { t } = useTranslation();
+  const row = useHarnessCatalog().find((item) => item.id === id);
+  return (
+    <span
+      className={styles.replyHarness}
+      title={
+        row?.capabilities.fork_mode === "none"
+          ? t("chat.replyForkUnsupported", { harness: row.label })
+          : undefined
+      }
+    >
+      <HarnessIcon id={id} />
+      <strong>{row?.label ?? id}</strong>
+      {model && <small>{model}</small>}
+    </span>
+  );
+}
+
 function DefaultHostResponseCard({
   data,
   messageId,
@@ -415,6 +458,9 @@ function DefaultHostResponseCard({
   contentAppend?: React.ReactNode;
 }) {
   const { t } = useTranslation();
+  // Only the recorded turn identifies the responder. The picker controls
+  // the next turn and may already point at a different Harness.
+  const harness = replyHarness(data as unknown as CopyableResponse);
   const avatar = useChatAnywhereOptions((options) => options.welcome?.avatar);
   const nick = useChatAnywhereOptions((options) => options.welcome?.nick);
   const nickNode =
@@ -470,10 +516,12 @@ function DefaultHostResponseCard({
 
   return (
     <div style={{ width: "100%", minWidth: 0 }}>
-      {avatar ? (
-        <Flex align="center" gap={8} style={{ marginBottom: 8 }}>
-          <Avatar src={avatar} />
-          {nickNode ? <span>{nickNode}</span> : null}
+      {avatar || harness ? (
+        <Flex align="center" wrap gap={8} style={{ marginBottom: 8 }}>
+          {harness ? <ReplyHarness {...harness} /> : <Avatar src={avatar} />}
+          {nickNode ? (
+            <span className={harness && styles.replyAgent}>{nickNode}</span>
+          ) : null}
         </Flex>
       ) : null}
       {contentPrepend}
@@ -498,7 +546,10 @@ function DefaultHostResponseCard({
             data.status,
             index === statusStepBlockIndex,
           );
-          const presentation = getCollapsedStepPresentation(groupStatus);
+          const presentation = getCollapsedStepPresentation(
+            groupStatus,
+            block.messages,
+          );
           const firstId = block.messages[0]
             ? responseMessageKey(block.messages[0])
             : index;
@@ -954,10 +1005,12 @@ export function HostResponseCard(props: {
       <ToolCallTurnBoundary
         data={props.data as unknown as IAgentScopeRuntimeResponse}
       >
-        <MemoizedHostResponseCard
-          key={JSON.stringify([props.id, turnId])}
-          {...props}
-        />
+        <LastResponseId.Provider value={props.isLast ? props.id : undefined}>
+          <MemoizedHostResponseCard
+            key={JSON.stringify([props.id, turnId])}
+            {...props}
+          />
+        </LastResponseId.Provider>
         <ForkBoundary data={props.data as unknown as CopyableResponse} />
       </ToolCallTurnBoundary>
     </MessageWindowStateContext.Provider>
