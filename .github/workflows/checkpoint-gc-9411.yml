@@ -1,0 +1,37 @@
+name: Checkpoint GC 9411 Linux comparison
+on:
+  push:
+    branches: ["verify/9411-*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  environment:
+    if: github.repository == 'jinglinpeng/CoPaw'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 8
+          persist-credentials: false
+      - name: Inspect hosted Linux runner
+        run: |
+          df -h / "$RUNNER_TEMP"
+          nproc
+          free -h
+          git --version
+          cat /sys/fs/cgroup/{cpu,memory}.max || true
+          sudo du -sh /opt/* /opt/hostedtoolcache/* /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup /usr/local/share/boost /usr/lib/jvm /usr/local/share/chromium || true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - name: Check service prerequisites
+        run: |
+          uv venv --python 3.11
+          uv pip install --no-cache -e '.[test]' 'setuptools<82' psutil numpy
+          QWENPAW_WORKING_DIR="$RUNNER_TEMP/check" .venv/bin/python -c 'from qwenpaw.checkpoints.runtime import CheckpointRuntime; from qwenpaw.app.chats.transcript_catalog import TranscriptCatalog; print(CheckpointRuntime)'
+          df -h .
