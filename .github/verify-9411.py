@@ -440,18 +440,12 @@ async def main():
     shared = root.parent / "seed"
     p = root / "workspace"
     manifest = shared / "sample.json"
-    if side != "seed":
-        # Only immutable Git objects share inodes. Copy all mutable state.
-        objects = (
-            shared / "workspace" / "checkpoints" / "shadow.git" / "objects"
-        )
-
-        def clone(src, dst):
-            if Path(src).is_relative_to(objects):
-                return os.link(src, dst)
-            return shutil.copy2(src, dst)
-
-        shutil.copytree(shared / "workspace", p, copy_function=clone)
+    if side == "main":
+        # A restore may freshen a pack's mtime. Do not share inodes.
+        assert shutil.disk_usage(root).free > 42 * GiB
+        shutil.copytree(shared / "workspace", p)
+    if side == "fix":
+        p = shared / "workspace"
     rt = CheckpointRuntime()
     ws = SimpleNamespace(workspace_dir=p)
     s = await rt.get_for_workspace_async(ws)
@@ -500,11 +494,19 @@ async def main():
     assert 12064 <= data["before"]["objects"] <= 12160, data["before"]
     assert 30200 <= data["before"]["loose_MiB"] <= 30600
     assert 7900 <= data["before"]["pack_MiB"] <= 8100
+    pack = next((r.git_dir / "objects/pack").glob("*.pack"))
+    log("pack_start_mtime_ns", pack.stat().st_mtime_ns)
+    log("pack_inode", pack.stat().st_ino)
+    assert pack.stat().st_nlink == 1
+    assert time.time() - pack.stat().st_mtime > 29 * 86400
     if side == "seed":
         return
     original = json.loads((shared / "results" / "report.json").read_text())
     assert data["identical_refs"] == original["identical_refs"]
     assert data["before"] == original["before"]
+    assert data["pack_start_mtime_ns"] == original["pack_start_mtime_ns"]
+    if side == "main":
+        assert data["pack_inode"] != original["pack_inode"]
     assert all(check_objects(r, oids).values())
     write(p, "latest")
     note.write_text("latest-note")
@@ -540,6 +542,9 @@ async def main():
     assert ("pack.threads=1" in calls[0]["command"]) == (side == "fix")
     await wait_for_gc(m, s, r, trace, "auto")
     log("after_auto", size(r))
+    if pack.exists():
+        log("pack_before_manual_mtime_ns", pack.stat().st_mtime_ns)
+        assert pack.stat().st_mtime_ns == original["pack_start_mtime_ns"]
     log("after_auto_present", check_objects(r, oids))
     live_refs = raw(
         "for-each-ref",
@@ -582,6 +587,8 @@ async def main():
         assert read(p) == expected and note.read_text() == expected + "-note"
         print("Restored conversation and file version", expected, flush=True)
     log("restore", "both versions OK")
+    if pack.exists():
+        log("pack_after_restore_mtime_ns", pack.stat().st_mtime_ns)
     git_slow(r, "fsck", "--full", "--no-dangling")
     log("fsck", "OK")
     await rt.flush_and_close_all()

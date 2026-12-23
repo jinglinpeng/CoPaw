@@ -54,9 +54,9 @@ jobs:
           uv pip install --no-cache -e '.[test]' 'setuptools<82' psutil numpy
       - name: Create one 37.5 GiB checkpoint repository with 40 SQLite histories
         run: bash "$RUNNER_TEMP/check.sh" seed
-      - name: Check upstream on the first copy
+      - name: Check upstream on an independent copy with preserved timestamps
         run: bash "$RUNNER_TEMP/check.sh" main
-      - name: Check the candidate on the second copy
+      - name: Check the candidate on the untouched original
         if: always()
         run: bash "$RUNNER_TEMP/check.sh" fix
       - name: Publish the measurements
