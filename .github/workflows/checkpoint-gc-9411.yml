@@ -14,12 +14,6 @@ jobs:
     if: github.repository == 'jinglinpeng/CoPaw'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        side: [main, fix]
-    env:
-      SIDE: ${{ matrix.side }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,17 +25,18 @@ jobs:
           git diff --exit-code "$FIX" HEAD -- src tests pyproject.toml
           git diff --stat "$BASE" "$FIX"
           test "$(git rev-parse "$FIX^")" = "$BASE"
-          source_dir="$GITHUB_WORKSPACE/src"
-          if [ "$SIDE" = main ]; then
-            mkdir -p "$RUNNER_TEMP/reference"
-            git archive "$BASE" src | tar -x -C "$RUNNER_TEMP/reference"
-            source_dir="$RUNNER_TEMP/reference/src"
-          fi
-          echo "SOURCE=$source_dir" >> "$GITHUB_ENV"
-          echo "BENCH=$RUNNER_TEMP/checkpoints" >> "$GITHUB_ENV"
-          echo "QWENPAW_WORKING_DIR=$RUNNER_TEMP/work" >> "$GITHUB_ENV"
-          echo "QWENPAW_SECRET_DIR=$RUNNER_TEMP/secrets" >> "$GITHUB_ENV"
-          echo "QWENPAW_DEPENDENCY_STATE_DIR=$RUNNER_TEMP/dep" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/reference"
+          git archive "$BASE" src | tar -x -C "$RUNNER_TEMP/reference"
+          cat > "$RUNNER_TEMP/check.sh" <<'SCRIPT'
+          set -euo pipefail
+          export SIDE="$1" BENCH="$RUNNER_TEMP/measurement/$1"
+          export QWENPAW_WORKING_DIR="$BENCH/work"
+          export QWENPAW_SECRET_DIR="$BENCH/secrets"
+          export QWENPAW_DEPENDENCY_STATE_DIR="$BENCH/dep"
+          export SOURCE="$RUNNER_TEMP/reference/src"
+          if [ "$SIDE" = fix ]; then export SOURCE="$GITHUB_WORKSPACE/src"; fi
+          PYTHONPATH="$SOURCE:$GITHUB_WORKSPACE" .venv/bin/python -u .github/verify-9411.py
+          SCRIPT
           git --version
           df -hT "$RUNNER_TEMP"
           free -h
@@ -57,24 +52,31 @@ jobs:
         run: |
           uv venv --python 3.11
           uv pip install --no-cache -e '.[test]' 'setuptools<82' psutil numpy
-      - name: Generate 37.5 GiB of Git objects and run retention, compaction, restore and integrity checks
-        run: |
-          PYTHONPATH="$SOURCE:$GITHUB_WORKSPACE" .venv/bin/python -u .github/verify-9411.py
+      - name: Create one 37.5 GiB checkpoint repository with 40 SQLite histories
+        run: bash "$RUNNER_TEMP/check.sh" seed
+      - name: Check upstream on the first copy
+        run: bash "$RUNNER_TEMP/check.sh" main
+      - name: Check the candidate on the second copy
+        if: always()
+        run: bash "$RUNNER_TEMP/check.sh" fix
       - name: Publish the measurements
         if: always()
         run: |
-          if test -f "$BENCH/results/report.json"; then
-            echo "### $SIDE" >> "$GITHUB_STEP_SUMMARY"
-            echo '```json' >> "$GITHUB_STEP_SUMMARY"
-            cat "$BENCH/results/report.json" >> "$GITHUB_STEP_SUMMARY"
-            echo >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-          fi
+          for side in seed main fix; do
+            report="$RUNNER_TEMP/measurement/$side/results/report.json"
+            if test -f "$report"; then
+              echo "### $side" >> "$GITHUB_STEP_SUMMARY"
+              echo '```json' >> "$GITHUB_STEP_SUMMARY"
+              cat "$report" >> "$GITHUB_STEP_SUMMARY"
+              echo >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
           df -h "$RUNNER_TEMP"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: checkpoint-9411-${{ matrix.side }}
-          path: ${{ runner.temp }}/checkpoints/results/report.json
+          name: checkpoint-9411-same-runner
+          path: ${{ runner.temp }}/measurement/*/results/report.json
           retention-days: 14
           if-no-files-found: warn
