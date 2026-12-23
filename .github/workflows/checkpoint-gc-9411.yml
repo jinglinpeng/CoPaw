@@ -5,33 +5,76 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  BASE: 7097cef904e786c472445751b6ba1355254c2813
+  FIX: 6f45fd21273e9cb8f8a8bd4a4f0dfa03d5b2cb4f
+  QWENPAW_TELEMETRY_DISABLED: '1'
 jobs:
-  environment:
+  compare:
     if: github.repository == 'jinglinpeng/CoPaw'
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [main, fix]
+    env:
+      SIDE: ${{ matrix.side }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 8
+          fetch-depth: 12
           persist-credentials: false
-      - name: Inspect hosted Linux runner
+      - name: Verify immutable sources and runner capacity
         run: |
-          df -h / "$RUNNER_TEMP"
-          nproc
-          free -h
+          set -euo pipefail
+          git diff --exit-code "$FIX" HEAD -- src tests pyproject.toml
+          git diff --stat "$BASE" "$FIX"
+          test "$(git rev-parse "$FIX^")" = "$BASE"
+          source_dir="$GITHUB_WORKSPACE/src"
+          if [ "$SIDE" = main ]; then
+            mkdir -p "$RUNNER_TEMP/reference"
+            git archive "$BASE" src | tar -x -C "$RUNNER_TEMP/reference"
+            source_dir="$RUNNER_TEMP/reference/src"
+          fi
+          echo "SOURCE=$source_dir" >> "$GITHUB_ENV"
+          echo "BENCH=$RUNNER_TEMP/checkpoints" >> "$GITHUB_ENV"
+          echo "QWENPAW_WORKING_DIR=$RUNNER_TEMP/work" >> "$GITHUB_ENV"
+          echo "QWENPAW_SECRET_DIR=$RUNNER_TEMP/secrets" >> "$GITHUB_ENV"
+          echo "QWENPAW_DEPENDENCY_STATE_DIR=$RUNNER_TEMP/dep" >> "$GITHUB_ENV"
           git --version
-          cat /sys/fs/cgroup/{cpu,memory}.max || true
-          sudo du -sh /opt/* /opt/hostedtoolcache/* /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup /usr/local/share/boost /usr/lib/jvm /usr/local/share/chromium || true
+          df -hT "$RUNNER_TEMP"
+          free -h
+          nproc
+          lscpu | grep -E 'Model name|CPU\(s\)'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
-      - name: Check service prerequisites
+      - name: Install QwenPaw and sampling dependencies
         run: |
           uv venv --python 3.11
           uv pip install --no-cache -e '.[test]' 'setuptools<82' psutil numpy
-          QWENPAW_WORKING_DIR="$RUNNER_TEMP/check" .venv/bin/python -c 'from qwenpaw.checkpoints.runtime import CheckpointRuntime; from qwenpaw.app.chats.transcript_catalog import TranscriptCatalog; print(CheckpointRuntime)'
-          df -h .
+      - name: Generate 37.5 GiB of Git objects and run retention, compaction, restore and integrity checks
+        run: |
+          PYTHONPATH="$SOURCE:$GITHUB_WORKSPACE" .venv/bin/python -u .github/verify-9411.py
+      - name: Publish the measurements
+        if: always()
+        run: |
+          if test -f "$BENCH/results/report.json"; then
+            echo "### $SIDE" >> "$GITHUB_STEP_SUMMARY"
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat "$BENCH/results/report.json" >> "$GITHUB_STEP_SUMMARY"
+            echo >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          df -h "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checkpoint-9411-${{ matrix.side }}
+          path: ${{ runner.temp }}/checkpoints/results/report.json
+          retention-days: 14
+          if-no-files-found: warn
