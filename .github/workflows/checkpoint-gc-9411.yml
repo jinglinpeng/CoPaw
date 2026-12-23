@@ -57,7 +57,6 @@ jobs:
       - name: Check upstream on an independent copy with preserved timestamps
         run: bash "$RUNNER_TEMP/check.sh" main
       - name: Check the candidate on the untouched original
-        if: always()
         run: bash "$RUNNER_TEMP/check.sh" fix
       - name: Publish the measurements
         if: always()

@@ -490,6 +490,23 @@ async def main():
         "identical_refs",
         r.run_git("hash-object", "--stdin", input_text=r.run_git("show-ref")),
     )
+    # Allocated blocks can differ between byte-identical ext4 copies.
+    # Compare Git object filenames, exact byte lengths, and mtimes.
+    objects = r.git_dir / "objects"
+    inventory = []
+    for f in sorted(objects.glob("*/*")):
+        if f.is_file() and (
+            len(f.parent.name) == 2 or f.parent.name == "pack"
+        ):
+            st = f.stat()
+            assert st.st_nlink == 1
+            inventory.append(
+                f"{f.relative_to(objects)} {st.st_size} {st.st_mtime_ns}",
+            )
+    log(
+        "object_inventory",
+        r.run_git("hash-object", "--stdin", input_text="\n".join(inventory)),
+    )
     log("before", size(r))
     assert 12064 <= data["before"]["objects"] <= 12160, data["before"]
     assert 30200 <= data["before"]["loose_MiB"] <= 30600
@@ -503,7 +520,12 @@ async def main():
         return
     original = json.loads((shared / "results" / "report.json").read_text())
     assert data["identical_refs"] == original["identical_refs"]
-    assert data["before"] == original["before"]
+    assert data["object_inventory"] == original["object_inventory"]
+    for key in ("objects", "packed", "packs"):
+        assert data["before"][key] == original["before"][key]
+    assert (
+        abs(data["before"]["total_MiB"] - original["before"]["total_MiB"]) < 1
+    )
     assert data["pack_start_mtime_ns"] == original["pack_start_mtime_ns"]
     if side == "main":
         assert data["pack_inode"] != original["pack_inode"]
